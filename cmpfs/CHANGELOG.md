@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Cap buffers pre-sized from the header's `uncompressed_size`. The inline zlib,
+  LZVN and LZFSE paths and the resource-fork readers allocated
+  `vec![0u8; n]` / `Vec::with_capacity(n)` straight from the untrusted size
+  field, so a crafted header forced a multi-gigabyte allocation before any byte
+  was decoded. Buffers now start from a capped hint and grow to the size the
+  decoder actually produces.
+
 ## [0.1.0] - 2026-09-19
 
 ### Added

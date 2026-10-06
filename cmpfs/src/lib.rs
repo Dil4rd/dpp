@@ -53,6 +53,16 @@ pub const HEADER_SIZE: usize = 16;
 /// Uncompressed size of one compression block.
 pub const BLOCK_SIZE: usize = 0x1_0000;
 
+/// Upper bound on a buffer pre-sized from the header's `uncompressed_size`.
+///
+/// `uncompressed_size` is untrusted, so it only *hints* a buffer's initial
+/// capacity: the buffer still grows to whatever the decoder actually emits
+/// (checked against `uncompressed_size` afterwards), but a crafted size cannot
+/// commit gigabytes before a single byte is decoded. Comfortably above any
+/// real inline payload (bounded by the ~3.8 KiB attribute) and any single 64
+/// KiB block.
+const MAX_PREALLOC: usize = 16 * 1024 * 1024;
+
 /// What an extended attribute is, once transparent compression is accounted
 /// for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +246,7 @@ fn zlib_resource_fork(rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
         )));
     }
 
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::with_capacity(size.min(MAX_PREALLOC));
     for k in 0..count {
         let entry = table
             .checked_add(4)
@@ -270,7 +280,7 @@ fn zlib_resource_fork(rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
 /// only, so there is nothing to cross-check against.
 fn offset_table_resource_fork(compression_type: u32, rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
     let count = block_count(size);
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::with_capacity(size.min(MAX_PREALLOC));
 
     for k in 0..count {
         let start = le_u32(rsrc, k.checked_mul(4).ok_or_else(table_overflow)?)? as usize;
@@ -321,7 +331,7 @@ fn decode_zlib(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     if first & 0x0f == 0x0f {
         return Ok(data.get(1..).unwrap_or_default().to_vec());
     }
-    let mut out = Vec::with_capacity(expected);
+    let mut out = Vec::with_capacity(expected.min(MAX_PREALLOC));
     flate2::read::ZlibDecoder::new(data)
         .read_to_end(&mut out)
         .map_err(|e| CmpfsError::Decompression(format!("zlib: {e}")))?;
@@ -338,7 +348,7 @@ fn decode_lzvn(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     if first == 0x06 {
         return Ok(data.get(1..).unwrap_or_default().to_vec());
     }
-    let mut out = vec![0u8; expected];
+    let mut out = vec![0u8; expected.min(MAX_PREALLOC)];
     let n = lzvn::decode_into(data, &mut out)
         .map_err(|e| CmpfsError::Decompression(format!("lzvn: {e}")))?;
     out.truncate(n);
@@ -346,7 +356,7 @@ fn decode_lzvn(data: &[u8], expected: usize) -> Result<Vec<u8>> {
 }
 
 fn decode_lzfse(data: &[u8], expected: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected);
+    let mut out = Vec::with_capacity(expected.min(MAX_PREALLOC));
     lzfse_rust::decode_bytes(data, &mut out)
         .map_err(|e| CmpfsError::Decompression(format!("lzfse: {e:?}")))?;
     Ok(out)

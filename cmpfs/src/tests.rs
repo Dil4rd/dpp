@@ -333,3 +333,22 @@ fn rejects_block_past_end_of_fork() {
         Err(CmpfsError::TruncatedResourceFork { .. } | CmpfsError::CorruptedData(_))
     ));
 }
+
+/// A crafted inline header declaring a huge `uncompressed_size` must fail, not
+/// try to allocate (or zero-fill) that many bytes. Without the prealloc cap the
+/// LZVN path's `vec![0u8; uncompressed_size]` would abort the process.
+#[test]
+fn rejects_huge_inline_lzvn_without_allocating() {
+    let mut attr = header(7, u64::MAX);
+    attr.push(0x00); // not the 0x06 stored-data marker, so it reaches the decoder
+    assert!(decompress(&attr, None).is_err());
+}
+
+/// Same for the inline zlib path, whose `Vec::with_capacity(uncompressed_size)`
+/// would otherwise reserve gigabytes up front.
+#[test]
+fn rejects_huge_inline_zlib_without_allocating() {
+    let mut attr = header(3, u64::MAX);
+    attr.push(0x08); // low nibble != 0xf, so it reaches the zlib decoder
+    assert!(decompress(&attr, None).is_err());
+}

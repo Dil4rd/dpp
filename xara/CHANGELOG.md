@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Cap the declared uncompressed TOC length. The TOC decompresses into a buffer
+  bounded only by the header's `toc_uncompressed_len`, so a crafted header plus
+  a zlib bomb within the compressed TOC extent could inflate to gigabytes in
+  memory the moment an archive was opened. `parse_toc` now rejects a declared
+  length above a 64 MiB limit before decoding.
+
 ## [0.4.2] - 2026-09-10
 
 ### Changed

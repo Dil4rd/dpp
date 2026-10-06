@@ -7,6 +7,14 @@ use std::io::{self, Read};
 use crate::error::{Result, XarError};
 use crate::header::XarHeader;
 
+/// Absolute cap on the decompressed TOC size.
+///
+/// The TOC is XML metadata and real archives are far smaller than this. Without
+/// a cap, `toc_uncompressed_len` alone bounds the buffer the TOC decompresses
+/// into, so a crafted header plus a zlib bomb within `toc_compressed_len` bytes
+/// would decode to gigabytes in memory the moment an archive is opened.
+const MAX_TOC_UNCOMPRESSED_LEN: u64 = 64 * 1024 * 1024;
+
 /// File type in the archive
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XarFileType {
@@ -57,6 +65,12 @@ pub struct XarFile {
 /// Parse the TOC from a XAR archive.
 /// Returns (files, heap_offset).
 pub fn parse_toc<R: Read>(reader: &mut R, header: &XarHeader) -> Result<(Vec<XarFile>, u64)> {
+    if header.toc_uncompressed_len > MAX_TOC_UNCOMPRESSED_LEN {
+        return Err(XarError::InvalidToc(format!(
+            "declared uncompressed TOC length {} exceeds the {MAX_TOC_UNCOMPRESSED_LEN}-byte limit",
+            header.toc_uncompressed_len
+        )));
+    }
     let expected_len = usize::try_from(header.toc_uncompressed_len).map_err(|_| {
         XarError::InvalidToc("declared uncompressed TOC length does not fit in memory".to_string())
     })?;

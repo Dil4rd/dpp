@@ -99,6 +99,28 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
+/// Read exactly `len` bytes into a fresh buffer, growing it as bytes arrive.
+///
+/// `len` is an untrusted size field from a pbzx chunk or CPIO header. Sizing a
+/// `vec![0u8; len]` from it directly lets a crafted length commit gigabytes
+/// before the backing bytes are ever read. Reading through `take` instead
+/// bounds the allocation by the bytes actually present: a length larger than
+/// the remaining input fails with `UnexpectedEof` once the stream runs dry.
+pub(crate) fn read_exact_bounded<R: Read + ?Sized>(
+    reader: &mut R,
+    len: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let got = reader.take(len).read_to_end(&mut buf)?;
+    if got as u64 != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("expected {len} bytes, found {got}"),
+        ));
+    }
+    Ok(buf)
+}
+
 /// High-level interface for working with PBZX archives.
 ///
 /// This struct provides a convenient API for common operations like
@@ -306,6 +328,25 @@ pub fn stats<P: AsRef<Path>>(path: P) -> Result<ArchiveStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A length far larger than the input must fail promptly, not try to
+    /// allocate that many bytes up front. If the bound were missing this test
+    /// would abort the process attempting a ~16 EiB allocation.
+    #[test]
+    fn read_exact_bounded_rejects_huge_len_without_allocating() {
+        let data = [1u8, 2, 3];
+        let mut cursor = Cursor::new(&data[..]);
+        let err = read_exact_bounded(&mut cursor, u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// An exact-length read still returns the bytes.
+    #[test]
+    fn read_exact_bounded_returns_exact_bytes() {
+        let data = [1u8, 2, 3, 4];
+        let mut cursor = Cursor::new(&data[..]);
+        assert_eq!(read_exact_bounded(&mut cursor, 4).unwrap(), data);
+    }
 
     #[test]
     fn test_cpio_roundtrip() {

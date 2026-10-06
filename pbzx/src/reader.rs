@@ -12,6 +12,15 @@ use rayon::prelude::*;
 
 use crate::error::{PbzxError, Result};
 use crate::format::{CHUNK_HEADER_SIZE, ChunkHeader, HEADER_SIZE, PBZX_MAGIC, PbzxHeader};
+use crate::read_exact_bounded;
+
+/// Upper bound on the capacity pre-reserved for a decompressed chunk.
+///
+/// `uncompressed_size` is an untrusted chunk-header field, so it only hints the
+/// reservation; the buffer still grows to whatever the decoder actually emits
+/// (validated against `uncompressed_size` afterwards). This keeps a crafted
+/// value from reserving gigabytes up front.
+const MAX_DECOMPRESS_PREALLOC: usize = 16 * 1024 * 1024;
 
 /// A reader for PBZX archives.
 ///
@@ -130,8 +139,7 @@ impl<R: Read> PbzxReader<R> {
             let chunk_start = self.current_offset;
 
             // Read the compressed chunk data
-            let mut chunk_data = vec![0u8; chunk.compressed_size as usize];
-            self.reader.read_exact(&mut chunk_data)?;
+            let chunk_data = read_exact_bounded(&mut self.reader, chunk.compressed_size)?;
             self.current_offset += chunk.compressed_size;
 
             // Decompress or copy directly
@@ -144,7 +152,9 @@ impl<R: Read> PbzxReader<R> {
                 // streams are not expected and should be treated as trailing
                 // garbage rather than silently decoded.
                 let mut decoder = XzReader::new(&chunk_data[..], false);
-                let mut decompressed = Vec::with_capacity(chunk.uncompressed_size as usize);
+                let mut decompressed = Vec::with_capacity(
+                    (chunk.uncompressed_size as usize).min(MAX_DECOMPRESS_PREALLOC),
+                );
 
                 decoder.read_to_end(&mut decompressed).map_err(|e| {
                     PbzxError::Decompression(format!(
@@ -203,8 +213,7 @@ impl<R: Read> PbzxReader<R> {
 
         while let Some(header) = self.read_chunk_header()? {
             let offset = self.current_offset;
-            let mut data = vec![0u8; header.compressed_size as usize];
-            self.reader.read_exact(&mut data)?;
+            let data = read_exact_bounded(&mut self.reader, header.compressed_size)?;
             self.current_offset += header.compressed_size;
 
             chunks.push(ReadChunk {
@@ -270,7 +279,8 @@ fn decompress_chunk(chunk: ReadChunk) -> Result<Vec<u8>> {
     }
 
     let mut decoder = XzReader::new(&chunk.data[..], false);
-    let mut decompressed = Vec::with_capacity(chunk.header.uncompressed_size as usize);
+    let mut decompressed =
+        Vec::with_capacity((chunk.header.uncompressed_size as usize).min(MAX_DECOMPRESS_PREALLOC));
 
     decoder.read_to_end(&mut decompressed).map_err(|e| {
         PbzxError::Decompression(format!(

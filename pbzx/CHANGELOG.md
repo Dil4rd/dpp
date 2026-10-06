@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Bound allocations sized by untrusted length fields. The pbzx chunk reader
+  (including the `parallel` path) and the CPIO parser allocated
+  `vec![0u8; n]` / `Vec::with_capacity(n)` directly from chunk
+  `compressed_size`/`uncompressed_size` and CPIO `namesize`/`filesize` before
+  the backing bytes were read, so a crafted field forced a multi-gigabyte
+  allocation. Reads now grow with the input and decompression hints are
+  capped.
+
 ## [0.5.1] - 2026-10-06
 
 ### Changed

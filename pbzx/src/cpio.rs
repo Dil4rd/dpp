@@ -31,6 +31,7 @@ use crate::error::{PbzxError, Result};
 use crate::format::{
     CPIO_MAGIC_CRC, CPIO_MAGIC_NEWC, CPIO_MAGIC_ODC, CpioFormat, CpioHeader, FileEntry,
 };
+use crate::read_exact_bounded;
 
 /// Statistics returned after extraction.
 #[derive(Debug, Clone, Default)]
@@ -154,8 +155,7 @@ impl<R: Read> CpioReader<R> {
         let check = parse_hex(96, 8)?;
 
         // Read filename
-        let mut name_buf = vec![0u8; namesize as usize];
-        self.reader.read_exact(&mut name_buf)?;
+        let mut name_buf = read_exact_bounded(&mut self.reader, namesize as u64)?;
         self.position += namesize as u64;
 
         // Remove null terminator if present
@@ -240,8 +240,7 @@ impl<R: Read> CpioReader<R> {
         let filesize = parse_octal_u64(59, 11)?;
 
         // Read filename
-        let mut name_buf = vec![0u8; namesize as usize];
-        self.reader.read_exact(&mut name_buf)?;
+        let mut name_buf = read_exact_bounded(&mut self.reader, namesize as u64)?;
         self.position += namesize as u64;
 
         // Remove null terminator if present
@@ -313,8 +312,7 @@ impl<R: Read> CpioReader<R> {
 
     /// Read the file data for an entry (newc format with padding).
     fn read_data_newc(&mut self, size: u64) -> Result<Vec<u8>> {
-        let mut data = vec![0u8; size as usize];
-        self.reader.read_exact(&mut data)?;
+        let data = read_exact_bounded(&mut self.reader, size)?;
         self.position += size;
 
         // Align to 4-byte boundary
@@ -330,8 +328,7 @@ impl<R: Read> CpioReader<R> {
 
     /// Read the file data for an entry (odc format, no padding).
     fn read_data_odc(&mut self, size: u64) -> Result<Vec<u8>> {
-        let mut data = vec![0u8; size as usize];
-        self.reader.read_exact(&mut data)?;
+        let data = read_exact_bounded(&mut self.reader, size)?;
         self.position += size;
         Ok(data)
     }

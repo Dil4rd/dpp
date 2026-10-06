@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Harden B-tree parsing: out-of-range `btn_table_space_off`/`val_off` and an
+  untrusted `btn_nkeys` allocation count now return `ApfsError::InvalidBTree`
+  instead of panicking or aborting.
+- Validate container `block_size` and cap the xattr data-stream allocation hint
+  so a crafted superblock cannot force a multi-gigabyte allocation; block
+  offsets now use checked arithmetic.
+
 ## [0.4.1] - 2026-10-06
 
 ### Changed

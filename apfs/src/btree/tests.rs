@@ -97,3 +97,72 @@ fn scan_rejects_a_corrupt_node() {
         .expect_err("corrupt node must not be scanned");
     assert!(matches!(err, ApfsError::InvalidChecksum), "{err:?}");
 }
+
+/// Recompute and store the Fletcher-64 checksum after mutating a block, so the
+/// mutated block passes `object::read_object`'s checksum gate and reaches
+/// `BTreeNode::parse` the way a real on-disk block would.
+fn reseal(block: &mut [u8]) {
+    let checksum = fletcher::fletcher64(&block[8..]);
+    block[..8].copy_from_slice(&checksum.to_le_bytes());
+}
+
+// The three tests below feed `BTreeNode::parse` (through the real `btree_lookup`
+// path, checksum and all) blocks whose on-disk u16 offset fields are out of
+// range — the shape a stale/foreign pointer or a corrupt node takes once it
+// passes the checksum. Each used to panic, which is why the `startup-disk`
+// crate wraps this reader in `std::panic::catch_unwind`. They must now fail
+// with `ApfsError::InvalidBTree` so the parser degrades to a reported error
+// instead of a crash.
+
+/// Crash A (was `btree.rs` "range start index N out of range"): a
+/// `btn_table_space_off` large enough to push `toc_start` past the block end.
+/// Panicked in both debug and release.
+#[test]
+fn parse_rejects_out_of_range_table_space_off() {
+    let mut block = synthetic_root_leaf(42, 7);
+    // btn_table_space_off is at node_header + 8 (u16 LE).
+    let off = ObjectHeader::SIZE + 8;
+    block[off..off + 2].copy_from_slice(&0xF000u16.to_le_bytes());
+    reseal(&mut block);
+    let mut reader = Cursor::new(block);
+    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
+        .expect_err("a table space offset past the block must be rejected, not panic");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+/// Crash C (was `btree.rs` "attempt to subtract with overflow"): a TOC `val_off`
+/// larger than the value area, underflowing `val_area_end - val_off`. Panicked
+/// in debug; in release it wrapped and was caught one check later.
+#[test]
+fn parse_rejects_out_of_range_value_off() {
+    let mut block = synthetic_root_leaf(42, 7);
+    // The single TOC entry's val_off is at (node_header + 24) + 4 (u16 LE).
+    let toc = ObjectHeader::SIZE + BTreeNodeHeader::SIZE;
+    block[toc + 4..toc + 6].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    reseal(&mut block);
+    let mut reader = Cursor::new(block);
+    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
+        .expect_err("a value offset past the value area must be rejected, not panic");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+/// Latent over-allocation: `btn_nkeys` is a u32 read straight from disk and used
+/// to size the TOC `Vec`. A huge count would try to allocate tens of gigabytes
+/// and `abort` — which `catch_unwind` cannot even intercept. The count must not
+/// drive the allocation; the parse must fail cleanly instead.
+#[test]
+fn parse_rejects_implausible_key_count() {
+    let mut block = synthetic_root_leaf(42, 7);
+    // btn_nkeys is at node_header + 4 (u32 LE).
+    let off = ObjectHeader::SIZE + 4;
+    block[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    reseal(&mut block);
+    let mut reader = Cursor::new(block);
+    // Must return promptly with an error rather than aborting on a giant alloc.
+    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
+        .expect_err("an implausible key count must be rejected, not over-allocate");
+    assert!(
+        matches!(err, ApfsError::InvalidBTree(_) | ApfsError::Io(_)),
+        "{err:?}"
+    );
+}

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Bound allocations and block-map arithmetic driven by untrusted header fields.
+  Opening a crafted image no longer aborts on a `koly` `plist_length` /
+  `data_fork_length` or a `mish` block count sized straight into an allocation;
+  decompression reads the compressed extent through a bounded reader, converts
+  sector counts to byte offsets with checked arithmetic, and validates each
+  block run's output window instead of indexing an output buffer out of range
+  (previously a panic in release). Covers the sequential and `parallel`
+  decompression paths.
+
 ## [0.4.2] - 2026-10-06
 
 ### Changed

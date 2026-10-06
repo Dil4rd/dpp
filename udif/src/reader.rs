@@ -16,6 +16,83 @@ use crate::format::{BlockType, KolyHeader, MishHeader, PartitionEntry};
 /// Sector size in bytes
 const SECTOR_SIZE: u64 = 512;
 
+/// Read exactly `len` bytes into a fresh buffer, growing it as bytes arrive.
+///
+/// `len` is an untrusted size field (a `koly` length, a block run's
+/// `compressed_length`). Sizing a `vec![0u8; len]` from it directly lets a
+/// crafted value commit gigabytes before any byte is read; reading through
+/// `take` bounds the allocation by the bytes actually present, so a too-large
+/// length fails with `UnexpectedEof` once the input runs dry.
+fn read_exact_bounded<R: Read>(reader: &mut R, len: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let got = reader.take(len).read_to_end(&mut buf)?;
+    if got as u64 != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("expected {len} bytes, found {got}"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Convert a sector count to a byte length, failing instead of overflowing.
+///
+/// Sector numbers and counts come from the untrusted block map; multiplying by
+/// `SECTOR_SIZE` unchecked panics in debug and wraps in release (which can slip
+/// a bounds check and leave a later slice out of range).
+fn sector_bytes(sectors: u64) -> Result<u64> {
+    sectors.checked_mul(SECTOR_SIZE).ok_or_else(|| {
+        DppError::InvalidBlockMap(format!("sector count {sectors} overflows a byte length"))
+    })
+}
+
+/// Validate an `offset..offset+len` window against a buffer of `total` bytes.
+///
+/// Block-map offsets and lengths are untrusted, so a run can address past the
+/// output buffer. Returning an error here turns what was an out-of-range slice
+/// panic (in both debug and release) into a reported bad block map.
+fn out_region(offset: u64, len: u64, total: usize) -> Result<std::ops::Range<usize>> {
+    let start = usize::try_from(offset)
+        .ok()
+        .filter(|&s| s <= total)
+        .ok_or_else(|| DppError::InvalidBlockMap(format!("block offset {offset} past output")))?;
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&l| l <= total - start)
+        .ok_or_else(|| DppError::InvalidBlockMap(format!("block length {len} past output")))?;
+    Ok(start..start + len)
+}
+
+/// Upper bound on a single block run's uncompressed size.
+///
+/// Real UDIF chunks are at most a couple of MiB. In the streaming and parallel
+/// paths there is no full-partition buffer to clamp a block against, so this
+/// bounds the per-block decode buffer that would otherwise be sized straight
+/// from an untrusted sector count.
+const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Length of a per-block decode buffer, rejecting an implausible block size.
+fn block_buf_len(out_size: u64) -> Result<usize> {
+    if out_size > MAX_BLOCK_BYTES {
+        return Err(DppError::InvalidBlockMap(format!(
+            "block run uncompressed size {out_size} exceeds the {MAX_BLOCK_BYTES}-byte limit"
+        )));
+    }
+    Ok(out_size as usize)
+}
+
+/// Write `n` zero bytes in bounded chunks, so an untrusted gap or block size is
+/// not turned into an `n`-byte allocation up front.
+fn write_zeros<W: Write>(writer: &mut W, mut n: u64) -> Result<()> {
+    let zeros = [0u8; 8192];
+    while n > 0 {
+        let chunk = n.min(zeros.len() as u64) as usize;
+        writer.write_all(&zeros[..chunk])?;
+        n -= chunk as u64;
+    }
+    Ok(())
+}
+
 /// Read from a decoder until the buffer is full or EOF.
 /// Unlike `read()`, this loops to handle decoders that return partial data.
 ///
@@ -104,8 +181,7 @@ impl<R: Read + Seek> DmgReader<R> {
 
         // Read and parse plist
         reader.seek(SeekFrom::Start(koly.plist_offset))?;
-        let mut plist_data = vec![0u8; koly.plist_length as usize];
-        reader.read_exact(&mut plist_data)?;
+        let plist_data = read_exact_bounded(&mut reader, koly.plist_length)?;
 
         let partitions = parse_plist(&plist_data)?;
 
@@ -130,8 +206,7 @@ impl<R: Read + Seek> DmgReader<R> {
 
         // Read the data fork
         reader.seek(SeekFrom::Start(koly.data_fork_offset))?;
-        let mut data_fork = vec![0u8; koly.data_fork_length as usize];
-        reader.read_exact(&mut data_fork)?;
+        let data_fork = read_exact_bounded(reader, koly.data_fork_length)?;
 
         // Verify checksum
         verify_crc32(koly.data_checksum_type, &koly.data_checksum, &data_fork)
@@ -213,12 +288,17 @@ impl<R: Read + Seek> DmgReader<R> {
             .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
             .clone();
 
-        let total_size = partition.block_map.sector_count * SECTOR_SIZE;
-        let mut output = vec![0u8; total_size as usize];
+        let total_size =
+            usize::try_from(sector_bytes(partition.block_map.sector_count)?).map_err(|_| {
+                DppError::InvalidBlockMap(
+                    "partition size exceeds this platform's address space".into(),
+                )
+            })?;
+        let mut output = vec![0u8; total_size];
 
         for block_run in &partition.block_map.block_runs {
-            let out_offset = block_run.sector_number * SECTOR_SIZE;
-            let out_size = block_run.sector_count * SECTOR_SIZE;
+            let out_offset = sector_bytes(block_run.sector_number)?;
+            let out_size = sector_bytes(block_run.sector_count)?;
 
             match block_run.block_type {
                 BlockType::ZeroFill => {
@@ -231,53 +311,53 @@ impl<R: Read + Seek> DmgReader<R> {
                         ))?;
                         // Read only compressed_length bytes (actual stored size)
                         // remaining bytes in the sector stay zero-filled
-                        let end = out_offset as usize + block_run.compressed_length as usize;
-                        self.reader
-                            .read_exact(&mut output[out_offset as usize..end])?;
+                        let region =
+                            out_region(out_offset, block_run.compressed_length, output.len())?;
+                        self.reader.read_exact(&mut output[region])?;
                     }
                 }
                 BlockType::Zlib => {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                     let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                    let slice = &mut output[out_offset as usize..(out_offset + out_size) as usize];
-                    decode_exact(&mut decoder, slice, "zlib")?;
+                    let region = out_region(out_offset, out_size, output.len())?;
+                    decode_exact(&mut decoder, &mut output[region], "zlib")?;
                 }
                 BlockType::Bzip2 => {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                     let mut decoder = bzip2::read::BzDecoder::new(&compressed[..]);
-                    let slice = &mut output[out_offset as usize..(out_offset + out_size) as usize];
-                    decode_exact(&mut decoder, slice, "bzip2")?;
+                    let region = out_region(out_offset, out_size, output.len())?;
+                    decode_exact(&mut decoder, &mut output[region], "bzip2")?;
                 }
                 BlockType::Lzfse => {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
-                    let end = out_offset as usize + out_size as usize;
-                    decode_lzfse_exact(&compressed, &mut output[out_offset as usize..end])?;
+                    let region = out_region(out_offset, out_size, output.len())?;
+                    decode_lzfse_exact(&compressed, &mut output[region])?;
                 }
                 BlockType::Xz => {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                     let mut decoder = lzma_rust2::XzReader::new(&compressed[..], false);
-                    let slice = &mut output[out_offset as usize..(out_offset + out_size) as usize];
-                    decode_exact(&mut decoder, slice, "xz")?;
+                    let region = out_region(out_offset, out_size, output.len())?;
+                    decode_exact(&mut decoder, &mut output[region], "xz")?;
                 }
                 BlockType::Adc => {
                     return Err(DppError::Unsupported("ADC compression".into()));
@@ -307,25 +387,23 @@ impl<R: Read + Seek> DmgReader<R> {
             .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
             .clone();
 
-        let block_size = partition.block_map.sector_count * SECTOR_SIZE;
+        let block_size = sector_bytes(partition.block_map.sector_count)?;
         let mut bytes_written = 0u64;
 
         for block_run in &partition.block_map.block_runs {
-            let out_offset = block_run.sector_number * SECTOR_SIZE;
-            let out_size = block_run.sector_count * SECTOR_SIZE;
+            let out_offset = sector_bytes(block_run.sector_number)?;
+            let out_size = sector_bytes(block_run.sector_count)?;
 
             // Emit zero padding if there's a gap between the current position and this block
             if out_offset > bytes_written {
-                let gap = (out_offset - bytes_written) as usize;
-                let zeros = vec![0u8; gap];
-                writer.write_all(&zeros)?;
-                bytes_written += gap as u64;
+                let gap = out_offset - bytes_written;
+                write_zeros(writer, gap)?;
+                bytes_written += gap;
             }
 
             match block_run.block_type {
                 BlockType::ZeroFill => {
-                    let zeros = vec![0u8; out_size as usize];
-                    writer.write_all(&zeros)?;
+                    write_zeros(writer, out_size)?;
                     bytes_written += out_size;
                 }
                 BlockType::Raw | BlockType::Ignore => {
@@ -333,8 +411,8 @@ impl<R: Read + Seek> DmgReader<R> {
                         self.reader.seek(SeekFrom::Start(
                             self.koly.data_fork_offset + block_run.compressed_offset,
                         ))?;
-                        let mut buf = vec![0u8; block_run.compressed_length as usize];
-                        self.reader.read_exact(&mut buf)?;
+                        let buf =
+                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
                         writer.write_all(&buf)?;
                         bytes_written += block_run.compressed_length;
                         // PROVISIONAL(anomaly-channel): the zeroed remainder
@@ -348,13 +426,11 @@ impl<R: Read + Seek> DmgReader<R> {
                                 ))
                             })?;
                         if remaining > 0 {
-                            let zeros = vec![0u8; remaining as usize];
-                            writer.write_all(&zeros)?;
+                            write_zeros(writer, remaining)?;
                             bytes_written += remaining;
                         }
                     } else {
-                        let zeros = vec![0u8; out_size as usize];
-                        writer.write_all(&zeros)?;
+                        write_zeros(writer, out_size)?;
                         bytes_written += out_size;
                     }
                 }
@@ -362,11 +438,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                     let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                    let mut decompressed = vec![0u8; out_size as usize];
+                    let mut decompressed = vec![0u8; block_buf_len(out_size)?];
                     decode_exact(&mut decoder, &mut decompressed, "zlib")?;
                     writer.write_all(&decompressed)?;
                     bytes_written += out_size;
@@ -375,11 +451,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                     let mut decoder = bzip2::read::BzDecoder::new(&compressed[..]);
-                    let mut decompressed = vec![0u8; out_size as usize];
+                    let mut decompressed = vec![0u8; block_buf_len(out_size)?];
                     decode_exact(&mut decoder, &mut decompressed, "bzip2")?;
                     writer.write_all(&decompressed)?;
                     bytes_written += out_size;
@@ -388,10 +464,10 @@ impl<R: Read + Seek> DmgReader<R> {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
-                    let mut block = vec![0u8; out_size as usize];
+                    let mut block = vec![0u8; block_buf_len(out_size)?];
                     decode_lzfse_exact(&compressed, &mut block)?;
                     writer.write_all(&block)?;
                     bytes_written += out_size;
@@ -400,11 +476,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut compressed)?;
+                    let compressed =
+                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                     let mut decoder = lzma_rust2::XzReader::new(&compressed[..], false);
-                    let mut decompressed = vec![0u8; out_size as usize];
+                    let mut decompressed = vec![0u8; block_buf_len(out_size)?];
                     decode_exact(&mut decoder, &mut decompressed, "xz")?;
                     writer.write_all(&decompressed)?;
                     bytes_written += out_size;
@@ -420,10 +496,9 @@ impl<R: Read + Seek> DmgReader<R> {
 
         // Pad to full partition size if needed
         if bytes_written < block_size {
-            let remaining = (block_size - bytes_written) as usize;
-            let zeros = vec![0u8; remaining];
-            writer.write_all(&zeros)?;
-            bytes_written += remaining as u64;
+            let remaining = block_size - bytes_written;
+            write_zeros(writer, remaining)?;
+            bytes_written += remaining;
         }
 
         Ok(bytes_written)
@@ -476,76 +551,93 @@ impl<R: Read + Seek> DmgReader<R> {
     /// Decompress all partitions into a single raw disk image
     pub fn decompress_all(&mut self) -> Result<Vec<u8>> {
         let total_sectors = self.koly.sector_count;
-        let total_size = total_sectors * SECTOR_SIZE;
-        let mut output = vec![0u8; total_size as usize];
+        let total_size = usize::try_from(sector_bytes(total_sectors)?).map_err(|_| {
+            DppError::InvalidBlockMap("image size exceeds this platform's address space".into())
+        })?;
+        let mut output = vec![0u8; total_size];
 
         for partition in self.partitions.clone() {
             for block_run in &partition.block_map.block_runs {
-                let out_offset =
-                    (partition.block_map.first_sector + block_run.sector_number) * SECTOR_SIZE;
-                let out_size = block_run.sector_count * SECTOR_SIZE;
-
-                if out_offset + out_size > total_size {
-                    continue; // Skip out-of-bounds blocks
-                }
+                // A wild sector number/count is treated as an out-of-bounds
+                // block and skipped (this image is a best-effort assembly), not
+                // an error -- but the arithmetic must not overflow first.
+                let Some(out_offset) = partition
+                    .block_map
+                    .first_sector
+                    .checked_add(block_run.sector_number)
+                    .and_then(|s| s.checked_mul(SECTOR_SIZE))
+                else {
+                    continue;
+                };
+                let Some(out_size) = block_run.sector_count.checked_mul(SECTOR_SIZE) else {
+                    continue;
+                };
 
                 match block_run.block_type {
                     BlockType::ZeroFill => {}
                     BlockType::Raw | BlockType::Ignore => {
                         if block_run.compressed_length > 0 {
+                            let Ok(region) =
+                                out_region(out_offset, block_run.compressed_length, output.len())
+                            else {
+                                continue;
+                            };
                             self.reader.seek(SeekFrom::Start(
                                 self.koly.data_fork_offset + block_run.compressed_offset,
                             ))?;
-                            // Read only compressed_length bytes (actual stored size)
-                            // remaining bytes in the sector stay zero-filled
-                            let end = out_offset as usize + block_run.compressed_length as usize;
-                            self.reader
-                                .read_exact(&mut output[out_offset as usize..end])?;
+                            self.reader.read_exact(&mut output[region])?;
                         }
                     }
                     BlockType::Zlib => {
+                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
+                            continue;
+                        };
                         self.reader.seek(SeekFrom::Start(
                             self.koly.data_fork_offset + block_run.compressed_offset,
                         ))?;
-                        let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                        self.reader.read_exact(&mut compressed)?;
+                        let compressed =
+                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                         let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                        let end = (out_offset + out_size) as usize;
-                        decode_exact(&mut decoder, &mut output[out_offset as usize..end], "zlib")?;
+                        decode_exact(&mut decoder, &mut output[region], "zlib")?;
                     }
                     BlockType::Bzip2 => {
+                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
+                            continue;
+                        };
                         self.reader.seek(SeekFrom::Start(
                             self.koly.data_fork_offset + block_run.compressed_offset,
                         ))?;
-                        let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                        self.reader.read_exact(&mut compressed)?;
+                        let compressed =
+                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                         let mut decoder = bzip2::read::BzDecoder::new(&compressed[..]);
-                        let end = (out_offset + out_size) as usize;
-                        decode_exact(&mut decoder, &mut output[out_offset as usize..end], "bzip2")?;
+                        decode_exact(&mut decoder, &mut output[region], "bzip2")?;
                     }
                     BlockType::Lzfse => {
+                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
+                            continue;
+                        };
                         self.reader.seek(SeekFrom::Start(
                             self.koly.data_fork_offset + block_run.compressed_offset,
                         ))?;
-                        let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                        self.reader.read_exact(&mut compressed)?;
+                        let compressed =
+                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
-                        let end = out_offset as usize + out_size as usize;
-                        decode_lzfse_exact(&compressed, &mut output[out_offset as usize..end])?;
+                        decode_lzfse_exact(&compressed, &mut output[region])?;
                     }
                     BlockType::Xz => {
+                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
+                            continue;
+                        };
                         self.reader.seek(SeekFrom::Start(
                             self.koly.data_fork_offset + block_run.compressed_offset,
                         ))?;
-                        let mut compressed = vec![0u8; block_run.compressed_length as usize];
-                        self.reader.read_exact(&mut compressed)?;
+                        let compressed =
+                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
                         let mut decoder = lzma_rust2::XzReader::new(&compressed[..], false);
-                        let slice =
-                            &mut output[out_offset as usize..(out_offset + out_size) as usize];
-                        decode_exact(&mut decoder, slice, "xz")?;
+                        decode_exact(&mut decoder, &mut output[region], "xz")?;
                     }
                     BlockType::Adc => {
                         return Err(DppError::Unsupported("ADC compression".into()));
@@ -687,13 +779,20 @@ impl<R: Read + Seek> DmgReader<R> {
             .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
             .clone();
 
-        let total_size = (partition.block_map.sector_count * SECTOR_SIZE) as usize;
+        let total_size =
+            usize::try_from(sector_bytes(partition.block_map.sector_count)?).map_err(|_| {
+                DppError::InvalidBlockMap(
+                    "partition size exceeds this platform's address space".into(),
+                )
+            })?;
 
         // Phase 1: Sequential I/O — read all compressed blocks
         let mut blocks = Vec::new();
         for block_run in &partition.block_map.block_runs {
-            let out_offset = (block_run.sector_number * SECTOR_SIZE) as usize;
-            let out_size = (block_run.sector_count * SECTOR_SIZE) as usize;
+            let out_offset = usize::try_from(sector_bytes(block_run.sector_number)?)
+                .map_err(|_| DppError::InvalidBlockMap("block offset overflows usize".into()))?;
+            let out_size = usize::try_from(sector_bytes(block_run.sector_count)?)
+                .map_err(|_| DppError::InvalidBlockMap("block size overflows usize".into()))?;
 
             match block_run.block_type {
                 BlockType::ZeroFill | BlockType::Comment | BlockType::End => {
@@ -707,8 +806,8 @@ impl<R: Read + Seek> DmgReader<R> {
                         self.reader.seek(SeekFrom::Start(
                             self.koly.data_fork_offset + block_run.compressed_offset,
                         ))?;
-                        let mut data = vec![0u8; block_run.compressed_length as usize];
-                        self.reader.read_exact(&mut data)?;
+                        let data =
+                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
                         blocks.push(ReadBlock {
                             block_type: block_run.block_type,
                             data,
@@ -722,8 +821,7 @@ impl<R: Read + Seek> DmgReader<R> {
                     self.reader.seek(SeekFrom::Start(
                         self.koly.data_fork_offset + block_run.compressed_offset,
                     ))?;
-                    let mut data = vec![0u8; block_run.compressed_length as usize];
-                    self.reader.read_exact(&mut data)?;
+                    let data = read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
                     blocks.push(ReadBlock {
                         block_type: block_run.block_type,
                         data,
@@ -750,11 +848,21 @@ impl<R: Read + Seek> DmgReader<R> {
             // Skip past any gap before this block
             if block.out_offset > current_pos {
                 let gap = block.out_offset - current_pos;
+                if gap > remaining.len() {
+                    return Err(DppError::InvalidBlockMap(
+                        "block run starts past the partition".into(),
+                    ));
+                }
                 remaining = &mut remaining[gap..];
                 current_pos += gap;
             }
 
             // Carve out this block's slice
+            if block.out_size > remaining.len() {
+                return Err(DppError::InvalidBlockMap(
+                    "block run extends past the partition".into(),
+                ));
+            }
             let (block_slice, rest) = remaining.split_at_mut(block.out_size);
             slices.push((block, block_slice));
             remaining = rest;
@@ -922,6 +1030,29 @@ pub fn is_dmg<P: AsRef<Path>>(path: P) -> bool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A length far beyond the input must fail promptly, not allocate it. If the
+    /// bound were missing this would abort attempting a ~16 EiB allocation.
+    #[test]
+    fn read_exact_bounded_rejects_huge_len() {
+        let mut cursor = Cursor::new(vec![1u8, 2, 3]);
+        let err = read_exact_bounded(&mut cursor, u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn out_region_rejects_offsets_past_the_buffer() {
+        assert!(out_region(8, 4, 8).is_err()); // starts at the end, 4 bytes past
+        assert!(out_region(0, 16, 8).is_err()); // length past the buffer
+        assert!(out_region(u64::MAX, 1, 8).is_err()); // offset not even addressable
+        assert_eq!(out_region(2, 4, 8).unwrap(), 2..6); // valid window
+    }
+
+    #[test]
+    fn block_buf_len_rejects_implausible_block_size() {
+        assert!(block_buf_len(MAX_BLOCK_BYTES + 1).is_err());
+        assert_eq!(block_buf_len(4096).unwrap(), 4096);
+    }
 
     fn zlib_compress(data: &[u8]) -> Vec<u8> {
         use flate2::{Compression, write::ZlibEncoder};

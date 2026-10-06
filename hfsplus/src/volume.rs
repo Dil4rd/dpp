@@ -116,6 +116,17 @@ impl VolumeHeader {
         let file_count = reader.read_u32::<BigEndian>()?;
         let folder_count = reader.read_u32::<BigEndian>()?;
         let block_size = reader.read_u32::<BigEndian>()?;
+        // block_size sizes the block buffer in read_fork_data
+        // (`vec![0u8; block_size]`) and multiplies into every physical offset,
+        // so an unchecked value from a crafted header is both an allocation DoS
+        // (block_size = 0xFFFF_FFFF asks for a 4 GiB buffer) and an overflow
+        // risk. HFS+ allocation blocks are a power of two of at least 512 bytes;
+        // reject anything else before it reaches an allocation.
+        if !block_size.is_power_of_two() || !(512..=65536).contains(&block_size) {
+            return Err(HfsPlusError::CorruptedData(format!(
+                "implausible HFS+ allocation block size: {block_size}"
+            )));
+        }
         let total_blocks = reader.read_u32::<BigEndian>()?;
         let free_blocks = reader.read_u32::<BigEndian>()?;
         let next_allocation = reader.read_u32::<BigEndian>()?;
@@ -169,4 +180,44 @@ impl VolumeHeader {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Build a minimal partition image whose HFS+ volume header carries the
+    /// given block size; every other field is zero. `block_size` lives at
+    /// offset 40 within the 512-byte header.
+    fn image_with_block_size(block_size: u32) -> Vec<u8> {
+        let vh = VOLUME_HEADER_OFFSET as usize;
+        let mut img = vec![0u8; vh + 512];
+        img[vh..vh + 2].copy_from_slice(&HFS_PLUS_SIGNATURE.to_be_bytes());
+        img[vh + 2..vh + 4].copy_from_slice(&HFS_PLUS_VERSION.to_be_bytes());
+        img[vh + 40..vh + 44].copy_from_slice(&block_size.to_be_bytes());
+        img
+    }
+
+    /// A block size read from a crafted header must be rejected before it sizes
+    /// a `vec![0u8; block_size]` allocation (a 4 GiB alloc otherwise).
+    #[test]
+    fn parse_rejects_implausible_block_size() {
+        let err = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(u32::MAX)))
+            .expect_err("a 4 GiB block size must be rejected");
+        assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
+    }
+
+    /// A non-power-of-two block size is equally rejected.
+    #[test]
+    fn parse_rejects_non_power_of_two_block_size() {
+        let err = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(5000)))
+            .expect_err("a non-power-of-two block size must be rejected");
+        assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
+    }
+
+    /// A conventional 4 KiB block size still parses.
+    #[test]
+    fn parse_accepts_valid_block_size() {
+        let header = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(4096)))
+            .expect("a 4096-byte block size is valid");
+        assert_eq!(header.block_size, 4096);
+    }
+}

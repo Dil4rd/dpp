@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Validate the volume header `block_size` (a power of two, 512..=65536). A
+  crafted header could otherwise set it to size a `vec![0u8; block_size]`
+  allocation and force a multi-gigabyte allocation.
+
 ## [0.4.0] - 2026-09-19
 
 ### Added

@@ -370,8 +370,12 @@ impl MishHeader {
         // The field at offset 36 (block_descriptor_count) often contains the partition index
         let actual_block_count = cursor.read_u32::<BigEndian>()?;
 
-        // Parse block runs (40 bytes each)
-        let mut block_runs = Vec::with_capacity(actual_block_count as usize);
+        // Parse block runs (40 bytes each). actual_block_count is untrusted, so
+        // cap the reservation by how many 40-byte runs the remaining data could
+        // actually hold -- otherwise a u32 count reserves gigabytes up front.
+        // The loop below still fails cleanly when the data runs out.
+        let remaining_runs = data.len().saturating_sub(cursor.position() as usize) / 40;
+        let mut block_runs = Vec::with_capacity((actual_block_count as usize).min(remaining_runs));
         for _ in 0..actual_block_count {
             let mut run_data = [0u8; 40];
             cursor.read_exact(&mut run_data)?;
@@ -435,4 +439,21 @@ pub fn is_dmg<R: Read + Seek>(reader: &mut R) -> bool {
     }
 
     result.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mish header declaring a u32::MAX block count must fail without trying
+    /// to reserve ~170 GB for the block-run vector up front.
+    #[test]
+    fn mish_rejects_implausible_block_count_without_reserving() {
+        let mut data = vec![0u8; 204];
+        data[0..4].copy_from_slice(MISH_MAGIC);
+        // actual_block_count (big-endian u32) lives at offset 200.
+        data[200..204].copy_from_slice(&u32::MAX.to_be_bytes());
+        // No block-run bytes follow, so parsing must error promptly.
+        assert!(MishHeader::from_bytes(&data).is_err());
+    }
 }

@@ -430,3 +430,21 @@ fn rejects_base64_name_decoding_to_invalid_utf8() {
     let xml = br#"<xar><toc><file id="1"><type>file</type><name enctype="base64">//4=</name></file></toc></xar>"#;
     assert!(matches!(parse_toc_xml(xml), Err(XarError::XmlParse(_))));
 }
+
+/// A header declaring an enormous uncompressed TOC must be rejected before the
+/// decoder runs, so a zlib bomb cannot inflate to gigabytes at open() time.
+#[test]
+fn parse_toc_rejects_oversized_uncompressed_len() {
+    use crate::header::{ChecksumAlgo, XarHeader};
+    let header = XarHeader {
+        magic: crate::header::XAR_MAGIC,
+        header_size: 28,
+        version: 1,
+        toc_compressed_len: 8,
+        toc_uncompressed_len: u64::MAX,
+        checksum_algo: ChecksumAlgo::None,
+    };
+    let mut reader = std::io::Cursor::new(Vec::new());
+    let err = parse_toc(&mut reader, &header).expect_err("oversized TOC length must be rejected");
+    assert!(matches!(err, XarError::InvalidToc(_)), "{err:?}");
+}

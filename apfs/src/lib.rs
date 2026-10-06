@@ -332,7 +332,12 @@ impl<R: Read + Seek> ApfsVolume<R> {
                     self.block_size,
                     obj_id,
                 )?;
-                let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+                // `size` is a u64 from the xattr data-stream record, so it must
+                // not size the allocation directly: a crafted value would ask
+                // for gigabytes up front. Cap the hint; the vec still grows to
+                // whatever read_file_data actually streams from the extents.
+                let cap = usize::try_from(size).unwrap_or(0).min(1 << 20);
+                let mut data = Vec::with_capacity(cap);
                 extents::read_file_data(
                     &mut self.reader,
                     self.block_size,

@@ -155,10 +155,15 @@ impl<'a, R: Read + Seek> ApfsForkReader<'a, R> {
     /// Map a logical offset to backing storage, or to the hole it falls in.
     fn map_offset(&self, logical_offset: u64) -> Mapping {
         for &(log_start, phys_start, length) in &self.extent_map {
-            if logical_offset >= log_start && logical_offset < log_start + length {
+            // log_start and length come from on-disk extent records; cap the
+            // end rather than overflow it (a debug panic, a wrapped range in
+            // release). An extent that would wrap is clamped to u64::MAX, which
+            // still bounds the arithmetic below correctly.
+            let log_end = log_start.saturating_add(length);
+            if logical_offset >= log_start && logical_offset < log_end {
                 return Mapping::Data {
-                    physical: phys_start + (logical_offset - log_start),
-                    available: (log_start + length) - logical_offset,
+                    physical: phys_start.saturating_add(logical_offset - log_start),
+                    available: log_end - logical_offset,
                 };
             }
         }

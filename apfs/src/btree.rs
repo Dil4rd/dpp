@@ -187,33 +187,54 @@ impl BTreeNode {
         let header = ObjectHeader::parse(block)?;
         let node_header = BTreeNodeHeader::parse(&block[ObjectHeader::SIZE..])?;
 
-        let toc_start =
-            ObjectHeader::SIZE + BTreeNodeHeader::SIZE + node_header.btn_table_space_off as usize;
         let fixed_kv = node_header.is_fixed_kv();
 
-        // Key area starts right after the table space
-        let key_area_off = ObjectHeader::SIZE
-            + BTreeNodeHeader::SIZE
-            + node_header.btn_table_space_off as usize
-            + node_header.btn_table_space_len as usize;
+        // Every offset below is derived from untrusted on-disk u16 fields, and
+        // this block is not guaranteed to be a B-tree node: object::read_object
+        // verifies the Fletcher checksum but not the object type, so a stale or
+        // foreign pointer (a volume's own OMAP can outlive the node it mapped)
+        // delivers a checksummed block of some other type here. Each offset is
+        // therefore range-checked and must fail with an error, never panic.
 
-        // Parse BTreeInfo if this is a root node (it's at the end of the value area)
-        let info = if node_header.is_root() {
-            let info_start = block.len() - BTreeInfo::SIZE;
-            Some(BTreeInfo::parse(&block[info_start..])?)
-        } else {
-            None
-        };
-
-        // Value area end: for root nodes, it's before BTreeInfo; for non-root, it's end of block
+        // A root node ends with a 40-byte BTreeInfo footer; the value area ends
+        // in front of it. A block too small to hold the footer is not a node.
         let val_area_end = if node_header.is_root() {
-            block.len() - BTreeInfo::SIZE
+            block.len().checked_sub(BTreeInfo::SIZE).ok_or_else(|| {
+                ApfsError::InvalidBTree(format!(
+                    "root node too small for btree info: {} bytes",
+                    block.len()
+                ))
+            })?
         } else {
             block.len()
         };
 
-        // Parse TOC entries
-        let mut toc = Vec::with_capacity(node_header.btn_nkeys as usize);
+        // Parse BTreeInfo if this is a root node (it sits at val_area_end).
+        let info = if node_header.is_root() {
+            Some(BTreeInfo::parse(&block[val_area_end..])?)
+        } else {
+            None
+        };
+
+        let toc_start =
+            ObjectHeader::SIZE + BTreeNodeHeader::SIZE + node_header.btn_table_space_off as usize;
+        // Key area starts right after the table space.
+        let key_area_off = toc_start + node_header.btn_table_space_len as usize;
+        if toc_start > block.len() || key_area_off > block.len() {
+            return Err(ApfsError::InvalidBTree(format!(
+                "btree node table space out of bounds: toc_start={toc_start}, \
+                 key_area_off={key_area_off}, block_size={}",
+                block.len()
+            )));
+        }
+
+        // Do not let btn_nkeys size the allocation: a u32 count would ask for
+        // tens of gigabytes and abort before any read. Each TOC entry occupies
+        // at least 4 bytes on disk, so the real count cannot exceed
+        // block_size / 4; the read loop still fails cleanly if the block runs
+        // out of TOC bytes before btn_nkeys entries.
+        let toc_capacity = (node_header.btn_nkeys as usize).min(block.len() / 4);
+        let mut toc = Vec::with_capacity(toc_capacity);
         let mut cursor = Cursor::new(&block[toc_start..]);
 
         for _ in 0..node_header.btn_nkeys {
@@ -290,7 +311,15 @@ impl BTreeNode {
         };
 
         let val_off = entry.val_off as usize;
-        let start = self.val_area_end - val_off;
+        // val_off is measured back from val_area_end; an oversized offset would
+        // underflow. Fail closed rather than panic (and keep debug and release
+        // in step — release would otherwise wrap and reject it one check later).
+        let start = self.val_area_end.checked_sub(val_off).ok_or_else(|| {
+            ApfsError::InvalidBTree(format!(
+                "value offset {} exceeds value area end {}",
+                val_off, self.val_area_end
+            ))
+        })?;
         let end = start + len;
         if end > self.block_data.len() || start < self.key_area_off {
             return Err(ApfsError::InvalidBTree(format!(

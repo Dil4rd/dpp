@@ -57,6 +57,17 @@ impl NxSuperblock {
         }
 
         let block_size = cursor.read_u32::<LittleEndian>()?;
+        // block_size sizes every block buffer the reader allocates
+        // (`vec![0u8; block_size]` in object/extents/superblock), so an
+        // unchecked value read from a crafted container is an allocation DoS: a
+        // valid 4 KiB checksum plus block_size = 0xFFFF_FFFF asks for a 4 GiB
+        // buffer. Real APFS containers use a small power of two (4096 in
+        // practice), so reject anything else before it reaches an allocation.
+        if !block_size.is_power_of_two() || !(512..=65536).contains(&block_size) {
+            return Err(ApfsError::Unsupported(format!(
+                "implausible container block size: {block_size}"
+            )));
+        }
         let block_count = cursor.read_u64::<LittleEndian>()?;
         let features = cursor.read_u64::<LittleEndian>()?;
         let readonly_compatible_features = cursor.read_u64::<LittleEndian>()?;
@@ -285,8 +296,16 @@ pub fn find_latest_nxsb<R: Read + Seek>(
     let mut best_xid: u64 = 0;
 
     for i in 0..count as u64 {
-        let block_num = base + i;
-        let offset = block_num * block_size as u64;
+        // base and count come from the superblock; a wild value must not
+        // overflow the offset computation (a debug panic, or a wrapped seek to
+        // the wrong block in release). Past the addressable range there is
+        // nothing to scan, so stop.
+        let Some(block_num) = base.checked_add(i) else {
+            break;
+        };
+        let Some(offset) = block_num.checked_mul(block_size as u64) else {
+            break;
+        };
 
         reader.seek(SeekFrom::Start(offset))?;
         let mut block = vec![0u8; block_size as usize];
@@ -378,5 +397,35 @@ mod tests {
 
         let result = NxSuperblock::parse(&block);
         assert!(matches!(result, Err(ApfsError::InvalidMagic(0xDEADBEEF))));
+    }
+
+    /// A block size field read from a crafted container must be rejected before
+    /// it sizes a `vec![0u8; block_size]` allocation (a 4 GiB alloc otherwise).
+    #[test]
+    fn test_nxsb_rejects_implausible_block_size() {
+        let mut block = vec![0u8; 4096];
+        block[24..28].copy_from_slice(&0x01u32.to_le_bytes()); // type = NX_SUPERBLOCK
+        block[32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
+        // block_size (offset 36) = u32::MAX — valid magic, implausible size.
+        block[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        let result = NxSuperblock::parse(&block);
+        assert!(
+            matches!(result, Err(ApfsError::Unsupported(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A non-power-of-two block size is equally rejected.
+    #[test]
+    fn test_nxsb_rejects_non_power_of_two_block_size() {
+        let mut block = vec![0u8; 4096];
+        block[24..28].copy_from_slice(&0x01u32.to_le_bytes());
+        block[32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
+        block[36..40].copy_from_slice(&5000u32.to_le_bytes());
+        let result = NxSuperblock::parse(&block);
+        assert!(
+            matches!(result, Err(ApfsError::Unsupported(_))),
+            "{result:?}"
+        );
     }
 }

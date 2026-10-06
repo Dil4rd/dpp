@@ -69,13 +69,27 @@ impl ObjectHeader {
     }
 }
 
+/// Byte offset of a block, failing instead of overflowing.
+///
+/// `block_number` comes from on-disk pointers (OMAP targets, child OIDs) that a
+/// corrupt or foreign block can set arbitrarily. Multiplying an unchecked value
+/// by `block_size` panics in debug and silently wraps to the wrong offset in
+/// release, so a value past the addressable range is rejected here.
+fn block_offset(block_number: u64, block_size: u32) -> Result<u64> {
+    block_number.checked_mul(block_size as u64).ok_or_else(|| {
+        ApfsError::CorruptedData(format!(
+            "block {block_number} overflows the device address space"
+        ))
+    })
+}
+
 /// Read a full block at the given block number, verify its checksum, and parse the header.
 pub fn read_object<R: Read + Seek>(
     reader: &mut R,
     block_number: u64,
     block_size: u32,
 ) -> Result<(ObjectHeader, Vec<u8>)> {
-    let offset = block_number * block_size as u64;
+    let offset = block_offset(block_number, block_size)?;
     reader.seek(SeekFrom::Start(offset))?;
 
     let mut block = vec![0u8; block_size as usize];
@@ -95,10 +109,26 @@ pub fn read_block<R: Read + Seek>(
     block_number: u64,
     block_size: u32,
 ) -> Result<Vec<u8>> {
-    let offset = block_number * block_size as u64;
+    let offset = block_offset(block_number, block_size)?;
     reader.seek(SeekFrom::Start(offset))?;
 
     let mut block = vec![0u8; block_size as usize];
     reader.read_exact(&mut block)?;
     Ok(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A block number that overflows the byte offset must fail, not panic in
+    /// debug or seek to a wrapped offset in release.
+    #[test]
+    fn read_object_rejects_overflowing_block_number() {
+        let mut reader = Cursor::new(vec![0u8; 4096]);
+        let err = read_object(&mut reader, u64::MAX, 4096)
+            .expect_err("an overflowing block number must be rejected");
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+    }
 }

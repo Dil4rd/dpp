@@ -25,6 +25,9 @@ pub enum XarError {
 
     #[error("invalid path: {0}")]
     InvalidPath(String),
+
+    #[error("entry declares {size} uncompressed bytes, over the limit of {limit}")]
+    OutputTooLarge { size: u64, limit: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, XarError>;

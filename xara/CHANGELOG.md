@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `XarArchive::set_max_file_size` and `DEFAULT_MAX_FILE_SIZE` (1 GiB): a reader
+  handling untrusted archives can bound the size `read_file` buffers in memory.
+  An entry declaring more is rejected with `XarError::OutputTooLarge` before the
+  heap is read. Unbounded by default; `read_file_to` still streams.
+
 ### Fixed
 
 - Cap the declared uncompressed TOC length. The TOC decompresses into a buffer

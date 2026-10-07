@@ -29,6 +29,9 @@ pub enum ApfsError {
     #[error("no volume found in container")]
     NoVolume,
 
+    #[error("file size {size} exceeds the in-memory limit of {limit} bytes")]
+    OutputTooLarge { size: u64, limit: u64 },
+
     #[error("decmpfs: {0}")]
     Compression(#[from] cmpfs::CmpfsError),
 }

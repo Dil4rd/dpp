@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ApfsVolume::set_max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (1 GiB): a reader
+  handling untrusted volumes can bound the size `read_file` buffers in memory. A
+  file whose resolved (decompressed) size exceeds the limit is rejected with
+  `ApfsError::OutputTooLarge` before reading. Unbounded by default; the
+  streaming readers are unaffected.
+
 ### Fixed
 
 - Harden B-tree parsing: out-of-range `btn_table_space_off`/`val_off` and an

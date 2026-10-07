@@ -20,6 +20,9 @@ pub enum HfsPlusError {
     #[error("corrupted data: {0}")]
     CorruptedData(String),
 
+    #[error("file size {size} exceeds the in-memory limit of {limit} bytes")]
+    OutputTooLarge { size: u64, limit: u64 },
+
     #[error("unsupported version: {0}")]
     UnsupportedVersion(u16),
 

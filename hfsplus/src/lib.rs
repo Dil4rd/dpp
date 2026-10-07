@@ -121,7 +121,15 @@ pub struct HfsVolume<R: Read + Seek> {
     /// attributes tree from failing `open` for callers that never ask for an
     /// extended attribute.
     attributes_btree_header: Option<Option<btree::BTreeHeaderRecord>>,
+    /// Largest file [`Self::read_file`] will buffer in memory; `None` is
+    /// unbounded. Does not affect the streaming readers.
+    max_in_memory: Option<u64>,
 }
+
+/// Suggested value for [`HfsVolume::set_max_in_memory`] when reading untrusted
+/// volumes: generous for real files, but a bound against a file that declares a
+/// huge size.
+pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
 
 impl<R: Read + Seek> HfsVolume<R> {
     /// Open and validate an HFS+/HFSX volume
@@ -142,7 +150,14 @@ impl<R: Read + Seek> HfsVolume<R> {
             catalog_btree_header,
             extents_btree_header,
             attributes_btree_header: None,
+            max_in_memory: None,
         })
+    }
+
+    /// Set the largest file [`Self::read_file`] will buffer in memory, or `None`
+    /// for unbounded (the default). See [`DEFAULT_MAX_IN_MEMORY`].
+    pub fn set_max_in_memory(&mut self, max: Option<u64>) {
+        self.max_in_memory = max;
     }
 
     /// Access the parsed volume header
@@ -314,6 +329,13 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Transparently compressed files are decompressed; see [`Self::stat`] to
     /// detect one first.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        if let Some(limit) = self.max_in_memory {
+            let size = self.stat(path)?.size;
+            if size > limit {
+                return Err(HfsPlusError::OutputTooLarge { size, limit });
+            }
+        }
+
         let file_record = self.resolve_path_to_file(path)?;
 
         if let Some(header) = self.compression(file_record.file_id)? {

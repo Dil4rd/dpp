@@ -113,7 +113,15 @@ pub struct ApfsVolume<R: Read + Seek> {
     vol_omap_root_block: u64,
     catalog_root_block: u64,
     info: VolumeInfo,
+    /// Largest file [`Self::read_file`] will buffer in memory; `None` is
+    /// unbounded. Does not affect the streaming readers.
+    max_in_memory: Option<u64>,
 }
+
+/// Suggested value for [`ApfsVolume::set_max_in_memory`] when reading untrusted
+/// volumes: generous for real files, but a bound against a file (e.g. a decmpfs
+/// bomb) that declares a huge size.
+pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
 
 impl<R: Read + Seek> ApfsVolume<R> {
     /// Open an APFS container and mount the first volume.
@@ -179,7 +187,14 @@ impl<R: Read + Seek> ApfsVolume<R> {
             vol_omap_root_block,
             catalog_root_block,
             info,
+            max_in_memory: None,
         })
+    }
+
+    /// Set the largest file [`Self::read_file`] will buffer in memory, or `None`
+    /// for unbounded (the default). See [`DEFAULT_MAX_IN_MEMORY`].
+    pub fn set_max_in_memory(&mut self, max: Option<u64>) {
+        self.max_in_memory = max;
     }
 
     /// Get volume metadata
@@ -245,8 +260,19 @@ impl<R: Read + Seek> ApfsVolume<R> {
         Ok(())
     }
 
-    /// Read an entire file into memory
+    /// Read an entire file into memory.
+    ///
+    /// When a limit is set with [`Self::set_max_in_memory`], a file whose
+    /// resolved size (decompressed, for a compressed file) exceeds it is
+    /// rejected with [`ApfsError::OutputTooLarge`] before any bytes are read.
+    /// Unbounded by default; the streaming readers ignore the limit.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        if let Some(limit) = self.max_in_memory {
+            let size = self.stat(path)?.size;
+            if size > limit {
+                return Err(ApfsError::OutputTooLarge { size, limit });
+            }
+        }
         let mut buf = Vec::new();
         self.read_file_to(path, &mut buf)?;
         Ok(buf)

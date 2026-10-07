@@ -141,17 +141,27 @@ fn decode_lzfse_exact(compressed: &[u8], buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Suggested value for [`DmgReaderOptions::max_in_memory`] when handling
+/// untrusted images: generous for real partitions, but far below a crafted
+/// `sector_count` that would otherwise drive a multi-gigabyte allocation.
+pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
+
 /// Options for DMG reader
 #[derive(Debug, Clone)]
 pub struct DmgReaderOptions {
     /// Whether to verify checksums when opening the DMG
     pub verify_checksums: bool,
+    /// Largest decompressed partition the Vec-returning `decompress_*` methods
+    /// will assemble in memory. `None` (the default) is unbounded; the
+    /// streaming `*_to` methods ignore it. See [`DEFAULT_MAX_IN_MEMORY`].
+    pub max_in_memory: Option<u64>,
 }
 
 impl Default for DmgReaderOptions {
     fn default() -> Self {
         Self {
             verify_checksums: true,
+            max_in_memory: None,
         }
     }
 }
@@ -161,6 +171,7 @@ pub struct DmgReader<R> {
     reader: R,
     koly: KolyHeader,
     partitions: Vec<PartitionEntry>,
+    max_in_memory: Option<u64>,
 }
 
 impl<R: Read + Seek> DmgReader<R> {
@@ -194,7 +205,18 @@ impl<R: Read + Seek> DmgReader<R> {
             reader,
             koly,
             partitions,
+            max_in_memory: options.max_in_memory,
         })
+    }
+
+    /// Error if assembling `bytes` in memory would exceed the configured limit.
+    fn enforce_in_memory_limit(&self, bytes: u64) -> Result<()> {
+        if let Some(limit) = self.max_in_memory
+            && bytes > limit
+        {
+            return Err(DppError::OutputTooLarge { size: bytes, limit });
+        }
+        Ok(())
     }
 
     /// Verify the data fork checksum
@@ -288,12 +310,11 @@ impl<R: Read + Seek> DmgReader<R> {
             .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
             .clone();
 
-        let total_size =
-            usize::try_from(sector_bytes(partition.block_map.sector_count)?).map_err(|_| {
-                DppError::InvalidBlockMap(
-                    "partition size exceeds this platform's address space".into(),
-                )
-            })?;
+        let total_bytes = sector_bytes(partition.block_map.sector_count)?;
+        self.enforce_in_memory_limit(total_bytes)?;
+        let total_size = usize::try_from(total_bytes).map_err(|_| {
+            DppError::InvalidBlockMap("partition size exceeds this platform's address space".into())
+        })?;
         let mut output = vec![0u8; total_size];
 
         for block_run in &partition.block_map.block_runs {
@@ -551,7 +572,9 @@ impl<R: Read + Seek> DmgReader<R> {
     /// Decompress all partitions into a single raw disk image
     pub fn decompress_all(&mut self) -> Result<Vec<u8>> {
         let total_sectors = self.koly.sector_count;
-        let total_size = usize::try_from(sector_bytes(total_sectors)?).map_err(|_| {
+        let total_bytes = sector_bytes(total_sectors)?;
+        self.enforce_in_memory_limit(total_bytes)?;
+        let total_size = usize::try_from(total_bytes).map_err(|_| {
             DppError::InvalidBlockMap("image size exceeds this platform's address space".into())
         })?;
         let mut output = vec![0u8; total_size];
@@ -779,12 +802,11 @@ impl<R: Read + Seek> DmgReader<R> {
             .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
             .clone();
 
-        let total_size =
-            usize::try_from(sector_bytes(partition.block_map.sector_count)?).map_err(|_| {
-                DppError::InvalidBlockMap(
-                    "partition size exceeds this platform's address space".into(),
-                )
-            })?;
+        let total_bytes = sector_bytes(partition.block_map.sector_count)?;
+        self.enforce_in_memory_limit(total_bytes)?;
+        let total_size = usize::try_from(total_bytes).map_err(|_| {
+            DppError::InvalidBlockMap("partition size exceeds this platform's address space".into())
+        })?;
 
         // Phase 1: Sequential I/O — read all compressed blocks
         let mut blocks = Vec::new();
@@ -1052,6 +1074,36 @@ mod tests {
     fn block_buf_len_rejects_implausible_block_size() {
         assert!(block_buf_len(MAX_BLOCK_BYTES + 1).is_err());
         assert_eq!(block_buf_len(4096).unwrap(), 4096);
+    }
+
+    /// With a configured `max_in_memory`, a partition whose size exceeds it is
+    /// rejected before the output buffer is allocated.
+    #[test]
+    fn decompress_partition_honors_in_memory_limit() {
+        let mut koly_bytes = vec![0u8; 512];
+        koly_bytes[0..4].copy_from_slice(b"koly");
+        let koly = KolyHeader::read(&mut Cursor::new(koly_bytes)).unwrap();
+
+        // mish declaring a huge sector_count (offset 16) and no block runs.
+        let mut mish = vec![0u8; 204];
+        mish[0..4].copy_from_slice(b"mish");
+        mish[16..24].copy_from_slice(&(1u64 << 30).to_be_bytes());
+        let block_map = MishHeader::from_bytes(&mish).unwrap();
+
+        let mut dmg = DmgReader {
+            reader: Cursor::new(Vec::new()),
+            koly,
+            partitions: vec![PartitionEntry {
+                name: "p".into(),
+                id: 0,
+                attributes: 0,
+                block_map,
+            }],
+            max_in_memory: Some(1024),
+        };
+
+        let err = dmg.decompress_partition(0).unwrap_err();
+        assert!(matches!(err, DppError::OutputTooLarge { .. }), "{err:?}");
     }
 
     fn zlib_compress(data: &[u8]) -> Vec<u8> {

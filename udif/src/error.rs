@@ -63,4 +63,8 @@ pub enum DppError {
     /// Checksum mismatch
     #[error("checksum mismatch: expected {expected:#x}, got {actual:#x}")]
     ChecksumMismatch { expected: u32, actual: u32 },
+
+    /// A partition's decompressed size exceeds the reader's in-memory limit.
+    #[error("decompressed size {size} exceeds the in-memory limit of {limit} bytes")]
+    OutputTooLarge { size: u64, limit: u64 },
 }

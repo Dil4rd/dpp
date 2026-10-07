@@ -553,6 +553,7 @@ fn test_checksum_verification_disabled() {
     // Read with checksums disabled
     let options = reader::DmgReaderOptions {
         verify_checksums: false,
+        ..Default::default()
     };
     let mut reader = DmgReader::with_options(Cursor::new(&dmg_buf), options).unwrap();
     let extracted = reader.decompress_partition(0).unwrap();
@@ -602,6 +603,7 @@ fn test_dmg_archive_with_options() {
     // Open with custom options
     let options = reader::DmgReaderOptions {
         verify_checksums: false,
+        ..Default::default()
     };
     let mut archive = DmgArchive::open_with_options(&temp_path, options).unwrap();
     let extracted = archive.extract_partition(0).unwrap();

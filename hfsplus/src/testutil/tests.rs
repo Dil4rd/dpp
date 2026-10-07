@@ -464,3 +464,22 @@ fn test_synthetic_open_file_streaming() {
     reader.read_to_end(&mut buf).unwrap();
     assert_eq!(buf, b"Hello, World!\n");
 }
+
+#[test]
+fn read_file_honors_max_in_memory() {
+    use crate::HfsPlusError;
+    let image = make_test_image();
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+
+    // "Hello, World!\n" is 14 bytes; a 4-byte limit must reject it up front.
+    vol.set_max_in_memory(Some(4));
+    let err = vol.read_file("/hello.txt").unwrap_err();
+    assert!(
+        matches!(err, HfsPlusError::OutputTooLarge { .. }),
+        "{err:?}"
+    );
+
+    // A generous limit still reads the file.
+    vol.set_max_in_memory(Some(1 << 20));
+    assert_eq!(vol.read_file("/hello.txt").unwrap(), b"Hello, World!\n");
+}

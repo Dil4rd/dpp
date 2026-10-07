@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `HfsVolume::set_max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (1 GiB): a reader
+  handling untrusted volumes can bound the size `read_file` buffers in memory. A
+  file whose resolved (decompressed) size exceeds the limit is rejected with
+  `HfsPlusError::OutputTooLarge` before reading. Unbounded by default; the
+  streaming readers are unaffected.
+
 ### Fixed
 
 - Validate the volume header `block_size` (a power of two, 512..=65536). A

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `DmgReaderOptions::max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (1 GiB): a
+  reader handling untrusted images can bound the size the Vec-returning
+  `decompress_*` methods assemble in memory. A partition larger than the limit
+  is rejected with `DppError::OutputTooLarge` before allocating. Defaults to
+  `None` (unbounded); the streaming `*_to` methods are unaffected.
+
 ### Fixed
 
 - Bound allocations and block-map arithmetic driven by untrusted header fields.

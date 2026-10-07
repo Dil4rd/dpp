@@ -201,6 +201,7 @@ fn cmd_extract(args: &[String]) -> Result<()> {
     println!("Opening {}...", dmg_path);
     let options = DmgReaderOptions {
         verify_checksums: !fast_mode,
+        ..Default::default()
     };
     let mut archive = DmgArchive::open_with_options(dmg_path, options)?;
 
@@ -227,6 +228,7 @@ fn cmd_extract_all(args: &[String]) -> Result<()> {
     println!("Opening {}...", dmg_path);
     let options = DmgReaderOptions {
         verify_checksums: !fast_mode,
+        ..Default::default()
     };
     let mut archive = DmgArchive::open_with_options(dmg_path, options)?;
 
@@ -258,6 +260,7 @@ fn cmd_extract_partition(args: &[String]) -> Result<()> {
     println!("Opening {}...", dmg_path);
     let options = DmgReaderOptions {
         verify_checksums: !fast_mode,
+        ..Default::default()
     };
     let mut archive = DmgArchive::open_with_options(dmg_path, options)?;
 

@@ -16,10 +16,11 @@ pub use extract::ExtractStats;
 
 use std::io::{Read, Seek, Write};
 
-/// Suggested value for [`XarArchive::set_max_file_size`] when reading untrusted
-/// archives: generous for real payloads, but a bound against a decompression
-/// bomb that declares a huge uncompressed size.
-pub const DEFAULT_MAX_FILE_SIZE: u64 = 1 << 30; // 1 GiB
+/// Default for [`XarArchive::set_max_file_size`]: the largest entry
+/// [`XarArchive::read_file`] buffers in memory unless the caller raises or
+/// disables the limit. Generous for real payloads, but a bound against a
+/// decompression bomb that declares a huge uncompressed size.
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 4 << 30; // 4 GiB
 
 /// XAR archive reader
 pub struct XarArchive<R: Read + Seek> {
@@ -29,6 +30,7 @@ pub struct XarArchive<R: Read + Seek> {
     pub(crate) heap_offset: u64,
     /// Largest entry [`Self::read_file`] will buffer in memory; `None` is
     /// unbounded. Does not affect [`Self::read_file_to`], which streams.
+    /// Starts at [`DEFAULT_MAX_FILE_SIZE`].
     max_file_size: Option<u64>,
 }
 
@@ -42,14 +44,19 @@ impl<R: Read + Seek> XarArchive<R> {
             header,
             files,
             heap_offset,
-            max_file_size: None,
+            max_file_size: Some(DEFAULT_MAX_FILE_SIZE),
         })
     }
 
     /// Set the largest entry [`Self::read_file`] will buffer in memory, or
-    /// `None` for unbounded (the default). See [`DEFAULT_MAX_FILE_SIZE`].
+    /// `None` for unbounded. Defaults to [`DEFAULT_MAX_FILE_SIZE`].
     pub fn set_max_file_size(&mut self, max: Option<u64>) {
         self.max_file_size = max;
+    }
+
+    /// The current [`Self::set_max_file_size`] limit.
+    pub fn max_file_size(&self) -> Option<u64> {
+        self.max_file_size
     }
 
     /// Access the parsed header
@@ -70,10 +77,20 @@ impl<R: Read + Seek> XarArchive<R> {
     /// Read a file entry into memory.
     ///
     /// Rejects an entry whose declared uncompressed size exceeds the limit set
-    /// by [`Self::set_max_file_size`] (unbounded by default), before the heap
-    /// is read. Use [`Self::read_file_to`] to stream without buffering.
+    /// by [`Self::set_max_file_size`] ([`DEFAULT_MAX_FILE_SIZE`] unless
+    /// changed), before the heap is read. Use [`Self::read_file_to`] to stream
+    /// without buffering.
     pub fn read_file(&mut self, file: &XarFile) -> Result<Vec<u8>> {
-        if let Some(limit) = self.max_file_size
+        self.read_file_within(file, self.max_file_size)
+    }
+
+    /// [`Self::read_file`] against an explicit limit instead of the archive's.
+    pub(crate) fn read_file_within(
+        &mut self,
+        file: &XarFile,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        if let Some(limit) = limit
             && let Some(data) = &file.data
             && data.size > limit
         {
@@ -162,5 +179,66 @@ mod tests {
         };
         let err = archive.read_file(&file).unwrap_err();
         assert!(matches!(err, XarError::OutputTooLarge { .. }), "{err:?}");
+    }
+
+    /// A XAR with one top-level gzip entry per `(path, declared size)` and an
+    /// empty heap: enough to reach the size checks, which run before any read.
+    pub(crate) fn xar_declaring(entries: &[(&str, u64)]) -> Vec<u8> {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write as _;
+
+        let mut toc = String::from("<?xml version=\"1.0\"?><xar><toc>");
+        for (id, (name, size)) in entries.iter().enumerate() {
+            toc.push_str(&format!(
+                "<file id=\"{}\"><type>file</type><name>{name}</name><data>\
+                 <offset>0</offset><length>1</length><size>{size}</size>\
+                 <encoding style=\"application/x-gzip\"/></data></file>",
+                id + 1
+            ));
+        }
+        toc.push_str("</toc></xar>");
+
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(toc.as_bytes()).unwrap();
+        let compressed = zlib.finish().unwrap();
+
+        let mut xar = Vec::new();
+        xar.extend_from_slice(&header::XAR_MAGIC.to_be_bytes());
+        xar.extend_from_slice(&28u16.to_be_bytes());
+        xar.extend_from_slice(&1u16.to_be_bytes());
+        xar.extend_from_slice(&(compressed.len() as u64).to_be_bytes());
+        xar.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        xar.extend_from_slice(&0u32.to_be_bytes()); // no checksum
+        xar.extend_from_slice(&compressed);
+        xar
+    }
+
+    #[test]
+    fn open_starts_with_the_default_limit() {
+        let xar = XarArchive::open(Cursor::new(xar_declaring(&[]))).unwrap();
+        assert_eq!(xar.max_file_size(), Some(DEFAULT_MAX_FILE_SIZE));
+    }
+
+    #[test]
+    fn default_limit_rejects_entry_over_it() {
+        let over = DEFAULT_MAX_FILE_SIZE + 1;
+        let mut xar = XarArchive::open(Cursor::new(xar_declaring(&[("big", over)]))).unwrap();
+        let entry = xar.find("big").unwrap().clone();
+        let err = xar.read_file(&entry).unwrap_err();
+        assert!(
+            matches!(err, XarError::OutputTooLarge { size, limit } if size == over && limit == DEFAULT_MAX_FILE_SIZE),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn disabled_limit_reaches_the_heap() {
+        let over = DEFAULT_MAX_FILE_SIZE + 1;
+        let mut xar = XarArchive::open(Cursor::new(xar_declaring(&[("big", over)]))).unwrap();
+        xar.set_max_file_size(None);
+        let entry = xar.find("big").unwrap().clone();
+        // The heap is empty, so the read fails, but past the size check.
+        let err = xar.read_file(&entry).unwrap_err();
+        assert!(!matches!(err, XarError::OutputTooLarge { .. }), "{err:?}");
     }
 }

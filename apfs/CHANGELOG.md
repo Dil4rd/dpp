@@ -9,13 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `ApfsVolume::set_max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (1 GiB): a reader
-  handling untrusted volumes can bound the size `read_file` buffers in memory. A
-  file whose resolved (decompressed) size exceeds the limit is rejected with
-  `ApfsError::OutputTooLarge` before reading. Unbounded by default; the
-  streaming readers are unaffected.
+- `ApfsVolume::set_max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (4 GiB): the
+  largest file `read_file` buffers in memory, checked against its resolved
+  (decompressed) size before its contents are read, and the largest extended
+  attribute any read loads.
+
+### Changed
+
+- **Breaking:** in-memory reads are bounded by default. A volume opens with a
+  4 GiB limit; raise it with `set_max_in_memory(Some(n))` or remove it with
+  `set_max_in_memory(None)`. File contents read through `read_file_to` or
+  `open_file` are not limited.
+- **Breaking:** new `ApfsError::OutputTooLarge` variant.
 
 ### Fixed
+
+- B-tree lookups and scans no longer overflow the stack on a node that points
+  at itself or an ancestor: each child must sit one level below its parent,
+  trees are capped at 16 levels, and a scan refuses a node reached twice.
+- `walk` no longer overflows the stack on a directory cycle; it refuses a
+  directory reached twice and nesting past 1024 levels.
+- A data-stream xattr larger than its extents is rejected before it is read,
+  so a crafted sparse attribute cannot materialise its holes in memory.
+- An extent whose physical offset overflows is rejected instead of panicking
+  in debug builds and reading the wrong data in release.
+- Keys stored out of order are reported as `InvalidBTree` rather than tripping
+  a debug assertion.
 
 - Harden B-tree parsing: out-of-range `btn_table_space_off`/`val_off` and an
   untrusted `btn_nkeys` allocation count now return `ApfsError::InvalidBTree`

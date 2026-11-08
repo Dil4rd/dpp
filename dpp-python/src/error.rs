@@ -137,6 +137,7 @@ fn apfs_to_pyerr(apfs_err: &dpp::apfs::ApfsError, top: &dpp::DppError) -> PyErr 
         | A::CorruptedData(_)
         | A::NoVolume => InvalidFormatError::new_err(top.to_string()),
         A::Unsupported(_) => UnsupportedError::new_err(top.to_string()),
+        A::OutputTooLarge { .. } => LimitExceededError::new_err(top.to_string()),
         A::Compression(e) => compression_to_pyerr(e, top),
     }
 }

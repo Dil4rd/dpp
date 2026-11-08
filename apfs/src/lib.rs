@@ -119,10 +119,12 @@ pub struct ApfsVolume<R: Read + Seek> {
     max_in_memory: Option<u64>,
 }
 
-/// Suggested value for [`ApfsVolume::set_max_in_memory`] when reading untrusted
-/// volumes: generous for real files, but a bound against a file (e.g. a decmpfs
-/// bomb) that declares a huge size.
-pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
+/// The in-memory limit a volume starts with: the largest file
+/// [`ApfsVolume::read_file`] buffers, and the largest extended attribute any
+/// read loads. Generous for real files, but a bound against one (a decmpfs bomb,
+/// say) that declares a huge size. Change it with
+/// [`ApfsVolume::set_max_in_memory`].
+pub const DEFAULT_MAX_IN_MEMORY: u64 = 4 << 30; // 4 GiB
 
 /// Deepest directory nesting [`ApfsVolume::walk`] descends into. Real volumes
 /// are far shallower; the bound keeps a crafted chain of directories from
@@ -298,13 +300,13 @@ impl<R: Read + Seek> ApfsVolume<R> {
             vol_omap_root_block,
             catalog_root_block,
             info,
-            max_in_memory: None,
+            max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
         })
     }
 
     /// Set the largest file [`Self::read_file`] will buffer in memory, and the
-    /// largest extended attribute any read loads, or `None` for unbounded (the
-    /// default). See [`DEFAULT_MAX_IN_MEMORY`].
+    /// largest extended attribute any read loads. A volume starts at
+    /// [`DEFAULT_MAX_IN_MEMORY`]; `None` removes the bound.
     pub fn set_max_in_memory(&mut self, max: Option<u64>) {
         self.max_in_memory = max;
     }
@@ -374,12 +376,12 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
     /// Read an entire file into memory.
     ///
-    /// When a limit is set with [`Self::set_max_in_memory`], a file whose
-    /// resolved size (decompressed, for a compressed file) exceeds it is
-    /// rejected with [`ApfsError::OutputTooLarge`] before its contents are
-    /// read. Resolving the size reads the file's decmpfs attribute, which the
-    /// same limit bounds. Unbounded by default; the streaming readers do not
-    /// limit file contents.
+    /// A file whose resolved size (decompressed, for a compressed file) exceeds
+    /// the in-memory limit — [`DEFAULT_MAX_IN_MEMORY`] unless changed with
+    /// [`Self::set_max_in_memory`] — is rejected with
+    /// [`ApfsError::OutputTooLarge`] before its contents are read. Resolving
+    /// the size reads the file's decmpfs attribute, which the same limit
+    /// bounds. The streaming readers do not limit file contents.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         if let Some(limit) = self.max_in_memory {
             let size = self.stat(path)?.size;

@@ -88,7 +88,13 @@ pub fn read_file_data<R: Read + Seek, W: Write>(
             let remaining_in_extent = extent_length - extent_offset;
             let to_read = remaining_in_file.min(remaining_in_extent).min(block_size) as usize;
 
-            reader.seek(SeekFrom::Start(phys_start + extent_offset))?;
+            let offset = phys_start.checked_add(extent_offset).ok_or_else(|| {
+                ApfsError::CorruptedData(format!(
+                    "extent at physical block {} runs past the device address space",
+                    record.value.phys_block_num
+                ))
+            })?;
+            reader.seek(SeekFrom::Start(offset))?;
             reader.read_exact(&mut buf[..to_read])?;
             writer.write_all(&buf[..to_read])?;
 

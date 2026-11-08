@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `vec![0u8; n]` / `Vec::with_capacity(n)` directly from chunk
   `compressed_size`/`uncompressed_size` and CPIO `namesize`/`filesize` before
   the backing bytes were read, so a crafted field forced a multi-gigabyte
-  allocation. Reads now grow with the input and decompression hints are
-  capped.
+  allocation. Reads now reserve at most 16 MiB up front and grow with the
+  input, and decompression hints are capped.
 - An XZ chunk stops decoding one byte past its declared `uncompressed_size`,
   so a bomb declaring a small size is rejected without being inflated. The
   sequential path streams each chunk to the writer; the `parallel` path stops

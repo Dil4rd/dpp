@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   block run's output window instead of indexing an output buffer out of range
   (previously a panic in release). Covers the sequential and `parallel`
   decompression paths.
+- The Vec-returning `decompress_*` methods allocate their output fallibly. A
+  crafted partition size the allocator cannot provide now returns an
+  `OutOfMemory` I/O error instead of aborting the process.
 
 ## [0.4.2] - 2026-10-06
 

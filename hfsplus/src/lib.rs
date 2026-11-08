@@ -254,13 +254,15 @@ impl<R: Read + Seek> HfsVolume<R> {
             Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
             Some(attributes::AttrValue::Fork(fork)) => {
                 let mut data = Vec::new();
-                extents::read_fork_data(
+                extents::read_fork_with(
                     &mut self.reader,
-                    &self.header,
-                    &self.extents_btree_header,
+                    self.header.block_size,
                     &fork,
                     file_id,
                     &mut data,
+                    |reader, start| {
+                        attributes::lookup_extents(reader, &attributes, file_id, name, start)
+                    },
                 )?;
                 Ok(Some(data))
             }
@@ -313,6 +315,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                 &self.extents_btree_header,
                 &file_record.resource_fork,
                 file_record.file_id,
+                extents::FORK_TYPE_RESOURCE,
                 &mut data,
             )?;
             Some(data)
@@ -357,6 +360,7 @@ impl<R: Read + Seek> HfsVolume<R> {
             &self.extents_btree_header,
             &file_record.data_fork,
             file_record.file_id,
+            extents::FORK_TYPE_DATA,
             &mut buf,
         )?;
 
@@ -410,6 +414,7 @@ impl<R: Read + Seek> HfsVolume<R> {
             &self.extents_btree_header,
             &file_record.data_fork,
             file_record.file_id,
+            extents::FORK_TYPE_DATA,
             &mut writer,
         )
     }

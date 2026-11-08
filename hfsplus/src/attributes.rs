@@ -137,6 +137,45 @@ pub fn lookup<R: Read + Seek>(
     parse_value(record).map(Some)
 }
 
+/// Overflow extents of an attribute fork: the `kHFSPlusAttrExtents` record
+/// keyed `(file_id, name, start_block)`, or an empty list when there is none.
+///
+/// An attribute fork of more than eight extents keeps the rest here, in the
+/// Attributes B-tree, not in the Extents Overflow B-tree file forks use.
+pub fn lookup_extents<R: Read + Seek>(
+    reader: &mut R,
+    attributes_btree: &BTreeHeaderRecord,
+    file_id: u32,
+    name: &str,
+    start_block: u32,
+) -> Result<Vec<ExtentDescriptor>> {
+    let name = unicode::string_to_utf16(name);
+    let comparator = |record: &[u8]| compare_key(record, file_id, &name, start_block);
+
+    let Some((node, index)) = btree::search_btree(reader, attributes_btree, &comparator)? else {
+        return Ok(Vec::new());
+    };
+    let record = node.record_data(index)?;
+    let key = AttrKey::parse(record)?;
+    let value = record.get(key.value_offset..).unwrap_or_default();
+    match be_u32(value, 0)? {
+        // recordType u32, reserved u32, HFSPlusExtentRecord
+        RECORD_TYPE_EXTENTS => (0..8)
+            .map(|i| {
+                Ok(ExtentDescriptor {
+                    start_block: be_u32(value, 8 + i * 8)?,
+                    block_count: be_u32(value, 12 + i * 8)?,
+                })
+            })
+            .collect(),
+        other => Err(HfsPlusError::CorruptedData(format!(
+            "attribute {:?} on file {file_id}: expected an extents record at block \
+             {start_block}, found record type {other:#x}",
+            String::from_utf16_lossy(&name)
+        ))),
+    }
+}
+
 /// Names of every extended attribute on a file, in on-disk order.
 ///
 /// Scans the leaves from the start of the tree rather than descending to the

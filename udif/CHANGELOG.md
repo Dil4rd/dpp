@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   largest partition the Vec-returning `decompress_*` methods assemble in
   memory. A larger one is rejected with `DppError::OutputTooLarge` before
   allocating. The streaming `*_to` methods are not bounded by it.
+- `DmgReaderOptions::max_output` and `DEFAULT_MAX_OUTPUT` (64 GiB): the largest
+  partition the streaming `*_to` methods write, checked against its declared
+  size before writing. A larger one is rejected with `DppError::OutputTooLarge`.
 
 ### Changed
 
@@ -21,7 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   value or disable it with `None`.
 - **Breaking:** new `DmgReaderOptions::max_in_memory` field. Struct literals
   must set it or end with `..Default::default()`.
+- **Breaking:** streamed output is bounded by default. Options start with
+  `max_output: Some(DEFAULT_MAX_OUTPUT)`; raise it or disable it with `None`.
+  The new `max_output` field also breaks struct literals, as above.
 - **Breaking:** new `DppError::OutputTooLarge` variant.
+- **Breaking:** block maps must list runs in order, without overlap and inside
+  their partition and the data fork. The streaming and `parallel` paths reject
+  one that does not with `DppError::InvalidBlockMap`; real images comply.
 
 ### Fixed
 
@@ -36,6 +45,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The Vec-returning `decompress_*` methods allocate their output fallibly. A
   crafted partition size the allocator cannot provide now returns an
   `OutOfMemory` I/O error instead of aborting the process.
+- LZFSE blocks decode straight into the output and stop one byte past the
+  declared size. A few hundred KiB of crafted input could previously inflate
+  to gigabytes before the size check ran, in every decompression path.
+- Streaming decompression cannot write more than the partition's declared
+  size. A tiny image could previously make it write terabytes of zeros, and
+  overlapping runs were written at the wrong offset.
+- The `parallel` path reads and decodes runs in batches of about 64 MiB
+  instead of reading every run first, and checks the block map before
+  reading: peak memory on a 1 GiB image drops from about 2.0 GB to 1.1 GB.
+  Runs pointing at the same extent can no longer multiply the bytes read.
+- Verifying the data-fork checksum on open streams the data fork instead of
+  reading it into memory (1.0 GB to 47 MB peak on a 1 GB image).
+- Every block run's stored bytes are checked to lie inside the data fork, with
+  checked offset arithmetic (previously a panic in debug and a wrapped offset
+  in release). `uncompressed_size`, `compressed_size` and `stats()` saturate
+  instead of overflowing.
 
 ## [0.4.2] - 2026-10-06
 

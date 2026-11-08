@@ -103,18 +103,24 @@ let options = DmgReaderOptions {
 let archive = DmgArchive::open_with_options("image.dmg", options)?;
 ```
 
-### In-Memory Limit
+### Size Limits
 
-The Vec-returning `decompress_*` methods refuse a partition larger than 4 GiB
-(`DEFAULT_MAX_IN_MEMORY`) with `DppError::OutputTooLarge`, before allocating.
-The streaming `*_to` methods are not bounded by it.
+Two limits bound what a crafted image can make the reader produce. Both are
+checked against the partition's declared size before anything is allocated or
+written, and both fail with `DppError::OutputTooLarge`:
+
+- `max_in_memory` (default 4 GiB, `DEFAULT_MAX_IN_MEMORY`): the largest
+  partition the Vec-returning `decompress_*` methods assemble in memory.
+- `max_output` (default 64 GiB, `DEFAULT_MAX_OUTPUT`): the largest partition
+  the streaming `*_to` methods write.
 
 ```rust
 use udif::{DmgArchive, DmgReaderOptions};
 
-// Raise the limit, or pass `None` to disable it
+// Raise a limit, or pass `None` to disable it
 let options = DmgReaderOptions {
     max_in_memory: Some(8 << 30),
+    max_output: None,
     ..Default::default()
 };
 let archive = DmgArchive::open_with_options("image.dmg", options)?;

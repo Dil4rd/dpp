@@ -99,18 +99,29 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
+/// Most [`read_exact_bounded`] reserves before any byte arrives.
+///
+/// Chunks are 16 MiB in Apple's payloads, so a valid chunk or typical file is
+/// read in a single allocation, while a forged length gains at most this much.
+const MAX_UPFRONT_RESERVE: u64 = 16 * 1024 * 1024;
+
 /// Read exactly `len` bytes into a fresh buffer, growing it as bytes arrive.
 ///
 /// `len` is an untrusted size field from a pbzx chunk or CPIO header. Sizing a
 /// `vec![0u8; len]` from it directly lets a crafted length commit gigabytes
-/// before the backing bytes are ever read. Reading through `take` instead
-/// bounds the allocation by the bytes actually present: a length larger than
-/// the remaining input fails with `UnexpectedEof` once the stream runs dry.
+/// before the backing bytes are ever read. Instead this reserves at most
+/// [`MAX_UPFRONT_RESERVE`] and reads through `take`, so the allocation is
+/// bounded by the bytes actually present: a length larger than the remaining
+/// input fails with `UnexpectedEof` once the stream runs dry.
 pub(crate) fn read_exact_bounded<R: Read + ?Sized>(
     reader: &mut R,
     len: u64,
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
+    // Fits in usize: bounded by MAX_UPFRONT_RESERVE.
+    let upfront = len.min(MAX_UPFRONT_RESERVE) as usize;
+    buf.try_reserve_exact(upfront)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
     let got = reader.take(len).read_to_end(&mut buf)?;
     if got as u64 != len {
         return Err(std::io::Error::new(
@@ -331,7 +342,7 @@ mod tests {
 
     /// A length far larger than the input must fail promptly, not try to
     /// allocate that many bytes up front. If the bound were missing this test
-    /// would abort the process attempting a ~16 EiB allocation.
+    /// would panic with a capacity overflow (`vec![0u8; usize::MAX]`).
     #[test]
     fn read_exact_bounded_rejects_huge_len_without_allocating() {
         let data = [1u8, 2, 3];

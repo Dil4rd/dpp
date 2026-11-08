@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the backing bytes were read, so a crafted field forced a multi-gigabyte
   allocation. Reads now grow with the input and decompression hints are
   capped.
+- An XZ chunk stops decoding one byte past its declared `uncompressed_size`,
+  so a bomb declaring a small size is rejected without being inflated. The
+  sequential path streams each chunk to the writer; the `parallel` path stops
+  at the first failing chunk.
+- `chunk_info` and `stats` reject a `compressed_size` past `i64::MAX`, which
+  was cast into a backward seek that could loop forever.
 
 ## [0.5.1] - 2026-10-06
 

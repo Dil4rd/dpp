@@ -1,7 +1,7 @@
 //! PBZX archive reader implementation.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use byteorder::{BigEndian, ReadBytesExt};
@@ -17,10 +17,64 @@ use crate::read_exact_bounded;
 /// Upper bound on the capacity pre-reserved for a decompressed chunk.
 ///
 /// `uncompressed_size` is an untrusted chunk-header field, so it only hints the
-/// reservation; the buffer still grows to whatever the decoder actually emits
-/// (validated against `uncompressed_size` afterwards). This keeps a crafted
-/// value from reserving gigabytes up front.
+/// reservation; the buffer still grows to whatever the decoder actually emits.
+/// This keeps a crafted value from reserving gigabytes up front.
+#[cfg(feature = "parallel")]
 const MAX_DECOMPRESS_PREALLOC: usize = 16 * 1024 * 1024;
+
+/// Size of the buffer a decoded chunk is streamed through.
+const DECODE_BUF_LEN: usize = 64 * 1024;
+
+/// Decode one XZ chunk into `out`, reading at most one byte past `declared`.
+///
+/// `declared` is the chunk header's untrusted `uncompressed_size`. Stopping one
+/// byte past it rejects an xz bomb that declares a small size after a single
+/// extra byte, instead of inflating the whole stream before comparing. A valid
+/// chunk still decodes to its end, so the xz integrity check runs.
+///
+/// Each chunk holds exactly one xz stream, so concatenated streams are not
+/// expected and are treated as trailing garbage rather than silently decoded.
+fn decode_xz_chunk<W: Write>(data: &[u8], declared: u64, offset: u64, out: &mut W) -> Result<u64> {
+    let limit = declared
+        .checked_add(1)
+        .ok_or_else(|| PbzxError::InvalidChunk {
+            offset,
+            message: format!("declared uncompressed size {declared} is out of range"),
+        })?;
+    let mut decoder = XzReader::new(data, false).take(limit);
+    let mut buf = vec![0u8; DECODE_BUF_LEN];
+    let mut total = 0u64;
+
+    loop {
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(PbzxError::Decompression(format!(
+                    "Failed to decompress chunk at offset {offset}: {e}"
+                )));
+            }
+        };
+        // Cannot overflow: `take` caps the total at `limit`.
+        total += n as u64;
+        if total > declared {
+            return Err(PbzxError::InvalidChunk {
+                offset,
+                message: format!("Decompressed size mismatch: expected {declared}, got more"),
+            });
+        }
+        out.write_all(&buf[..n])?;
+    }
+
+    if total != declared {
+        return Err(PbzxError::InvalidChunk {
+            offset,
+            message: format!("Decompressed size mismatch: expected {declared}, got {total}"),
+        });
+    }
+    Ok(total)
+}
 
 /// A reader for PBZX archives.
 ///
@@ -147,35 +201,8 @@ impl<R: Read> PbzxReader<R> {
                 writer.write_all(&chunk_data)?;
                 total_written += chunk_data.len() as u64;
             } else {
-                // Decompress using XZ
-                // Each chunk holds exactly one xz stream, so concatenated
-                // streams are not expected and should be treated as trailing
-                // garbage rather than silently decoded.
-                let mut decoder = XzReader::new(&chunk_data[..], false);
-                let mut decompressed = Vec::with_capacity(
-                    (chunk.uncompressed_size as usize).min(MAX_DECOMPRESS_PREALLOC),
-                );
-
-                decoder.read_to_end(&mut decompressed).map_err(|e| {
-                    PbzxError::Decompression(format!(
-                        "Failed to decompress chunk at offset {}: {}",
-                        chunk_start, e
-                    ))
-                })?;
-
-                if decompressed.len() as u64 != chunk.uncompressed_size {
-                    return Err(PbzxError::InvalidChunk {
-                        offset: chunk_start,
-                        message: format!(
-                            "Decompressed size mismatch: expected {}, got {}",
-                            chunk.uncompressed_size,
-                            decompressed.len()
-                        ),
-                    });
-                }
-
-                writer.write_all(&decompressed)?;
-                total_written += decompressed.len() as u64;
+                total_written +=
+                    decode_xz_chunk(&chunk_data, chunk.uncompressed_size, chunk_start, writer)?;
             }
         }
 
@@ -248,22 +275,19 @@ impl<R: Read> PbzxReader<R> {
     pub fn decompress_parallel(&mut self) -> Result<Vec<u8>> {
         let chunks = self.read_all_chunks()?;
 
-        // Parallel decompress each chunk
-        let results: Vec<Result<Vec<u8>>> = chunks.into_par_iter().map(decompress_chunk).collect();
+        // Parallel decompress each chunk. Collecting into a `Result` stops
+        // scheduling further chunks once one fails, rather than decoding the
+        // rest of a corrupt archive only to discard it.
+        let decoded: Vec<Vec<u8>> = chunks
+            .into_par_iter()
+            .map(decompress_chunk)
+            .collect::<Result<_>>()?;
 
-        // Calculate total size for pre-allocation
-        let mut total_size = 0usize;
-        for result in &results {
-            match result {
-                Ok(v) => total_size += v.len(),
-                Err(_) => break,
-            }
-        }
-
-        // Concatenate in order, propagating first error
+        // Concatenate in order
+        let total_size = decoded.iter().map(Vec::len).sum();
         let mut output = Vec::with_capacity(total_size);
-        for result in results {
-            output.extend_from_slice(&result?);
+        for chunk in decoded {
+            output.extend_from_slice(&chunk);
         }
 
         self.total_decompressed = output.len() as u64;
@@ -278,28 +302,13 @@ fn decompress_chunk(chunk: ReadChunk) -> Result<Vec<u8>> {
         return Ok(chunk.data);
     }
 
-    let mut decoder = XzReader::new(&chunk.data[..], false);
-    let mut decompressed =
-        Vec::with_capacity((chunk.header.uncompressed_size as usize).min(MAX_DECOMPRESS_PREALLOC));
-
-    decoder.read_to_end(&mut decompressed).map_err(|e| {
-        PbzxError::Decompression(format!(
-            "Failed to decompress chunk at offset {}: {}",
-            chunk.offset, e
-        ))
-    })?;
-
-    if decompressed.len() as u64 != chunk.header.uncompressed_size {
-        return Err(PbzxError::InvalidChunk {
-            offset: chunk.offset,
-            message: format!(
-                "Decompressed size mismatch: expected {}, got {}",
-                chunk.header.uncompressed_size,
-                decompressed.len()
-            ),
-        });
-    }
-
+    let declared = chunk.header.uncompressed_size;
+    let mut decompressed = Vec::with_capacity(
+        usize::try_from(declared)
+            .unwrap_or(usize::MAX)
+            .min(MAX_DECOMPRESS_PREALLOC),
+    );
+    decode_xz_chunk(&chunk.data, declared, chunk.offset, &mut decompressed)?;
     Ok(decompressed)
 }
 
@@ -329,10 +338,24 @@ impl<R: Read + Seek> PbzxReader<R> {
                 is_compressed: !header.is_uncompressed(),
             });
 
-            // Skip the chunk data
-            self.reader
-                .seek(SeekFrom::Current(header.compressed_size as i64))?;
-            self.current_offset += header.compressed_size;
+            // Skip the chunk data. `compressed_size` is untrusted: cast with
+            // `as i64`, a value past i64::MAX became a backward seek that could
+            // land on this same header and loop forever. Rejecting it keeps
+            // every skip non-negative, so each pass moves past at least the
+            // 16-byte header.
+            let overflow = || PbzxError::InvalidChunk {
+                offset,
+                message: format!(
+                    "compressed size {} exceeds any seekable stream",
+                    header.compressed_size
+                ),
+            };
+            let skip = i64::try_from(header.compressed_size).map_err(|_| overflow())?;
+            self.reader.seek(SeekFrom::Current(skip))?;
+            self.current_offset = self
+                .current_offset
+                .checked_add(header.compressed_size)
+                .ok_or_else(overflow)?;
             index += 1;
         }
 

@@ -20,6 +20,7 @@ pub use cmpfs::Storage as CompressionStorage;
 /// Whether an extended attribute is user data or compression machinery.
 pub use cmpfs::XattrKind;
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, Write};
 
 /// Entry kind in the filesystem
@@ -113,8 +114,8 @@ pub struct ApfsVolume<R: Read + Seek> {
     vol_omap_root_block: u64,
     catalog_root_block: u64,
     info: VolumeInfo,
-    /// Largest file [`Self::read_file`] will buffer in memory; `None` is
-    /// unbounded. Does not affect the streaming readers.
+    /// Largest file [`Self::read_file`] will buffer in memory, and largest
+    /// extended attribute any read loads; `None` is unbounded.
     max_in_memory: Option<u64>,
 }
 
@@ -122,6 +123,116 @@ pub struct ApfsVolume<R: Read + Seek> {
 /// volumes: generous for real files, but a bound against a file (e.g. a decmpfs
 /// bomb) that declares a huge size.
 pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
+
+/// Deepest directory nesting [`ApfsVolume::walk`] descends into. Real volumes
+/// are far shallower; the bound keeps a crafted chain of directories from
+/// recursing deep enough to overflow the stack.
+pub const MAX_WALK_DEPTH: usize = 1024;
+
+/// Check a data-stream xattr's declared size before any of it is read.
+///
+/// The size comes from the xattr record, so a crafted value could ask for a
+/// stream far larger than anything backing it: holes between extents read as
+/// zeros, so one small extent near a huge logical address would materialise
+/// the whole gap in memory. Real attributes are never sparse, so the size must
+/// fit in the extents that back it, and within `limit` when one is set.
+fn check_xattr_stream_size(
+    size: u64,
+    extents: &[catalog::FileExtentRecord],
+    limit: Option<u64>,
+) -> Result<()> {
+    let allocated = extents.iter().fold(0u64, |sum, record| {
+        sum.saturating_add(record.value.length())
+    });
+    if size > allocated {
+        return Err(ApfsError::CorruptedData(format!(
+            "xattr data stream declares {size} bytes but its extents hold {allocated}"
+        )));
+    }
+    if let Some(limit) = limit
+        && size > limit
+    {
+        return Err(ApfsError::OutputTooLarge { size, limit });
+    }
+    Ok(())
+}
+
+/// Read a data-stream xattr of `size` bytes from `extents`, after checking the
+/// size with [`check_xattr_stream_size`].
+fn read_xattr_stream<R: Read + Seek>(
+    reader: &mut R,
+    block_size: u32,
+    extents: &[catalog::FileExtentRecord],
+    size: u64,
+    limit: Option<u64>,
+) -> Result<Vec<u8>> {
+    check_xattr_stream_size(size, extents, limit)?;
+    // `size` is now bounded, but still only a hint: cap the up-front
+    // reservation and let the vec grow to what read_file_data actually streams
+    // from the extents.
+    let cap = usize::try_from(size).unwrap_or(0).min(1 << 20);
+    let mut data = Vec::with_capacity(cap);
+    extents::read_file_data(reader, block_size, extents, size, &mut data)?;
+    Ok(data)
+}
+
+/// Depth-first walk from `root`, listing each directory through `list`.
+///
+/// A directory reached twice is refused: a valid volume has no directory hard
+/// links, so a repeat is a cycle (an entry naming its own ancestor) or a shared
+/// subtree that would be listed once per path to it.
+fn walk_tree<F>(root: u64, mut list: F) -> Result<Vec<WalkEntry>>
+where
+    F: FnMut(u64) -> Result<Vec<DirEntry>>,
+{
+    let mut entries = Vec::new();
+    let mut visited = HashSet::from([root]);
+    walk_level(root, "", 0, &mut list, &mut visited, &mut entries)?;
+    Ok(entries)
+}
+
+fn walk_level<F>(
+    parent_oid: u64,
+    parent_path: &str,
+    depth: usize,
+    list: &mut F,
+    visited: &mut HashSet<u64>,
+    entries: &mut Vec<WalkEntry>,
+) -> Result<()>
+where
+    F: FnMut(u64) -> Result<Vec<DirEntry>>,
+{
+    if depth >= MAX_WALK_DEPTH {
+        return Err(ApfsError::CorruptedData(format!(
+            "directory nesting under {parent_path} exceeds {MAX_WALK_DEPTH} levels"
+        )));
+    }
+    for entry in list(parent_oid)? {
+        let full_path = if parent_path.is_empty() {
+            format!("/{}", entry.name)
+        } else {
+            format!("{}/{}", parent_path, entry.name)
+        };
+
+        let is_dir = entry.kind == EntryKind::Directory;
+        let oid = entry.oid;
+        if is_dir && !visited.insert(oid) {
+            return Err(ApfsError::CorruptedData(format!(
+                "directory {oid} at {full_path} is reachable from more than one parent"
+            )));
+        }
+
+        entries.push(WalkEntry {
+            path: full_path.clone(),
+            entry,
+        });
+
+        if is_dir {
+            walk_level(oid, &full_path, depth + 1, list, visited, entries)?;
+        }
+    }
+    Ok(())
+}
 
 impl<R: Read + Seek> ApfsVolume<R> {
     /// Open an APFS container and mount the first volume.
@@ -191,8 +302,9 @@ impl<R: Read + Seek> ApfsVolume<R> {
         })
     }
 
-    /// Set the largest file [`Self::read_file`] will buffer in memory, or `None`
-    /// for unbounded (the default). See [`DEFAULT_MAX_IN_MEMORY`].
+    /// Set the largest file [`Self::read_file`] will buffer in memory, and the
+    /// largest extended attribute any read loads, or `None` for unbounded (the
+    /// default). See [`DEFAULT_MAX_IN_MEMORY`].
     pub fn set_max_in_memory(&mut self, max: Option<u64>) {
         self.max_in_memory = max;
     }
@@ -264,8 +376,10 @@ impl<R: Read + Seek> ApfsVolume<R> {
     ///
     /// When a limit is set with [`Self::set_max_in_memory`], a file whose
     /// resolved size (decompressed, for a compressed file) exceeds it is
-    /// rejected with [`ApfsError::OutputTooLarge`] before any bytes are read.
-    /// Unbounded by default; the streaming readers ignore the limit.
+    /// rejected with [`ApfsError::OutputTooLarge`] before its contents are
+    /// read. Resolving the size reads the file's decmpfs attribute, which the
+    /// same limit bounds. Unbounded by default; the streaming readers do not
+    /// limit file contents.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         if let Some(limit) = self.max_in_memory {
             let size = self.stat(path)?.size;
@@ -358,20 +472,14 @@ impl<R: Read + Seek> ApfsVolume<R> {
                     self.block_size,
                     obj_id,
                 )?;
-                // `size` is a u64 from the xattr data-stream record, so it must
-                // not size the allocation directly: a crafted value would ask
-                // for gigabytes up front. Cap the hint; the vec still grows to
-                // whatever read_file_data actually streams from the extents.
-                let cap = usize::try_from(size).unwrap_or(0).min(1 << 20);
-                let mut data = Vec::with_capacity(cap);
-                extents::read_file_data(
+                read_xattr_stream(
                     &mut self.reader,
                     self.block_size,
                     &extents,
                     size,
-                    &mut data,
-                )?;
-                Ok(Some(data))
+                    self.max_in_memory,
+                )
+                .map(Some)
             }
         }
     }
@@ -545,11 +653,22 @@ impl<R: Read + Seek> ApfsVolume<R> {
         })
     }
 
-    /// Recursive walk of all entries
+    /// Recursive walk of all entries.
+    ///
+    /// Fails with [`ApfsError::CorruptedData`] on a directory cycle, or nesting
+    /// deeper than [`MAX_WALK_DEPTH`].
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>> {
-        let mut entries = Vec::new();
-        self.walk_recursive(catalog::ROOT_DIR_RECORD, "", &mut entries)?;
-        Ok(entries)
+        walk_tree(catalog::ROOT_DIR_RECORD, |oid| {
+            let mut dir_entries = catalog::list_directory(
+                &mut self.reader,
+                self.catalog_root_block,
+                self.vol_omap_root_block,
+                self.block_size,
+                oid,
+            )?;
+            self.resolve_entry_sizes(&mut dir_entries)?;
+            Ok(dir_entries)
+        })
     }
 
     /// Check if a path exists
@@ -566,45 +685,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             Err(e) => Err(e),
         }
     }
-
-    fn walk_recursive(
-        &mut self,
-        parent_oid: u64,
-        parent_path: &str,
-        entries: &mut Vec<WalkEntry>,
-    ) -> Result<()> {
-        let mut dir_entries = catalog::list_directory(
-            &mut self.reader,
-            self.catalog_root_block,
-            self.vol_omap_root_block,
-            self.block_size,
-            parent_oid,
-        )?;
-        self.resolve_entry_sizes(&mut dir_entries)?;
-
-        for entry in dir_entries {
-            let full_path = if parent_path.is_empty() {
-                format!("/{}", entry.name)
-            } else {
-                format!("{}/{}", parent_path, entry.name)
-            };
-
-            let is_dir = entry.kind == EntryKind::Directory;
-            let oid = entry.oid;
-
-            entries.push(WalkEntry {
-                path: full_path.clone(),
-                entry,
-            });
-
-            if is_dir {
-                self.walk_recursive(oid, &full_path, entries)?;
-            }
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests;

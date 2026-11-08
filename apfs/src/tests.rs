@@ -1,0 +1,123 @@
+//! Unit tests for the parent module, split out of `lib.rs` for size.
+
+use super::*;
+use crate::catalog::{FileExtentRecord, FileExtentVal};
+use std::collections::HashMap;
+use std::io::Cursor;
+
+fn extent(logical_addr: u64, length: u64, phys_block_num: u64) -> FileExtentRecord {
+    FileExtentRecord {
+        logical_addr,
+        value: FileExtentVal {
+            flags_and_length: length,
+            phys_block_num,
+            crypto_id: 0,
+        },
+    }
+}
+
+/// A data-stream xattr whose only extent sits far past its start. The gap
+/// before it is a hole and reads as zeros, so without a size check the whole
+/// gap is materialised in memory: 64 MiB here, a terabyte for a crafted
+/// volume. The declared size cannot exceed what the extents hold.
+#[test]
+fn sparse_xattr_stream_is_rejected_before_reading() {
+    let offset = 64 << 20;
+    let extents = [extent(offset, 4096, 0)];
+    let mut disk = Cursor::new(vec![0u8; 4096]);
+
+    let err = read_xattr_stream(&mut disk, 4096, &extents, offset + 4096, None)
+        .expect_err("a stream larger than its extents must be rejected");
+    assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+}
+
+#[test]
+fn xattr_stream_over_the_limit_is_rejected() {
+    let extents = [extent(0, 8192, 0)];
+    let mut disk = Cursor::new(vec![0u8; 8192]);
+
+    let err = read_xattr_stream(&mut disk, 4096, &extents, 8192, Some(4096))
+        .expect_err("a stream over the in-memory limit must be rejected");
+    assert!(
+        matches!(
+            err,
+            ApfsError::OutputTooLarge {
+                size: 8192,
+                limit: 4096
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn xattr_stream_within_its_extents_and_limit_is_read() {
+    let mut bytes = vec![0u8; 8192];
+    bytes[4096..].fill(b'R');
+    let extents = [extent(0, 4096, 1)];
+    let mut disk = Cursor::new(bytes);
+
+    let data = read_xattr_stream(&mut disk, 4096, &extents, 100, Some(DEFAULT_MAX_IN_MEMORY))
+        .expect("a stream that fits its extents is read");
+    assert_eq!(data, vec![b'R'; 100]);
+}
+
+fn dir(name: &str, oid: u64) -> DirEntry {
+    DirEntry {
+        name: name.to_string(),
+        oid,
+        kind: EntryKind::Directory,
+        size: 0,
+        create_time: 0,
+        modify_time: 0,
+    }
+}
+
+fn file(name: &str, oid: u64) -> DirEntry {
+    DirEntry {
+        kind: EntryKind::File,
+        ..dir(name, oid)
+    }
+}
+
+/// A walk over a fixed directory map, as `walk` sees the catalog.
+fn walk_map(map: HashMap<u64, Vec<DirEntry>>) -> Result<Vec<WalkEntry>> {
+    walk_tree(2, |oid| Ok(map.get(&oid).cloned().unwrap_or_default()))
+}
+
+#[test]
+fn walk_lists_a_tree_depth_first() {
+    let map = HashMap::from([
+        (2, vec![dir("a", 10), file("b", 11)]),
+        (10, vec![file("c", 12)]),
+    ]);
+    let paths: Vec<String> = walk_map(map).unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, ["/a", "/a/c", "/b"]);
+}
+
+/// A directory record naming the root as its child used to recurse until the
+/// stack overflowed, which aborts the process.
+#[test]
+fn walk_rejects_a_directory_cycle() {
+    let map = HashMap::from([(2, vec![dir("a", 10)]), (10, vec![dir("loop", 2)])]);
+    let err = walk_map(map).expect_err("a cycle must be rejected");
+    assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+}
+
+/// Two records naming one directory would list its subtree once per path; a
+/// chain of such pairs multiplies it.
+#[test]
+fn walk_rejects_a_shared_directory() {
+    let map = HashMap::from([(2, vec![dir("a", 10), dir("b", 10)])]);
+    let err = walk_map(map).expect_err("a directory reached twice must be rejected");
+    assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+}
+
+/// An acyclic but endless chain of directories is bounded by depth, not by
+/// the stack.
+#[test]
+fn walk_rejects_nesting_past_the_depth_limit() {
+    let err = walk_tree(2, |oid| Ok(vec![dir("d", oid + 1)]))
+        .expect_err("unbounded nesting must be rejected");
+    assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+}

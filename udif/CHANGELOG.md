@@ -9,11 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `DmgReaderOptions::max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (1 GiB): a
-  reader handling untrusted images can bound the size the Vec-returning
-  `decompress_*` methods assemble in memory. A partition larger than the limit
-  is rejected with `DppError::OutputTooLarge` before allocating. Defaults to
-  `None` (unbounded); the streaming `*_to` methods are unaffected.
+- `DmgReaderOptions::max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (4 GiB): the
+  largest partition the Vec-returning `decompress_*` methods assemble in
+  memory. A larger one is rejected with `DppError::OutputTooLarge` before
+  allocating. The streaming `*_to` methods are not bounded by it.
+
+### Changed
+
+- **Breaking:** in-memory decompression is bounded by default. Options start
+  with `max_in_memory: Some(DEFAULT_MAX_IN_MEMORY)`; raise it with a larger
+  value or disable it with `None`.
+- **Breaking:** new `DmgReaderOptions::max_in_memory` field. Struct literals
+  must set it or end with `..Default::default()`.
+- **Breaking:** new `DppError::OutputTooLarge` variant.
 
 ### Fixed
 

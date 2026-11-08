@@ -161,10 +161,10 @@ fn zeroed_output(len: usize) -> Result<Vec<u8>> {
     Ok(vec![0u8; len])
 }
 
-/// Suggested value for [`DmgReaderOptions::max_in_memory`] when handling
-/// untrusted images: generous for real partitions, but far below a crafted
-/// `sector_count` that would otherwise drive a multi-gigabyte allocation.
-pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
+/// Default for [`DmgReaderOptions::max_in_memory`]: generous for real
+/// partitions, but far below a crafted `sector_count` that would otherwise
+/// drive a huge allocation.
+pub const DEFAULT_MAX_IN_MEMORY: u64 = 4 << 30; // 4 GiB
 
 /// Options for DMG reader
 #[derive(Debug, Clone)]
@@ -172,8 +172,8 @@ pub struct DmgReaderOptions {
     /// Whether to verify checksums when opening the DMG
     pub verify_checksums: bool,
     /// Largest decompressed partition the Vec-returning `decompress_*` methods
-    /// will assemble in memory. `None` (the default) is unbounded; the
-    /// streaming `*_to` methods ignore it. See [`DEFAULT_MAX_IN_MEMORY`].
+    /// will assemble in memory. Defaults to [`DEFAULT_MAX_IN_MEMORY`]; `None`
+    /// disables the limit. The streaming `*_to` methods ignore it.
     pub max_in_memory: Option<u64>,
 }
 
@@ -181,7 +181,7 @@ impl Default for DmgReaderOptions {
     fn default() -> Self {
         Self {
             verify_checksums: true,
-            max_in_memory: None,
+            max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
         }
     }
 }
@@ -1124,6 +1124,15 @@ mod tests {
 
         let err = dmg.decompress_partition(0).unwrap_err();
         assert!(matches!(err, DppError::OutputTooLarge { .. }), "{err:?}");
+    }
+
+    /// The default options bound in-memory decompression.
+    #[test]
+    fn default_options_are_bounded() {
+        assert_eq!(
+            DmgReaderOptions::default().max_in_memory,
+            Some(DEFAULT_MAX_IN_MEMORY)
+        );
     }
 
     /// With no in-memory limit, a crafted `sector_count` whose byte size the

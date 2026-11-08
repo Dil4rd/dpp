@@ -100,6 +100,11 @@ let mut out = File::create("Info.plist")?;
 vol.read_file_to("/Applications/Upscayl.app/Contents/Info.plist", &mut out)?;
 ```
 
+`read_file` refuses a file larger than 4 GiB (`DEFAULT_MAX_IN_MEMORY`) with
+`ApfsError::OutputTooLarge`, and the same limit bounds any extended attribute a
+read loads. Raise it with `vol.set_max_in_memory(Some(bytes))`, remove it with
+`vol.set_max_in_memory(None)`, or stream with `read_file_to`.
+
 ### Walk Entire Filesystem
 
 ```rust

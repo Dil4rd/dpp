@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `LimitExceededError`, a `DppError` subclass for a read refused by a size
   limit rather than by a malformed image. Raised for the in-memory limits of
-  `xara` and `udif`.
+  `xara`, `udif` and `apfs`.
 
 ### Changed
 

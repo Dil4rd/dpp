@@ -141,6 +141,26 @@ fn decode_lzfse_exact(compressed: &[u8], buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Allocate the zeroed output buffer for a whole partition or image.
+///
+/// `len` comes from untrusted sector counts. `vec![0; len]` aborts the process
+/// when the allocation fails, so a crafted size could kill the caller even with
+/// no in-memory limit set. Probing with `try_reserve_exact` turns that failure
+/// into an error. The probe is then dropped and the buffer allocated zeroed,
+/// rather than filled by `resize`, so regions no block run writes (ZeroFill,
+/// gaps) stay untouched pages instead of being committed by a memset.
+fn zeroed_output(len: usize) -> Result<Vec<u8>> {
+    let mut probe: Vec<u8> = Vec::new();
+    probe.try_reserve_exact(len).map_err(|e| {
+        DppError::Io(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            format!("cannot allocate {len} bytes for the decompressed output: {e}"),
+        ))
+    })?;
+    drop(probe);
+    Ok(vec![0u8; len])
+}
+
 /// Suggested value for [`DmgReaderOptions::max_in_memory`] when handling
 /// untrusted images: generous for real partitions, but far below a crafted
 /// `sector_count` that would otherwise drive a multi-gigabyte allocation.
@@ -315,7 +335,7 @@ impl<R: Read + Seek> DmgReader<R> {
         let total_size = usize::try_from(total_bytes).map_err(|_| {
             DppError::InvalidBlockMap("partition size exceeds this platform's address space".into())
         })?;
-        let mut output = vec![0u8; total_size];
+        let mut output = zeroed_output(total_size)?;
 
         for block_run in &partition.block_map.block_runs {
             let out_offset = sector_bytes(block_run.sector_number)?;
@@ -577,7 +597,7 @@ impl<R: Read + Seek> DmgReader<R> {
         let total_size = usize::try_from(total_bytes).map_err(|_| {
             DppError::InvalidBlockMap("image size exceeds this platform's address space".into())
         })?;
-        let mut output = vec![0u8; total_size];
+        let mut output = zeroed_output(total_size)?;
 
         for partition in self.partitions.clone() {
             for block_run in &partition.block_map.block_runs {
@@ -856,7 +876,7 @@ impl<R: Read + Seek> DmgReader<R> {
 
         // Phase 2: Parallel decompression with direct zero-copy writes
         // Pre-allocate the output buffer (zeroed for ZeroFill blocks)
-        let mut output = vec![0u8; total_size];
+        let mut output = zeroed_output(total_size)?;
 
         // Sort blocks by out_offset to carve non-overlapping slices
         blocks.sort_by_key(|b| b.out_offset);
@@ -1104,6 +1124,48 @@ mod tests {
 
         let err = dmg.decompress_partition(0).unwrap_err();
         assert!(matches!(err, DppError::OutputTooLarge { .. }), "{err:?}");
+    }
+
+    /// With no in-memory limit, a crafted `sector_count` whose byte size the
+    /// allocator cannot provide is an error, not a process abort.
+    #[test]
+    fn decompress_partition_unbounded_huge_size_is_an_error() {
+        let mut koly_bytes = vec![0u8; 512];
+        koly_bytes[0..4].copy_from_slice(b"koly");
+        let koly = KolyHeader::read(&mut Cursor::new(koly_bytes)).unwrap();
+
+        // 2^53 sectors = 2^62 bytes: a valid Vec length, but no allocator can
+        // provide it, so `try_reserve_exact` fails without allocating.
+        let mut mish = vec![0u8; 204];
+        mish[0..4].copy_from_slice(b"mish");
+        mish[16..24].copy_from_slice(&(1u64 << 53).to_be_bytes());
+        let block_map = MishHeader::from_bytes(&mish).unwrap();
+
+        let mut dmg = DmgReader {
+            reader: Cursor::new(Vec::new()),
+            koly,
+            partitions: vec![PartitionEntry {
+                name: "p".into(),
+                id: 0,
+                attributes: 0,
+                block_map,
+            }],
+            max_in_memory: None,
+        };
+
+        let err = dmg.decompress_partition(0).unwrap_err();
+        assert!(
+            matches!(&err, DppError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+            "{err:?}"
+        );
+        #[cfg(feature = "parallel")]
+        {
+            let err = dmg.decompress_partition_parallel(0).unwrap_err();
+            assert!(
+                matches!(&err, DppError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),
+                "{err:?}"
+            );
+        }
     }
 
     fn zlib_compress(data: &[u8]) -> Vec<u8> {

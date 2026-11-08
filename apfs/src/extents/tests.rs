@@ -111,3 +111,37 @@ fn test_fork_reader_seeks_past_a_hole() {
     fork.read_exact(&mut out).unwrap();
     assert_eq!(out, [0u8; 8]);
 }
+
+/// The second extent's physical start plus the bytes already skipped in it
+/// overflowed: a panic in debug builds, and a wrapped read of unrelated data
+/// in release.
+#[test]
+fn test_extent_offset_past_the_address_space_is_rejected() {
+    let extents = vec![
+        FileExtentRecord {
+            logical_addr: 0,
+            value: FileExtentVal {
+                flags_and_length: 8192,
+                phys_block_num: 0,
+                crypto_id: 0,
+            },
+        },
+        FileExtentRecord {
+            logical_addr: 4096,
+            value: FileExtentVal {
+                flags_and_length: 16384,
+                phys_block_num: u64::MAX / 4096,
+                crypto_id: 0,
+            },
+        },
+    ];
+
+    let mut reader = std::io::Cursor::new(vec![0u8; 8192]);
+    let mut out = Vec::new();
+    let err = read_file_data(&mut reader, 4096, &extents, 20480, &mut out).unwrap_err();
+
+    assert!(
+        matches!(err, ApfsError::CorruptedData(_)),
+        "expected CorruptedData, got {err:?}"
+    );
+}

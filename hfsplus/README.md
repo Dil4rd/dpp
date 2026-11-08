@@ -92,6 +92,17 @@ let mut out = File::create("kernel")?;
 vol.read_file_to("/System/Library/Kernels/kernel", &mut out)?;
 ```
 
+In-memory reads are capped at 4 GiB by default (`DEFAULT_MAX_IN_MEMORY`), so a
+volume declaring a huge file fails with `HfsPlusError::OutputTooLarge` instead
+of exhausting memory. The cap covers `read_file`, extended attributes, and
+compressed files, which are decompressed whole even by `read_file_to`.
+Streaming an uncompressed file is not limited.
+
+```rust
+vol.set_max_in_memory(Some(16 << 30)); // raise it
+vol.set_max_in_memory(None);           // or disable it
+```
+
 ### Walk Entire Filesystem
 
 ```rust

@@ -143,6 +143,7 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
         vol.block_size,
         fork,
         file_id,
+        None,
         writer,
         |reader, start| lookup_overflow_extents(reader, extents_btree, file_id, fork_type, start),
     )
@@ -155,11 +156,19 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
 /// File forks keep overflow extents in the Extents Overflow B-tree; attribute
 /// forks keep them in the Attributes B-tree. `file_id` names the owner in
 /// errors.
+///
+/// `limit` bounds what reaches `writer`: nothing past the fork's
+/// `logical_size` is ever written, so a fork declaring more than `limit` is
+/// refused with [`HfsPlusError::OutputTooLarge`] before any block is read.
+/// Callers buffering into memory pass their in-memory limit; streaming
+/// callers pass `None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_fork_with<R, W, F>(
     reader: &mut R,
     block_size: u32,
     fork: &ForkData,
     file_id: u32,
+    limit: Option<u64>,
     writer: &mut W,
     mut overflow: F,
 ) -> Result<u64>
@@ -169,6 +178,15 @@ where
     F: FnMut(&mut R, u32) -> Result<Vec<ExtentDescriptor>>,
 {
     let total_bytes = fork.logical_size;
+
+    if let Some(limit) = limit
+        && total_bytes > limit
+    {
+        return Err(HfsPlusError::OutputTooLarge {
+            size: total_bytes,
+            limit,
+        });
+    }
 
     if total_bytes == 0 {
         return Ok(0);
@@ -285,7 +303,7 @@ fn read_extent<R: Read + Seek, W: Write>(
 
 /// Look up overflow extent records from the Extents B-tree.
 /// Returns up to 8 extent descriptors.
-fn lookup_overflow_extents<R: Read + Seek>(
+pub(crate) fn lookup_overflow_extents<R: Read + Seek>(
     reader: &mut R,
     extents_btree: &BTreeHeaderRecord,
     file_id: u32,

@@ -9,17 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `HfsVolume::set_max_in_memory` and `DEFAULT_MAX_IN_MEMORY` (1 GiB): a reader
-  handling untrusted volumes can bound the size `read_file` buffers in memory. A
-  file whose resolved (decompressed) size exceeds the limit is rejected with
-  `HfsPlusError::OutputTooLarge` before reading. Unbounded by default; the
-  streaming readers are unaffected.
+- `HfsVolume::set_max_in_memory`, `max_in_memory` and `DEFAULT_MAX_IN_MEMORY`
+  (4 GiB): the most one read buffers in memory. Covers `read_file`,
+  `get_xattr`, the decmpfs attribute behind `stat` and listings, and a
+  compressed file's resource fork and output, including in `read_file_to`.
+  Streaming an uncompressed file is not limited.
+
+### Changed
+
+- **Breaking:** in-memory reads are bounded by default. Volumes open with a
+  4 GiB limit; raise it with `set_max_in_memory(Some(n))` or disable it with
+  `set_max_in_memory(None)`. A read over it fails with `OutputTooLarge`.
+- **Breaking:** new `HfsPlusError::OutputTooLarge` variant.
+- **Breaking:** `extents::read_fork_data` takes the fork type.
 
 ### Fixed
 
 - Validate the volume header `block_size` (a power of two, 512..=65536). A
   crafted header could otherwise set it to size a `vec![0u8; block_size]`
   allocation and force a multi-gigabyte allocation.
+- A folder that reappears inside its own subtree, a leaf chain that loops, an
+  index node pointing back up the tree, and an overflow extent record with no
+  extents now fail with an error. They used to overflow the stack (an abort)
+  or loop forever. `walk` no longer recurses, and stops at 1024 levels.
+- Resource forks read their own overflow extents; they were given the data
+  fork's. Attribute forks read theirs from the Attributes B-tree instead of
+  coming back truncated.
+- The in-memory limit counts the resource fork actually read, not only the
+  decompressed size the decmpfs header declares.
 
 ## [0.4.0] - 2026-09-19
 

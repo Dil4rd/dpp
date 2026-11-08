@@ -456,20 +456,33 @@ fn file_nesting_past_the_limit_is_rejected() {
     assert!(matches!(err, XarError::InvalidToc(_)), "{err:?}");
 }
 
-/// A header declaring an enormous uncompressed TOC must be rejected before the
-/// decoder runs, so a zlib bomb cannot inflate to gigabytes at open() time.
+/// A header declaring one byte over the TOC cap must be rejected by the cap
+/// itself, before the decoder reads anything, so a zlib bomb cannot inflate to
+/// gigabytes at open() time. Exactly cap + 1 matters: any larger value also
+/// trips later overflow checks, so the test would pass with the cap removed.
 #[test]
 fn parse_toc_rejects_oversized_uncompressed_len() {
     use crate::header::{ChecksumAlgo, XarHeader};
+
+    struct Unreadable;
+    impl std::io::Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the TOC must be rejected before it is read");
+        }
+    }
+
     let header = XarHeader {
         magic: crate::header::XAR_MAGIC,
         header_size: 28,
         version: 1,
         toc_compressed_len: 8,
-        toc_uncompressed_len: u64::MAX,
+        toc_uncompressed_len: MAX_TOC_UNCOMPRESSED_LEN + 1,
         checksum_algo: ChecksumAlgo::None,
     };
-    let mut reader = std::io::Cursor::new(Vec::new());
-    let err = parse_toc(&mut reader, &header).expect_err("oversized TOC length must be rejected");
-    assert!(matches!(err, XarError::InvalidToc(_)), "{err:?}");
+    let err =
+        parse_toc(&mut Unreadable, &header).expect_err("oversized TOC length must be rejected");
+    assert!(
+        matches!(&err, XarError::InvalidToc(msg) if msg.contains(&MAX_TOC_UNCOMPRESSED_LEN.to_string())),
+        "{err:?}"
+    );
 }

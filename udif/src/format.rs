@@ -399,14 +399,19 @@ impl MishHeader {
         })
     }
 
-    /// Calculate total uncompressed size in bytes
+    /// Calculate total uncompressed size in bytes.
+    ///
+    /// Saturates at `u64::MAX` rather than wrapping: the sector count is
+    /// untrusted, and a wrapped size could pass a caller's size check.
     pub fn uncompressed_size(&self) -> u64 {
-        self.sector_count * 512
+        self.sector_count.saturating_mul(512)
     }
 
-    /// Calculate total compressed size in bytes
+    /// Calculate total compressed size in bytes, saturating at `u64::MAX`.
     pub fn compressed_size(&self) -> u64 {
-        self.block_runs.iter().map(|r| r.compressed_length).sum()
+        self.block_runs
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.compressed_length))
     }
 }
 

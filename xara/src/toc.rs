@@ -15,6 +15,12 @@ use crate::header::XarHeader;
 /// would decode to gigabytes in memory the moment an archive is opened.
 const MAX_TOC_UNCOMPRESSED_LEN: u64 = 64 * 1024 * 1024;
 
+/// Deepest `<file>` nesting the TOC parser accepts. Each entry's path repeats
+/// its ancestors', so unbounded nesting costs quadratic time and memory at open
+/// from a TOC that is small once compressed. Real packages nest a few dozen
+/// levels deep.
+const MAX_FILE_DEPTH: usize = 1024;
+
 /// File type in the archive
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XarFileType {
@@ -540,6 +546,11 @@ fn parse_toc_xml(xml: &[u8]) -> Result<Vec<XarFile>> {
                     Slot::Xar => ElementContext::Xar,
                     Slot::Toc => ElementContext::Toc,
                     Slot::File { id } => {
+                        if stack.len() >= MAX_FILE_DEPTH {
+                            return Err(XarError::InvalidToc(format!(
+                                "<file> nesting exceeds the {MAX_FILE_DEPTH}-level limit"
+                            )));
+                        }
                         stack.push(FileBuilder {
                             id,
                             name: String::new(),

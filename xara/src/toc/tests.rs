@@ -431,6 +431,31 @@ fn rejects_base64_name_decoding_to_invalid_utf8() {
     assert!(matches!(parse_toc_xml(xml), Err(XarError::XmlParse(_))));
 }
 
+fn nested_directories(depth: usize) -> Vec<u8> {
+    let mut xml = String::from("<xar><toc>");
+    for id in 1..=depth {
+        xml.push_str(&format!(
+            "<file id=\"{id}\"><type>directory</type><name>d</name>"
+        ));
+    }
+    xml.push_str(&"</file>".repeat(depth));
+    xml.push_str("</toc></xar>");
+    xml.into_bytes()
+}
+
+/// Paths repeat their ancestors', so nesting depth bounds open-time cost.
+#[test]
+fn file_nesting_at_the_limit_is_accepted() {
+    let files = parse_toc_xml(&nested_directories(MAX_FILE_DEPTH)).unwrap();
+    assert_eq!(files.len(), MAX_FILE_DEPTH);
+}
+
+#[test]
+fn file_nesting_past_the_limit_is_rejected() {
+    let err = parse_toc_xml(&nested_directories(MAX_FILE_DEPTH + 1)).unwrap_err();
+    assert!(matches!(err, XarError::InvalidToc(_)), "{err:?}");
+}
+
 /// A header declaring an enormous uncompressed TOC must be rejected before the
 /// decoder runs, so a zlib bomb cannot inflate to gigabytes at open() time.
 #[test]

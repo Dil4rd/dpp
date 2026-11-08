@@ -79,3 +79,22 @@ fn test_parallel_to_writer() {
 
     assert_eq!(sequential, output);
 }
+
+#[test]
+fn test_parallel_xz_bomb_stops_one_byte_past_declared_size() {
+    use super::tests::{push_chunk, xz_zeros};
+
+    let bomb = xz_zeros(4 << 20);
+    let mut data = Vec::new();
+    data.extend_from_slice(&PBZX_MAGIC);
+    data.extend_from_slice(&0x0100_0000u64.to_be_bytes());
+    for _ in 0..4 {
+        push_chunk(&mut data, 1, bomb.len() as u64, &bomb);
+    }
+
+    let mut reader = PbzxReader::new(Cursor::new(data)).unwrap();
+    let err = reader.decompress_parallel().unwrap_err();
+
+    assert!(matches!(err, PbzxError::InvalidChunk { .. }), "{err}");
+    assert!(err.to_string().contains("got more"), "{err}");
+}

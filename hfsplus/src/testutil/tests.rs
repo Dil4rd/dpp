@@ -682,3 +682,141 @@ fn overflow_record_without_extents_is_an_error() {
     let err = vol.read_file_to("/f", std::io::sink()).unwrap_err();
     assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
 }
+
+#[test]
+fn resource_fork_reads_its_own_overflow_extents() {
+    use crate::extents::{self, FORK_TYPE_RESOURCE};
+    use crate::volume::{ExtentDescriptor, ForkData, VolumeHeader};
+    // Both forks of file 16 have an overflow record for block 1. The resource
+    // fork must get its own, not the data fork's.
+    let mut image = HfsPlusImageBuilder::new().build();
+    let first = append_block(&mut image, 0xCC);
+    let data_overflow = append_block(&mut image, 0xAA);
+    let rsrc_overflow = append_block(&mut image, 0xBB);
+    install_extents_tree(
+        &mut image,
+        &[
+            extent_record(CNID_FIRST_USER, 0x00, 1, &[(data_overflow, 1)]),
+            extent_record(CNID_FIRST_USER, 0xFF, 1, &[(rsrc_overflow, 1)]),
+        ],
+    );
+
+    let mut reader = Cursor::new(image);
+    reader.set_position(1024);
+    let header = VolumeHeader::parse(&mut reader).unwrap();
+    let extents_header =
+        crate::btree::read_btree_header(&mut reader, &header.extents_file, header.block_size)
+            .unwrap();
+    let mut fork_extents = [ExtentDescriptor {
+        start_block: 0,
+        block_count: 0,
+    }; 8];
+    fork_extents[0] = ExtentDescriptor {
+        start_block: first,
+        block_count: 1,
+    };
+    let fork = ForkData {
+        logical_size: 2 * BLOCK_SIZE as u64,
+        clump_size: 0,
+        total_blocks: 2,
+        extents: fork_extents,
+    };
+
+    let mut out = Vec::new();
+    extents::read_fork_data(
+        &mut reader,
+        &header,
+        &extents_header,
+        &fork,
+        CNID_FIRST_USER,
+        FORK_TYPE_RESOURCE,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.len(), 2 * BLOCK_SIZE);
+    assert!(out[..BLOCK_SIZE].iter().all(|&b| b == 0xCC));
+    assert!(
+        out[BLOCK_SIZE..].iter().all(|&b| b == 0xBB),
+        "read the data fork's overflow extents"
+    );
+}
+
+/// An Attributes B-tree key, padded to even length.
+fn attribute_key(file_id: u32, name: &str, start_block: u32) -> Vec<u8> {
+    let name_bytes = encode_utf16be(name);
+    let mut buf = Vec::new();
+    push_u16(&mut buf, (12 + name_bytes.len()) as u16);
+    push_u16(&mut buf, 0);
+    push_u32(&mut buf, file_id);
+    push_u32(&mut buf, start_block);
+    push_u16(&mut buf, (name_bytes.len() / 2) as u16);
+    buf.extend_from_slice(&name_bytes);
+    if !buf.len().is_multiple_of(2) {
+        buf.push(0);
+    }
+    buf
+}
+
+/// `kHFSPlusAttrForkData`: the value lives in `extents`, `logical_size` long.
+fn attribute_fork_record(
+    file_id: u32,
+    name: &str,
+    logical_size: u64,
+    extents: &[(u32, u32)],
+) -> Vec<u8> {
+    let mut buf = attribute_key(file_id, name, 0);
+    push_u32(&mut buf, 0x20);
+    push_u32(&mut buf, 0);
+    push_u64(&mut buf, logical_size);
+    push_u32(&mut buf, 0); // clump size
+    push_u32(&mut buf, extents.iter().map(|e| e.1).sum());
+    push_extent_record(&mut buf, extents);
+    buf
+}
+
+/// `kHFSPlusAttrExtents`: overflow extents of an attribute fork.
+fn attribute_extents_record(
+    file_id: u32,
+    name: &str,
+    start_block: u32,
+    extents: &[(u32, u32)],
+) -> Vec<u8> {
+    let mut buf = attribute_key(file_id, name, start_block);
+    push_u32(&mut buf, 0x30);
+    push_u32(&mut buf, 0);
+    push_extent_record(&mut buf, extents);
+    buf
+}
+
+/// File 16 with a two-block attribute "com.example.big": the first block via
+/// the fork record, the second via a `kHFSPlusAttrExtents` record.
+fn image_with_overflowing_attribute() -> Vec<u8> {
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs("f", b"x", 0o644, &[("user.tag", b"v")], b"")
+        .build();
+    let first = append_block(&mut image, 0x11);
+    let second = append_block(&mut image, 0x22);
+    let name = "com.example.big";
+    block_mut(&mut image, ATTRIBUTES_LEAF_BLOCK).fill(0);
+    write_leaf_node(
+        &mut image,
+        ATTRIBUTES_LEAF_BLOCK * BLOCK_SIZE,
+        &[
+            attribute_fork_record(CNID_FIRST_USER, name, 2 * BLOCK_SIZE as u64, &[(first, 1)]),
+            attribute_extents_record(CNID_FIRST_USER, name, 1, &[(second, 1)]),
+        ],
+    );
+    image
+}
+
+#[test]
+fn attribute_fork_reads_overflow_extents_from_the_attributes_tree() {
+    // The second block is reachable only through the attributes tree's
+    // extents record. Looking in the Extents Overflow tree found nothing and
+    // returned half the value as if it were all of it.
+    let mut vol = HfsVolume::open(Cursor::new(image_with_overflowing_attribute())).unwrap();
+    let value = vol.get_xattr("/f", "com.example.big").unwrap().unwrap();
+    assert_eq!(value.len(), 2 * BLOCK_SIZE);
+    assert!(value[..BLOCK_SIZE].iter().all(|&b| b == 0x11));
+    assert!(value[BLOCK_SIZE..].iter().all(|&b| b == 0x22));
+}

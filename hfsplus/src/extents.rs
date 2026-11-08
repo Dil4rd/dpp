@@ -123,17 +123,51 @@ impl<R: Read + Seek> Seek for ForkReader<'_, R> {
 pub const FORK_TYPE_DATA: u8 = 0x00;
 pub const FORK_TYPE_RESOURCE: u8 = 0xFF;
 
-/// Read file data from a fork, streaming to a writer.
+/// Read a file's data or resource fork, streaming to a writer.
 /// Returns the number of bytes written.
+///
+/// `fork_type` is [`FORK_TYPE_DATA`] or [`FORK_TYPE_RESOURCE`]: the Extents
+/// Overflow B-tree keys each fork's records separately, so reading one fork
+/// with the other's type would splice in the wrong blocks.
 pub fn read_fork_data<R: Read + Seek, W: Write>(
     reader: &mut R,
     vol: &VolumeHeader,
     extents_btree: &BTreeHeaderRecord,
     fork: &ForkData,
     file_id: u32,
+    fork_type: u8,
     writer: &mut W,
 ) -> Result<u64> {
-    let block_size = vol.block_size as u64;
+    read_fork_with(
+        reader,
+        vol.block_size,
+        fork,
+        file_id,
+        writer,
+        |reader, start| lookup_overflow_extents(reader, extents_btree, file_id, fork_type, start),
+    )
+}
+
+/// Read a fork, streaming to a writer, asking `overflow` for the extent record
+/// that starts at a given block once the fork's own eight extents run out.
+/// `overflow` returns an empty list when there is no such record.
+///
+/// File forks keep overflow extents in the Extents Overflow B-tree; attribute
+/// forks keep them in the Attributes B-tree. `file_id` names the owner in
+/// errors.
+pub(crate) fn read_fork_with<R, W, F>(
+    reader: &mut R,
+    block_size: u32,
+    fork: &ForkData,
+    file_id: u32,
+    writer: &mut W,
+    mut overflow: F,
+) -> Result<u64>
+where
+    R: Read + Seek,
+    W: Write,
+    F: FnMut(&mut R, u32) -> Result<Vec<ExtentDescriptor>>,
+{
     let total_bytes = fork.logical_size;
 
     if total_bytes == 0 {
@@ -141,7 +175,8 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
     }
 
     let mut bytes_written: u64 = 0;
-    let mut buf = vec![0u8; vol.block_size as usize];
+    let mut buf = vec![0u8; block_size as usize];
+    let block_size = u64::from(block_size);
 
     // First, read from the inline extents (up to 8)
     for extent in &fork.extents {
@@ -176,8 +211,7 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
         }
 
         // Look up the next extent record in the overflow B-tree
-        let overflow_extents =
-            lookup_overflow_extents(reader, extents_btree, file_id, FORK_TYPE_DATA, start_block)?;
+        let overflow_extents = overflow(reader, start_block)?;
 
         if overflow_extents.is_empty() {
             break;

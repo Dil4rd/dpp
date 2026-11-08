@@ -121,6 +121,7 @@ fn hfs_to_pyerr(hfs_err: &dpp::hfsplus::HfsPlusError, top: &dpp::DppError) -> Py
             InvalidFormatError::new_err(top.to_string())
         }
         H::UnsupportedVersion(_) => UnsupportedError::new_err(top.to_string()),
+        H::OutputTooLarge { .. } => LimitExceededError::new_err(top.to_string()),
         H::Compression(e) => compression_to_pyerr(e, top),
     }
 }

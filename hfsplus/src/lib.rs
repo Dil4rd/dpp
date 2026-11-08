@@ -127,15 +127,15 @@ pub struct HfsVolume<R: Read + Seek> {
     /// attributes tree from failing `open` for callers that never ask for an
     /// extended attribute.
     attributes_btree_header: Option<Option<btree::BTreeHeaderRecord>>,
-    /// Largest file [`Self::read_file`] will buffer in memory; `None` is
-    /// unbounded. Does not affect the streaming readers.
+    /// Largest fork, attribute or decompressed file buffered in memory;
+    /// `None` is unbounded. See [`HfsVolume::set_max_in_memory`].
     max_in_memory: Option<u64>,
 }
 
-/// Suggested value for [`HfsVolume::set_max_in_memory`] when reading untrusted
-/// volumes: generous for real files, but a bound against a file that declares a
-/// huge size.
-pub const DEFAULT_MAX_IN_MEMORY: u64 = 1 << 30; // 1 GiB
+/// The in-memory limit every volume opens with: generous for real files, but
+/// a bound against one that declares a huge size. See
+/// [`HfsVolume::set_max_in_memory`].
+pub const DEFAULT_MAX_IN_MEMORY: u64 = 4 << 30; // 4 GiB
 
 impl<R: Read + Seek> HfsVolume<R> {
     /// Open and validate an HFS+/HFSX volume
@@ -156,14 +156,28 @@ impl<R: Read + Seek> HfsVolume<R> {
             catalog_btree_header,
             extents_btree_header,
             attributes_btree_header: None,
-            max_in_memory: None,
+            max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
         })
     }
 
-    /// Set the largest file [`Self::read_file`] will buffer in memory, or `None`
-    /// for unbounded (the default). See [`DEFAULT_MAX_IN_MEMORY`].
+    /// Set the most the volume buffers in memory for one read, or `None` for
+    /// no limit. Volumes open with [`DEFAULT_MAX_IN_MEMORY`].
+    ///
+    /// Applies to [`Self::read_file`], to [`Self::get_xattr`] and the
+    /// `com.apple.decmpfs` attribute read behind [`Self::stat`] and
+    /// directory listings, and to a compressed file's resource fork and
+    /// decompressed contents — including in [`Self::read_file_to`], which
+    /// must decompress a compressed file whole. A read over the limit fails
+    /// with [`HfsPlusError::OutputTooLarge`] before it is buffered. Streaming
+    /// an uncompressed file with [`Self::read_file_to`] or
+    /// [`Self::open_file`] buffers nothing and is not limited.
     pub fn set_max_in_memory(&mut self, max: Option<u64>) {
         self.max_in_memory = max;
+    }
+
+    /// The current in-memory limit; see [`Self::set_max_in_memory`].
+    pub fn max_in_memory(&self) -> Option<u64> {
+        self.max_in_memory
     }
 
     /// Access the parsed volume header
@@ -259,6 +273,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                     self.header.block_size,
                     &fork,
                     file_id,
+                    self.max_in_memory,
                     &mut data,
                     |reader, start| {
                         attributes::lookup_extents(reader, &attributes, file_id, name, start)
@@ -292,6 +307,17 @@ impl<R: Read + Seek> HfsVolume<R> {
         file_record: &catalog::CatalogFile,
         header: &CompressionHeader,
     ) -> Result<Vec<u8>> {
+        // The output is buffered whole, even for read_file_to, and cmpfs
+        // refuses to produce more than the header declares.
+        if let Some(limit) = self.max_in_memory
+            && header.uncompressed_size > limit
+        {
+            return Err(HfsPlusError::OutputTooLarge {
+                size: header.uncompressed_size,
+                limit,
+            });
+        }
+
         let attr = self
             .read_xattr(file_record.file_id, cmpfs::XATTR_NAME)?
             .ok_or_else(|| {
@@ -308,15 +334,10 @@ impl<R: Read + Seek> HfsVolume<R> {
                     file_record.file_id
                 )));
             }
-            let mut data = Vec::new();
-            extents::read_fork_data(
-                &mut self.reader,
-                &self.header,
-                &self.extents_btree_header,
+            let (data, _) = self.read_fork_in_memory(
                 &file_record.resource_fork,
                 file_record.file_id,
                 extents::FORK_TYPE_RESOURCE,
-                &mut data,
             )?;
             Some(data)
         } else {
@@ -324,6 +345,30 @@ impl<R: Read + Seek> HfsVolume<R> {
         };
 
         Ok(cmpfs::decompress(&attr, resource_fork.as_deref())?)
+    }
+
+    /// Read a file's data or resource fork into memory, refusing one larger
+    /// than the in-memory limit. Returns the bytes and how many were read.
+    fn read_fork_in_memory(
+        &mut self,
+        fork: &volume::ForkData,
+        file_id: u32,
+        fork_type: u8,
+    ) -> Result<(Vec<u8>, u64)> {
+        let mut data = Vec::new();
+        let extents_btree = &self.extents_btree_header;
+        let read = extents::read_fork_with(
+            &mut self.reader,
+            self.header.block_size,
+            fork,
+            file_id,
+            self.max_in_memory,
+            &mut data,
+            |reader, start| {
+                extents::lookup_overflow_extents(reader, extents_btree, file_id, fork_type, start)
+            },
+        )?;
+        Ok((data, read))
     }
 
     /// Read an entire file into memory.
@@ -337,6 +382,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     ///
     /// Transparently compressed files are decompressed; see [`Self::stat`] to
     /// detect one first.
+    ///
+    /// Fails with [`HfsPlusError::OutputTooLarge`] for a file larger than the
+    /// in-memory limit; see [`Self::set_max_in_memory`].
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         if let Some(limit) = self.max_in_memory {
             let size = self.stat(path)?.size;
@@ -353,15 +401,10 @@ impl<R: Read + Seek> HfsVolume<R> {
 
         let declared_size = file_record.data_fork.logical_size;
 
-        let mut buf = Vec::new();
-        let bytes_read = extents::read_fork_data(
-            &mut self.reader,
-            &self.header,
-            &self.extents_btree_header,
+        let (buf, bytes_read) = self.read_fork_in_memory(
             &file_record.data_fork,
             file_record.file_id,
             extents::FORK_TYPE_DATA,
-            &mut buf,
         )?;
 
         if bytes_read != declared_size {
@@ -398,7 +441,9 @@ impl<R: Read + Seek> HfsVolume<R> {
 
     /// Stream a file to a writer
     ///
-    /// Transparently compressed files are decompressed and written whole.
+    /// Transparently compressed files are decompressed in memory and written
+    /// whole, so for those the in-memory limit applies; see
+    /// [`Self::set_max_in_memory`].
     pub fn read_file_to<W: Write>(&mut self, path: &str, mut writer: W) -> Result<u64> {
         let file_record = self.resolve_path_to_file(path)?;
 

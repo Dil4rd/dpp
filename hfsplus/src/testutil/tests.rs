@@ -820,3 +820,95 @@ fn attribute_fork_reads_overflow_extents_from_the_attributes_tree() {
     assert!(value[..BLOCK_SIZE].iter().all(|&b| b == 0x11));
     assert!(value[BLOCK_SIZE..].iter().all(|&b| b == 0x22));
 }
+
+#[test]
+fn limit_applies_to_attribute_forks() {
+    use crate::HfsPlusError;
+    let mut vol = HfsVolume::open(Cursor::new(image_with_overflowing_attribute())).unwrap();
+    vol.set_max_in_memory(Some(BLOCK_SIZE as u64));
+    let err = vol.get_xattr("/f", "com.example.big").unwrap_err();
+    assert!(
+        matches!(err, HfsPlusError::OutputTooLarge { size, limit }
+            if size == 2 * BLOCK_SIZE as u64 && limit == BLOCK_SIZE as u64),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn limit_counts_the_resource_fork_not_just_the_declared_size() {
+    use crate::HfsPlusError;
+    // The decmpfs header declares 16 bytes, so the declared-size check
+    // passes, but the resource fork read to produce them is 32 KiB.
+    let image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs(
+            "c.bin",
+            b"",
+            0o644,
+            &[("com.apple.decmpfs", &decmpfs_attr(4, 16, &[]))],
+            &[0u8; 32 * 1024],
+        )
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    vol.set_max_in_memory(Some(1024));
+    let err = vol.read_file("/c.bin").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HfsPlusError::OutputTooLarge {
+                size: 32768,
+                limit: 1024
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn read_file_to_honours_the_limit_on_compressed_files() {
+    use crate::HfsPlusError;
+    // A compressed file is decompressed whole before it is written, so the
+    // streaming call buffers it too and must respect the limit.
+    let content = b"contents of a compressed file";
+    let mut payload = vec![0xff];
+    payload.extend_from_slice(content);
+    let image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs(
+            "small.txt",
+            b"",
+            0o644,
+            &[(
+                "com.apple.decmpfs",
+                &decmpfs_attr(3, content.len() as u64, &payload),
+            )],
+            b"",
+        )
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    vol.set_max_in_memory(Some(8));
+    let err = vol.read_file_to("/small.txt", std::io::sink()).unwrap_err();
+    assert!(
+        matches!(err, HfsPlusError::OutputTooLarge { size: 29, limit: 8 }),
+        "{err:?}"
+    );
+
+    // An uncompressed file still streams past the limit: nothing is buffered.
+    let image = HfsPlusImageBuilder::new()
+        .add_file("plain.txt", content, 0o644)
+        .build();
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    vol.set_max_in_memory(Some(8));
+    assert_eq!(vol.read_file_to("/plain.txt", std::io::sink()).unwrap(), 29);
+}
+
+#[test]
+fn volumes_open_with_the_default_limit() {
+    use crate::DEFAULT_MAX_IN_MEMORY;
+    assert_eq!(DEFAULT_MAX_IN_MEMORY, 4 << 30);
+    let mut vol = HfsVolume::open(Cursor::new(make_test_image())).unwrap();
+    assert_eq!(vol.max_in_memory(), Some(DEFAULT_MAX_IN_MEMORY));
+    vol.set_max_in_memory(None);
+    assert_eq!(vol.max_in_memory(), None);
+    assert_eq!(vol.read_file("/hello.txt").unwrap(), b"Hello, World!\n");
+}

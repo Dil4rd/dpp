@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Internal `dpp` pin follows its 0.7 bump.
+- HFS+ reads over the volume's in-memory limit (4 GiB by default) raise
+  `LimitExceededError`.
 
 ## [0.4.1] - 2026-10-06
 

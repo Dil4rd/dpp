@@ -166,3 +166,168 @@ fn parse_rejects_implausible_key_count() {
         "{err:?}"
     );
 }
+
+/// Build a checksummed node block holding `entries` as 8-byte keys and 8-byte
+/// values, in the order given. A root node (flags include `BTNODE_ROOT`) gets
+/// a BTreeInfo footer. In an internal node each value is a child's block
+/// number, since these tests use physical trees.
+fn synthetic_node(flags: u16, level: u16, entries: &[(u64, u64)]) -> Vec<u8> {
+    let mut block = vec![0u8; BLOCK_SIZE as usize];
+    block[8..16].copy_from_slice(&1u64.to_le_bytes());
+    block[16..24].copy_from_slice(&1u64.to_le_bytes());
+    block[24..28].copy_from_slice(&object::OBJECT_TYPE_BTREE.to_le_bytes());
+
+    let n = entries.len();
+    let nh = ObjectHeader::SIZE;
+    block[nh..nh + 2].copy_from_slice(&flags.to_le_bytes());
+    block[nh + 2..nh + 4].copy_from_slice(&level.to_le_bytes());
+    block[nh + 4..nh + 8].copy_from_slice(&(n as u32).to_le_bytes());
+    block[nh + 10..nh + 12].copy_from_slice(&((8 * n) as u16).to_le_bytes());
+
+    let root = flags & BTNODE_ROOT != 0;
+    let val_area_end = if root {
+        BLOCK_SIZE as usize - BTreeInfo::SIZE
+    } else {
+        BLOCK_SIZE as usize
+    };
+    let toc = nh + BTreeNodeHeader::SIZE;
+    let key_area = toc + 8 * n;
+    for (i, (key, value)) in entries.iter().enumerate() {
+        let t = toc + 8 * i;
+        let val_off = 8 * (i + 1);
+        block[t..t + 2].copy_from_slice(&((8 * i) as u16).to_le_bytes());
+        block[t + 2..t + 4].copy_from_slice(&8u16.to_le_bytes());
+        block[t + 4..t + 6].copy_from_slice(&(val_off as u16).to_le_bytes());
+        block[t + 6..t + 8].copy_from_slice(&8u16.to_le_bytes());
+        block[key_area + 8 * i..key_area + 8 * i + 8].copy_from_slice(&key.to_le_bytes());
+        block[val_area_end - val_off..val_area_end - val_off + 8]
+            .copy_from_slice(&value.to_le_bytes());
+    }
+    if root {
+        block[val_area_end + 4..val_area_end + 8].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
+    }
+    reseal(&mut block);
+    block
+}
+
+fn disk(blocks: &[Vec<u8>]) -> Cursor<Vec<u8>> {
+    Cursor::new(blocks.concat())
+}
+
+fn match_all(_key: &[u8]) -> Result<std::cmp::Ordering> {
+    Ok(std::cmp::Ordering::Equal)
+}
+
+#[test]
+fn lookup_descends_a_two_level_tree() {
+    let root = synthetic_node(BTNODE_ROOT, 1, &[(1, 1)]);
+    let leaf = synthetic_node(BTNODE_LEAF, 0, &[(5, 9)]);
+    let found = btree_lookup(
+        &mut disk(&[root, leaf]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(5),
+        None,
+    )
+    .expect("a valid two-level tree is read");
+    assert_eq!(found.as_deref(), Some(&9u64.to_le_bytes()[..]));
+}
+
+/// An index node whose child pointer is its own block. Lookup and scan both
+/// recursed on it until the stack overflowed, an abort `catch_unwind` cannot
+/// intercept.
+#[test]
+fn lookup_rejects_a_node_that_points_at_itself() {
+    let root = synthetic_node(BTNODE_ROOT, 1, &[(1, 0)]);
+    let err = btree_lookup(
+        &mut disk(&[root]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(5),
+        None,
+    )
+    .expect_err("a self-referencing node must be rejected");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn scan_rejects_a_node_that_points_at_itself() {
+    let root = synthetic_node(BTNODE_ROOT, 1, &[(1, 0)]);
+    let err = btree_scan(&mut disk(&[root]), 0, BLOCK_SIZE, 0, 0, &match_all, None)
+        .expect_err("a self-referencing node must be rejected");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+/// Two index entries pointing at one leaf made a scan collect that leaf twice;
+/// nested, the duplication multiplies.
+#[test]
+fn scan_rejects_a_subtree_reached_twice() {
+    let root = synthetic_node(BTNODE_ROOT, 1, &[(1, 1), (2, 1)]);
+    let leaf = synthetic_node(BTNODE_LEAF, 0, &[(1, 7)]);
+    let err = btree_scan(
+        &mut disk(&[root, leaf]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &match_all,
+        None,
+    )
+    .expect_err("a node reached twice must be rejected");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn lookup_rejects_a_leaf_flag_that_disagrees_with_the_level() {
+    let root = synthetic_node(BTNODE_ROOT | BTNODE_LEAF, 3, &[(5, 9)]);
+    let err = btree_lookup(
+        &mut disk(&[root]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(5),
+        None,
+    )
+    .expect_err("a leaf above level 0 must be rejected");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn lookup_rejects_a_tree_deeper_than_the_limit() {
+    let root = synthetic_node(BTNODE_ROOT, MAX_BTREE_DEPTH, &[(1, 1)]);
+    let err = btree_lookup(
+        &mut disk(&[root]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(5),
+        None,
+    )
+    .expect_err("a level past the depth limit must be rejected");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}
+
+/// Keys stored out of order tripped a debug assertion, a panic on untrusted
+/// input. The check only runs in debug builds.
+#[cfg(debug_assertions)]
+#[test]
+fn lookup_rejects_keys_out_of_order() {
+    let root = synthetic_node(BTNODE_ROOT | BTNODE_LEAF, 0, &[(5, 1), (1, 2)]);
+    let err = btree_lookup(
+        &mut disk(&[root]),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(3),
+        None,
+    )
+    .expect_err("out-of-order keys must be rejected");
+    assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+}

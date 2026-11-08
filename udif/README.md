@@ -96,7 +96,27 @@ use udif::{DmgArchive, DmgReaderOptions};
 let archive = DmgArchive::open("image.dmg")?;
 
 // Skip verification for corrupted/legacy files
-let options = DmgReaderOptions { verify_checksums: false };
+let options = DmgReaderOptions {
+    verify_checksums: false,
+    ..Default::default()
+};
+let archive = DmgArchive::open_with_options("image.dmg", options)?;
+```
+
+### In-Memory Limit
+
+The Vec-returning `decompress_*` methods refuse a partition larger than 4 GiB
+(`DEFAULT_MAX_IN_MEMORY`) with `DppError::OutputTooLarge`, before allocating.
+The streaming `*_to` methods are not bounded by it.
+
+```rust
+use udif::{DmgArchive, DmgReaderOptions};
+
+// Raise the limit, or pass `None` to disable it
+let options = DmgReaderOptions {
+    max_in_memory: Some(8 << 30),
+    ..Default::default()
+};
 let archive = DmgArchive::open_with_options("image.dmg", options)?;
 ```
 

@@ -21,7 +21,13 @@ pub use cmpfs::Storage as CompressionStorage;
 /// Whether an extended attribute is user data or compression machinery.
 pub use cmpfs::XattrKind;
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, Write};
+
+/// Deepest folder nesting [`HfsVolume::walk`] follows. Every level repeats
+/// its ancestors' path, so an unbounded depth costs quadratic memory in a
+/// crafted tree; real volumes stay far shallower.
+pub const MAX_WALK_DEPTH: usize = 1024;
 
 /// Entry kind in the filesystem
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,10 +470,50 @@ impl<R: Read + Seek> HfsVolume<R> {
         }
     }
 
-    /// Recursive walk of all entries
+    /// Walk every entry under the root, depth first: each folder's entries in
+    /// catalog order, each subfolder's contents straight after the subfolder.
+    ///
+    /// Fails with [`HfsPlusError::CorruptedData`] on a folder that appears
+    /// twice in the tree (a cycle) or nests deeper than [`MAX_WALK_DEPTH`].
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>> {
         let mut entries = Vec::new();
-        self.walk_recursive(catalog::CNID_ROOT_FOLDER, "", &mut entries)?;
+        let mut visited = HashSet::from([catalog::CNID_ROOT_FOLDER]);
+        // One frame per open folder: its remaining entries and its path.
+        // Iterating instead of recursing keeps a deep tree off the call stack.
+        let mut stack = vec![(
+            self.list_folder(catalog::CNID_ROOT_FOLDER)?.into_iter(),
+            String::new(),
+        )];
+
+        while let Some((pending, parent_path)) = stack.last_mut() {
+            let Some(entry) = pending.next() else {
+                stack.pop();
+                continue;
+            };
+            let path = format!("{parent_path}/{}", entry.name);
+            let folder = (entry.kind == EntryKind::Directory).then_some(entry.cnid);
+            entries.push(WalkEntry {
+                path: path.clone(),
+                entry,
+            });
+
+            let Some(cnid) = folder else {
+                continue;
+            };
+            if !visited.insert(cnid) {
+                return Err(HfsPlusError::CorruptedData(format!(
+                    "folder {cnid} at {path:?} also appears higher in the tree"
+                )));
+            }
+            if stack.len() >= MAX_WALK_DEPTH {
+                return Err(HfsPlusError::CorruptedData(format!(
+                    "{path:?} nests deeper than {MAX_WALK_DEPTH} folders"
+                )));
+            }
+            let children = self.list_folder(cnid)?;
+            stack.push((children.into_iter(), path));
+        }
+
         Ok(entries)
     }
 
@@ -513,40 +559,16 @@ impl<R: Read + Seek> HfsVolume<R> {
         )
     }
 
-    fn walk_recursive(
-        &mut self,
-        parent_cnid: u32,
-        parent_path: &str,
-        entries: &mut Vec<WalkEntry>,
-    ) -> Result<()> {
-        let mut dir_entries = catalog::list_directory(
+    /// A folder's entries by CNID, with sizes resolved as `list_directory`
+    /// reports them.
+    fn list_folder(&mut self, cnid: u32) -> Result<Vec<DirEntry>> {
+        let mut entries = catalog::list_directory(
             &mut self.reader,
             &self.header,
             &self.catalog_btree_header,
-            parent_cnid,
+            cnid,
         )?;
-        self.resolve_entry_sizes(&mut dir_entries)?;
-
-        for entry in dir_entries {
-            let full_path = if parent_path.is_empty() {
-                format!("/{}", entry.name)
-            } else {
-                format!("{}/{}", parent_path, entry.name)
-            };
-
-            let is_dir = entry.kind == EntryKind::Directory;
-            let cnid = entry.cnid;
-
-            entries.push(WalkEntry {
-                path: full_path.clone(),
-                entry,
-            });
-
-            if is_dir {
-                self.walk_recursive(cnid, &full_path, entries)?;
-            }
-        }
-
-        Ok(())
+        self.resolve_entry_sizes(&mut entries)?;
+        Ok(entries)
     }
 }

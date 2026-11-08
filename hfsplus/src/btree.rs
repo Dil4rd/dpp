@@ -1,8 +1,63 @@
 use byteorder::{BigEndian, ReadBytesExt};
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use crate::error::{HfsPlusError, Result};
 use crate::volume::ForkData;
+
+/// Deepest B-tree a descent will follow: Apple's `kMaxTreeDepth`
+/// (`BTreesPrivate.h`). Real trees are a handful of levels.
+pub const MAX_TREE_DEPTH: usize = 16;
+
+/// Guards a root-to-leaf descent against a node that points back up the tree.
+///
+/// Each step must land on a node lower than the last (`height` is 1 for a
+/// leaf and one more per level above), and the descent may take at most
+/// [`MAX_TREE_DEPTH`] steps. An index record pointing at itself or at an
+/// ancestor fails the first rule, so a crafted tree errors instead of looping.
+#[derive(Default)]
+pub(crate) struct Descent {
+    steps: usize,
+    last_height: Option<u8>,
+}
+
+impl Descent {
+    pub(crate) fn step(&mut self, node_num: u32, node: &BTreeNode) -> Result<()> {
+        self.steps += 1;
+        if self.steps > MAX_TREE_DEPTH {
+            return Err(HfsPlusError::InvalidBTree(format!(
+                "descent passed {MAX_TREE_DEPTH} levels at node {node_num}"
+            )));
+        }
+        let height = node.descriptor.height;
+        if let Some(parent) = self.last_height
+            && height >= parent
+        {
+            return Err(HfsPlusError::InvalidBTree(format!(
+                "node {node_num} at height {height} is a child of a node at height {parent}"
+            )));
+        }
+        self.last_height = Some(height);
+        Ok(())
+    }
+}
+
+/// Guards a walk along leaf `forward_link`s against a chain that loops.
+#[derive(Default)]
+pub(crate) struct LeafChain {
+    visited: HashSet<u32>,
+}
+
+impl LeafChain {
+    pub(crate) fn visit(&mut self, node_num: u32) -> Result<()> {
+        if !self.visited.insert(node_num) {
+            return Err(HfsPlusError::InvalidBTree(format!(
+                "leaf chain revisits node {node_num}"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// B-tree node kinds
 pub const NODE_KIND_LEAF: u8 = 0xFF; // -1 as i8
@@ -272,9 +327,11 @@ where
     }
 
     let mut current_node_num = btree_header.root_node;
+    let mut descent = Descent::default();
 
     loop {
         let node = read_node(reader, btree_header, current_node_num)?;
+        descent.step(current_node_num, &node)?;
 
         match node.descriptor.kind {
             NODE_KIND_LEAF => {
@@ -345,8 +402,10 @@ where
 {
     let mut results = Vec::new();
     let mut current_node_num = start_node;
+    let mut chain = LeafChain::default();
 
     while current_node_num != 0 {
+        chain.visit(current_node_num)?;
         let node = read_node(reader, btree_header, current_node_num)?;
 
         if node.descriptor.kind != NODE_KIND_LEAF {

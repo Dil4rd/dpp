@@ -483,3 +483,202 @@ fn read_file_honors_max_in_memory() {
     vol.set_max_in_memory(Some(1 << 20));
     assert_eq!(vol.read_file("/hello.txt").unwrap(), b"Hello, World!\n");
 }
+
+// -----------------------------------------------------------------
+// Crafted damage. Each image below is a valid builder image with one
+// structure rewritten so a reader trusting it would recurse, loop or
+// return the wrong bytes. All of them must fail with an error instead.
+// -----------------------------------------------------------------
+
+/// Byte offset of `extentsFile` within the volume header, which starts at
+/// 1024: 112 bytes of scalar fields, then `allocationFile` (80 bytes).
+const VH_EXTENTS_FILE: usize = 1024 + 112 + 80;
+
+/// Catalog leaf (node 1 of the catalog fork) and Attributes leaf (node 1 of
+/// the attributes fork), as `HfsPlusImageBuilder` lays them out.
+const CATALOG_LEAF_BLOCK: usize = 3;
+const ATTRIBUTES_LEAF_BLOCK: usize = 5;
+
+fn block_mut(image: &mut [u8], block: usize) -> &mut [u8] {
+    &mut image[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE]
+}
+
+fn set_forward_link(image: &mut [u8], block: usize, link: u32) {
+    block_mut(image, block)[0..4].copy_from_slice(&link.to_be_bytes());
+}
+
+/// Append one block filled with `byte` and return its block number.
+fn append_block(image: &mut Vec<u8>, byte: u8) -> u32 {
+    let block = (image.len() / BLOCK_SIZE) as u32;
+    image.resize(image.len() + BLOCK_SIZE, byte);
+    block
+}
+
+/// Eight extent descriptors, the first ones from `extents`.
+fn push_extent_record(buf: &mut Vec<u8>, extents: &[(u32, u32)]) {
+    for i in 0..8 {
+        let (start, count) = extents.get(i).copied().unwrap_or((0, 0));
+        push_u32(buf, start);
+        push_u32(buf, count);
+    }
+}
+
+/// `HFSPlusExtentKey` (keyLength 10) followed by an eight-entry extent record.
+fn extent_record(file_id: u32, fork_type: u8, start_block: u32, extents: &[(u32, u32)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_u16(&mut buf, 10);
+    buf.push(fork_type);
+    buf.push(0);
+    push_u32(&mut buf, file_id);
+    push_u32(&mut buf, start_block);
+    push_extent_record(&mut buf, extents);
+    buf
+}
+
+/// Replace the empty Extents Overflow B-tree with one leaf of `records`, in
+/// two blocks appended to the image.
+fn install_extents_tree(image: &mut Vec<u8>, records: &[Vec<u8>]) {
+    let header = append_block(image, 0);
+    append_block(image, 0);
+    let offset = header as usize * BLOCK_SIZE;
+    write_btree_header_node(image, offset, 1, records.len() as u32, 10, 0);
+    write_leaf_node(image, offset + BLOCK_SIZE, records);
+
+    let mut fork = Vec::new();
+    push_fork_data(&mut fork, 2 * BLOCK_SIZE as u64, 2, header, 2);
+    image[VH_EXTENTS_FILE..VH_EXTENTS_FILE + fork.len()].copy_from_slice(&fork);
+}
+
+/// A volume whose catalog leaf is replaced by `records`.
+fn with_catalog_records(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut image = HfsPlusImageBuilder::new().build();
+    block_mut(&mut image, CATALOG_LEAF_BLOCK).fill(0);
+    write_leaf_node(&mut image, CATALOG_LEAF_BLOCK * BLOCK_SIZE, records);
+    image
+}
+
+fn root_records(valence: u32) -> Vec<Vec<u8>> {
+    vec![
+        build_catalog_entry(
+            CNID_ROOT_PARENT,
+            "TestVolume",
+            &build_folder_record(CNID_ROOT_FOLDER, valence, 0o040755),
+        ),
+        build_catalog_entry(
+            CNID_ROOT_FOLDER,
+            "",
+            &build_thread_record(RECORD_TYPE_FOLDER_THREAD, CNID_ROOT_PARENT, "TestVolume"),
+        ),
+    ]
+}
+
+#[test]
+fn walk_rejects_a_folder_that_contains_itself() {
+    use crate::HfsPlusError;
+    // Root (CNID 2) lists a child folder whose ID is 2 again. Following it
+    // recursed until the stack overflowed, an abort no caller can catch.
+    let mut records = root_records(1);
+    records.push(build_catalog_entry(
+        CNID_ROOT_FOLDER,
+        "loop",
+        &build_folder_record(CNID_ROOT_FOLDER, 1, 0o040755),
+    ));
+    let image = with_catalog_records(&records);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let err = vol.walk().unwrap_err();
+    assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
+}
+
+#[test]
+fn walk_still_visits_nested_folders_in_order() {
+    // The cycle check must not change what a valid tree yields, or its order.
+    let mut records = root_records(2);
+    records.extend([
+        build_catalog_entry(CNID_ROOT_FOLDER, "a", &build_folder_record(16, 1, 0o040755)),
+        build_catalog_entry(CNID_ROOT_FOLDER, "z", &build_folder_record(18, 0, 0o040755)),
+        build_catalog_entry(16, "b", &build_folder_record(17, 0, 0o040755)),
+    ]);
+    let image = with_catalog_records(&records);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let paths: Vec<String> = vol.walk().unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, ["/a", "/a/b", "/z"]);
+}
+
+#[test]
+fn leaf_scan_rejects_a_self_linked_attributes_leaf() {
+    use crate::HfsPlusError;
+    // The only attributes leaf links forward to itself. The scan collected
+    // the same names again on every pass, growing without bound.
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs("f", b"x", 0o644, &[("user.tag", b"v")], b"")
+        .build();
+    set_forward_link(&mut image, ATTRIBUTES_LEAF_BLOCK, 1);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let err = vol.list_xattrs("/f").unwrap_err();
+    assert!(matches!(err, HfsPlusError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn list_directory_rejects_a_self_linked_catalog_leaf() {
+    use crate::HfsPlusError;
+    // Listing the last CNID reaches the end of the leaf still matching, so
+    // the scan follows forward_link — back to the same leaf, forever.
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file("f", b"x", 0o644)
+        .build();
+    set_forward_link(&mut image, CATALOG_LEAF_BLOCK, 1);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let err = vol.list_directory("/f").unwrap_err();
+    assert!(matches!(err, HfsPlusError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn descent_rejects_an_index_node_that_points_to_itself() {
+    use crate::HfsPlusError;
+    use crate::{btree, catalog, volume::VolumeHeader};
+    // The catalog's root becomes an index node whose only record points back
+    // at the root. Every lookup descended into it forever.
+    let mut index_record = Vec::new();
+    push_u16(&mut index_record, 6); // keyLength: parentID + empty name
+    push_u32(&mut index_record, CNID_ROOT_PARENT);
+    push_u16(&mut index_record, 0);
+    push_u32(&mut index_record, 1); // child: this node
+    let mut image = with_catalog_records(&[index_record]);
+    let node = block_mut(&mut image, CATALOG_LEAF_BLOCK);
+    node[8] = btree::NODE_KIND_INDEX;
+    node[9] = 2; // height
+
+    let mut vol = HfsVolume::open(Cursor::new(image.clone())).unwrap();
+    let err = vol.exists("/f").unwrap_err();
+    assert!(matches!(err, HfsPlusError::InvalidBTree(_)), "{err:?}");
+
+    // list_directory descends through its own leaf search.
+    let mut reader = Cursor::new(image);
+    reader.set_position(1024);
+    let header = VolumeHeader::parse(&mut reader).unwrap();
+    let catalog_header =
+        btree::read_btree_header(&mut reader, &header.catalog_file, header.block_size).unwrap();
+    let err = catalog::list_directory(&mut reader, &header, &catalog_header, CNID_ROOT_FOLDER)
+        .unwrap_err();
+    assert!(matches!(err, HfsPlusError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn overflow_record_without_extents_is_an_error() {
+    use crate::HfsPlusError;
+    // The file declares three blocks but its inline extents cover one. The
+    // overflow record for the rest holds only empty extents, so the lookup
+    // for block 1 returned the same nothing forever.
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file_with_declared_size("f", &[b'A'; BLOCK_SIZE], 0o644, 3 * BLOCK_SIZE as u64)
+        .build();
+    install_extents_tree(&mut image, &[extent_record(CNID_FIRST_USER, 0x00, 1, &[])]);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let err = vol.read_file_to("/f", std::io::sink()).unwrap_err();
+    assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
+}

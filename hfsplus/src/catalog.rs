@@ -397,8 +397,10 @@ pub fn list_directory<R: Read + Seek>(
     // Collect entries, filtering out thread records
     let mut entries = Vec::new();
     let mut current_node_num = start_node;
+    let mut chain = btree::LeafChain::default();
 
     while current_node_num != 0 {
+        chain.visit(current_node_num)?;
         let node = btree::read_node(reader, btree_header, current_node_num)?;
 
         if node.descriptor.kind != btree::NODE_KIND_LEAF {
@@ -436,9 +438,11 @@ fn find_leaf_for_parent<R: Read + Seek>(
     }
 
     let mut current_node_num = btree_header.root_node;
+    let mut descent = btree::Descent::default();
 
     loop {
         let node = btree::read_node(reader, btree_header, current_node_num)?;
+        descent.step(current_node_num, &node)?;
 
         match node.descriptor.kind {
             btree::NODE_KIND_LEAF => {

@@ -164,7 +164,11 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
     }
 
     // Otherwise, look up overflow extents from the Extents B-tree
-    let mut start_block = fork.extents.iter().map(|e| e.block_count).sum::<u32>();
+    let mut start_block = fork
+        .extents
+        .iter()
+        .try_fold(0u32, |sum, e| sum.checked_add(e.block_count))
+        .ok_or_else(|| block_count_overflow(file_id))?;
 
     loop {
         if bytes_written >= total_bytes {
@@ -179,6 +183,7 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
             break;
         }
 
+        let lookup_start = start_block;
         for extent in &overflow_extents {
             if extent.block_count == 0 || bytes_written >= total_bytes {
                 break;
@@ -191,11 +196,27 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
                 &mut buf,
                 writer,
             )?;
-            start_block += extent.block_count;
+            start_block = start_block
+                .checked_add(extent.block_count)
+                .ok_or_else(|| block_count_overflow(file_id))?;
+        }
+
+        // The next lookup is keyed by the blocks covered so far, so a record
+        // that adds none would be found again forever.
+        if start_block == lookup_start && bytes_written < total_bytes {
+            return Err(HfsPlusError::CorruptedData(format!(
+                "file {file_id}: overflow extent record at block {lookup_start} holds no extents"
+            )));
         }
     }
 
     Ok(bytes_written)
+}
+
+fn block_count_overflow(file_id: u32) -> HfsPlusError {
+    HfsPlusError::CorruptedData(format!(
+        "file {file_id}: extent block counts overflow a 32-bit block number"
+    ))
 }
 
 /// Read data from a single extent, writing to the output.

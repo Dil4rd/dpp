@@ -19,6 +19,7 @@
 //! think about ordering at all.
 
 use byteorder::{LittleEndian, ReadBytesExt};
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
 
 use crate::error::{ApfsError, Result};
@@ -346,6 +347,55 @@ impl BTreeNode {
     }
 }
 
+/// Deepest B-tree level accepted. Real APFS trees are a handful of levels deep;
+/// the bound keeps a crafted tree from driving the recursive descent deep
+/// enough to overflow the stack, which `catch_unwind` cannot intercept.
+pub(crate) const MAX_BTREE_DEPTH: u16 = 16;
+
+/// Reject a node whose level is implausible or disagrees with its leaf flag.
+///
+/// A leaf sits at level 0 and nothing else does. Checking that, plus requiring
+/// each child to sit exactly one level below its parent (see [`check_child`]),
+/// makes every descent strictly decreasing, so a node that points back at
+/// itself or an ancestor fails here instead of recursing forever.
+fn check_node_level(node: &BTreeNode) -> Result<()> {
+    let header = &node.node_header;
+    if header.btn_level >= MAX_BTREE_DEPTH {
+        return Err(ApfsError::InvalidBTree(format!(
+            "node level {} exceeds the {MAX_BTREE_DEPTH}-level limit",
+            header.btn_level
+        )));
+    }
+    if header.is_leaf() != (header.btn_level == 0) {
+        return Err(ApfsError::InvalidBTree(format!(
+            "node level {} disagrees with its leaf flag",
+            header.btn_level
+        )));
+    }
+    Ok(())
+}
+
+/// Read, parse and validate the child at `child_oid` of `parent`.
+fn read_child<R: Read + Seek>(
+    reader: &mut R,
+    parent: &BTreeNode,
+    child_oid: u64,
+    params: &BTreeParams,
+) -> Result<(u64, BTreeNode)> {
+    let child_block = resolve_child_oid(reader, child_oid, params.block_size, params.omap_root)?;
+    let (_, child_data) = object::read_object(reader, child_block, params.block_size)?;
+    let child = BTreeNode::parse(&child_data)?;
+    check_node_level(&child)?;
+    if child.node_header.btn_level + 1 != parent.node_header.btn_level {
+        return Err(ApfsError::InvalidBTree(format!(
+            "child at block {child_block} has level {}, expected {}",
+            child.node_header.btn_level,
+            parent.node_header.btn_level - 1
+        )));
+    }
+    Ok((child_block, child))
+}
+
 /// Tree-shape constants passed through recursive B-tree traversal.
 struct BTreeParams {
     block_size: u32,
@@ -428,6 +478,7 @@ where
         fixed_val_size: fvs,
         omap_root,
     };
+    check_node_level(&node)?;
     btree_lookup_node(reader, &node, &params, compare_fn)
 }
 
@@ -439,6 +490,10 @@ where
 /// does, which makes both the leaf scan's early exit and the descent's choice
 /// of child unsound: the lookup reports a miss for a key that is present, with
 /// nothing to distinguish that from a genuine absence.
+///
+/// A node whose keys are stored out of order produces the same inversion, and
+/// that is untrusted input rather than a programming error, so it is reported
+/// as [`ApfsError::InvalidBTree`] instead of asserted.
 #[cfg(debug_assertions)]
 fn debug_assert_comparator_matches_node_order<F>(
     node: &BTreeNode,
@@ -451,12 +506,13 @@ where
     let mut prev: Option<(usize, std::cmp::Ordering)> = None;
     for i in 0..node.node_header.btn_nkeys as usize {
         let ord = compare_fn(node.key(i, params.fixed_key_size)?)?;
-        if let Some((prev_i, prev_ord)) = prev {
-            assert!(
-                ord >= prev_ord,
-                "b-tree comparator disagrees with on-disk key order: key {prev_i} orders \
-                 {prev_ord:?} against the search key but key {i} orders {ord:?}"
-            );
+        if let Some((prev_i, prev_ord)) = prev
+            && ord < prev_ord
+        {
+            return Err(ApfsError::InvalidBTree(format!(
+                "keys out of order: key {prev_i} orders {prev_ord:?} against the search key \
+                 but key {i} orders {ord:?}"
+            )));
         }
         prev = Some((i, ord));
     }
@@ -509,11 +565,7 @@ where
         };
 
         let child_oid = node.child_oid(child_idx)?;
-        let child_block =
-            resolve_child_oid(reader, child_oid, params.block_size, params.omap_root)?;
-
-        let (_, child_data) = object::read_object(reader, child_block, params.block_size)?;
-        let child_node = BTreeNode::parse(&child_data)?;
+        let (_, child_node) = read_child(reader, node, child_oid, params)?;
 
         btree_lookup_node(reader, &child_node, params, compare_fn)
     }
@@ -566,8 +618,17 @@ where
         fixed_val_size: fvs,
         omap_root,
     };
+    check_node_level(&node)?;
     let mut results = Vec::new();
-    btree_scan_node(reader, &node, &params, compare_fn, &mut results)?;
+    let mut visited = HashSet::from([root_block]);
+    btree_scan_node(
+        reader,
+        &node,
+        &params,
+        compare_fn,
+        &mut visited,
+        &mut results,
+    )?;
     Ok(results)
 }
 
@@ -576,6 +637,7 @@ fn btree_scan_node<R: Read + Seek, F>(
     node: &BTreeNode,
     params: &BTreeParams,
     compare_fn: &F,
+    visited: &mut HashSet<u64>,
     results: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<bool>
 // returns false if scanning should stop
@@ -605,12 +667,18 @@ where
         // In APFS B-trees, btn_nkeys IS the number of children for internal nodes.
         for i in 0..node.node_header.btn_nkeys as usize {
             let child_oid = node.child_oid(i)?;
-            let child_block =
-                resolve_child_oid(reader, child_oid, params.block_size, params.omap_root)?;
-            let (_, child_data) = object::read_object(reader, child_block, params.block_size)?;
-            let child_node = BTreeNode::parse(&child_data)?;
+            let (child_block, child_node) = read_child(reader, node, child_oid, params)?;
+            // A valid tree reaches each node once. A node reached twice means
+            // several pointers share a subtree, and a scan would collect its
+            // records once per pointer: a small crafted tree could multiply a
+            // leaf into gigabytes of results.
+            if !visited.insert(child_block) {
+                return Err(ApfsError::InvalidBTree(format!(
+                    "node at block {child_block} is reachable from more than one parent"
+                )));
+            }
 
-            if !btree_scan_node(reader, &child_node, params, compare_fn, results)? {
+            if !btree_scan_node(reader, &child_node, params, compare_fn, visited, results)? {
                 return Ok(false);
             }
         }

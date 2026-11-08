@@ -165,6 +165,7 @@ fn xar_to_pyerr(xar_err: &dpp::xara::XarError, top: &dpp::DppError) -> PyErr {
         }
         X::DecompressionFailed(_) => DecompressionError::new_err(top.to_string()),
         X::UnsupportedEncoding(_) => UnsupportedError::new_err(top.to_string()),
+        X::OutputTooLarge { .. } => LimitExceededError::new_err(top.to_string()),
     }
 }
 

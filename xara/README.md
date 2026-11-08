@@ -91,6 +91,12 @@ if let Some(entry) = xar.find("path/to/file.txt") {
 }
 ```
 
+`read_file` buffers the entry in memory and refuses one declaring more than
+4 GiB (`DEFAULT_MAX_FILE_SIZE`) with `XarError::OutputTooLarge`. Raise the
+limit with `xar.set_max_file_size(Some(bytes))`, disable it with
+`xar.set_max_file_size(None)`, or use `read_file_to` to stream without limit.
+`PkgReader::distribution` and `package_info` are capped at 16 MiB.
+
 ### Read macOS PKG
 
 ```rust

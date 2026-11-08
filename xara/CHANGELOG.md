@@ -9,12 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `XarArchive::set_max_file_size` and `DEFAULT_MAX_FILE_SIZE` (1 GiB): a reader
-  handling untrusted archives can bound the size `read_file` buffers in memory.
-  An entry declaring more is rejected with `XarError::OutputTooLarge` before the
-  heap is read. Unbounded by default; `read_file_to` still streams.
+- `XarArchive::set_max_file_size`, `max_file_size` and `DEFAULT_MAX_FILE_SIZE`
+  (4 GiB): the largest entry `read_file` buffers in memory. An entry declaring
+  more is rejected with `XarError::OutputTooLarge` before the heap is read.
+  `read_file_to` streams and is not limited.
+
+### Changed
+
+- **Breaking:** `read_file` is now bounded by default. Archives start with a
+  4 GiB limit (`DEFAULT_MAX_FILE_SIZE`); raise it with
+  `set_max_file_size(Some(n))` or disable it with `set_max_file_size(None)`.
+- **Breaking:** new `XarError::OutputTooLarge` variant.
+- **Breaking:** `PkgReader::distribution` and `package_info` refuse documents
+  over 16 MiB (`pkg::MAX_METADATA_SIZE`), or over the archive's limit if that
+  is lower, with `XarError::OutputTooLarge`.
 
 ### Fixed
+
+- Reject `<file>` nesting deeper than 1024 levels. Paths repeat their
+  ancestors', so a small, deeply nested TOC cost quadratic time and memory the
+  moment an archive was opened.
 
 - Cap the declared uncompressed TOC length. The TOC decompresses into a buffer
   bounded only by the header's `toc_uncompressed_len`, so a crafted header plus

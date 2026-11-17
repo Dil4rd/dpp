@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   checked offset arithmetic (previously a panic in debug and a wrapped offset
   in release). `uncompressed_size`, `compressed_size` and `stats()` saturate
   instead of overflowing.
+- The 64 MiB per-block cap applies to compressed runs in every path. It was
+  enforced only when streaming, so an image could decompress in memory and
+  then fail to stream. ZeroFill, Ignore and Raw runs are not capped.
 
 ## [0.4.2] - 2026-10-06
 

@@ -61,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   checked offset arithmetic (previously a panic in debug and a wrapped offset
   in release). `uncompressed_size`, `compressed_size` and `stats()` saturate
   instead of overflowing.
+- `decompress_all` (and `DmgArchive::extract_all`) returns the whole image.
+  It sized its output from the koly `sector_count`, which is 0 in images macOS
+  writes, so it returned an empty `Vec`. It now spans every partition, is
+  subject to the in-memory limit, and fails when no partition covers anything.
+  This changes what a public method returns.
 - The 64 MiB per-block cap applies to compressed runs in every path. It was
   enforced only when streaming, so an image could decompress in memory and
   then fail to stream. ZeroFill, Ignore and Raw runs are not capped.

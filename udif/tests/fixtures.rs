@@ -83,3 +83,71 @@ fn test_xz_dmg_googlechrome() {
         );
     }
 }
+
+/// A writer that checks every byte it receives against `expected`, so a
+/// streamed partition can be compared with a slice without buffering it.
+struct Compare<'a> {
+    expected: &'a [u8],
+    pos: usize,
+}
+
+impl std::io::Write for Compare<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self.pos + buf.len();
+        assert!(
+            end <= self.expected.len(),
+            "streamed past the expected bytes"
+        );
+        assert!(
+            buf == &self.expected[self.pos..end],
+            "mismatch at {}",
+            self.pos
+        );
+        self.pos = end;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `extract_all` covers every partition. Its length is the furthest partition
+/// end (the koly sector count is 0 in these images), the partitions tile it,
+/// and each partition's bytes in it match that partition streamed on its own.
+///
+/// Requires ../tests/{kdk,googlechrome,upscayl}.dmg.
+#[test]
+#[ignore]
+fn test_extract_all_spans_every_partition() {
+    for path in [
+        "../tests/kdk.dmg",
+        "../tests/googlechrome.dmg",
+        "../tests/upscayl.dmg",
+    ] {
+        let mut reader = DmgReader::open(path).unwrap();
+        let spans: Vec<(i32, usize, usize)> = reader
+            .partitions()
+            .iter()
+            .map(|p| {
+                let start = (p.block_map.first_sector * 512) as usize;
+                (p.id, start, (p.block_map.sector_count * 512) as usize)
+            })
+            .collect();
+        let end = spans.iter().map(|&(_, s, l)| s + l).max().unwrap();
+        let sum: usize = spans.iter().map(|&(_, _, l)| l).sum();
+        assert_eq!(end, sum, "{path}: partitions should tile the image");
+
+        let image = reader.decompress_all().unwrap();
+        assert_eq!(image.len(), end, "{path}");
+
+        for (id, start, len) in spans {
+            let mut compare = Compare {
+                expected: &image[start..start + len],
+                pos: 0,
+            };
+            reader.decompress_partition_to(id, &mut compare).unwrap();
+            assert_eq!(compare.pos, len, "{path}: partition {id}");
+        }
+    }
+}

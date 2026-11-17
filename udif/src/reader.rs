@@ -123,10 +123,12 @@ fn has_stored_data(run: &BlockRun) -> bool {
 
 /// Upper bound on a single block run's uncompressed size.
 ///
-/// Real UDIF chunks are at most a couple of MiB. In the streaming and parallel
-/// paths there is no full-partition buffer to clamp a block against, so this
-/// bounds the per-block decode buffer that would otherwise be sized straight
-/// from an untrusted sector count.
+/// Real UDIF chunks are at most a couple of MiB. In the streaming paths there
+/// is no full-partition buffer to clamp a block against, so this bounds the
+/// per-block decode buffer that would otherwise be sized straight from an
+/// untrusted sector count. Every path applies it to compressed runs, so an
+/// image decodes the same in memory as streamed. ZeroFill, Ignore and Raw runs
+/// are not decoded and are not capped.
 const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Length of a per-block decode buffer, rejecting an implausible block size.
@@ -137,6 +139,16 @@ fn block_buf_len(out_size: u64) -> Result<usize> {
         )));
     }
     Ok(out_size as usize)
+}
+
+/// Apply the [`MAX_BLOCK_BYTES`] cap to a run that is decoded.
+fn check_block_size(run: &BlockRun, out_size: u64) -> Result<()> {
+    match run.block_type {
+        BlockType::Zlib | BlockType::Bzip2 | BlockType::Lzfse | BlockType::Xz => {
+            block_buf_len(out_size).map(drop)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Write `n` zero bytes in bounded chunks, so an untrusted gap or block size is
@@ -450,6 +462,7 @@ impl<R: Read + Seek> DmgReader<R> {
         for block_run in &partition.block_map.block_runs {
             let out_offset = sector_bytes(block_run.sector_number)?;
             let out_size = sector_bytes(block_run.sector_count)?;
+            check_block_size(block_run, out_size)?;
 
             match block_run.block_type {
                 BlockType::ZeroFill => {
@@ -721,6 +734,7 @@ impl<R: Read + Seek> DmgReader<R> {
                 let Some(out_size) = block_run.sector_count.checked_mul(SECTOR_SIZE) else {
                     continue;
                 };
+                check_block_size(block_run, out_size)?;
 
                 match block_run.block_type {
                     BlockType::ZeroFill => {}
@@ -955,6 +969,7 @@ impl<R: Read + Seek> DmgReader<R> {
                 _ => {}
             }
             let (out_offset, out_size) = run_window(block_run, partition_sectors, produced)?;
+            check_block_size(block_run, out_size)?;
             // Cannot overflow: run_window keeps the run inside the partition.
             produced = out_offset + out_size;
             if has_stored_data(block_run) {
@@ -1387,6 +1402,24 @@ mod tests {
         let runs = vec![run(BlockType::Zlib, 0, 1, u64::MAX - 1, 16)];
         let mut dmg = reader_with(1, runs, vec![0; 64]);
         dmg.koly.data_fork_offset = 16;
+        assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
+        assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+        #[cfg(feature = "parallel")]
+        assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+    }
+
+    /// A compressed block over the per-block cap is rejected the same way in
+    /// memory as when streamed, before it is decoded.
+    #[test]
+    fn oversize_block_is_rejected_in_every_path() {
+        let sectors = MAX_BLOCK_BYTES / SECTOR_SIZE + 1;
+        let compressed = zlib_compress(b"x");
+        let len = compressed.len() as u64;
+        let mut dmg = reader_with(
+            sectors,
+            vec![run(BlockType::Zlib, 0, sectors, 0, len)],
+            compressed,
+        );
         assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
         assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
         #[cfg(feature = "parallel")]

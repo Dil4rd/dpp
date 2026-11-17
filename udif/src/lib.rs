@@ -88,8 +88,23 @@ impl PartitionType {
 }
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
+
+/// Stream into a new file at `path`, removing it if `write` or the final
+/// flush fails, so an error leaves no truncated file behind.
+fn stream_to_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<u64>,
+) -> Result<()> {
+    let mut out = BufWriter::new(File::create(path)?);
+    let result = write(&mut out).and_then(|_| out.flush().map_err(DppError::from));
+    if result.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
 
 /// High-level DMG archive interface
 pub struct DmgArchive {
@@ -200,16 +215,21 @@ impl DmgArchive {
         self.reader.decompress_all()
     }
 
-    /// Stream a partition to a writer block-by-block (low memory usage)
+    /// Stream a partition to a writer.
+    ///
+    /// The partition is never assembled in memory: peak memory is bounded by a
+    /// block, or by a batch of about 64 MiB when the `parallel` feature decodes
+    /// in parallel. The output is bounded by `max_output`.
     pub fn extract_partition_to<W: std::io::Write>(
         &mut self,
         id: i32,
         writer: &mut W,
     ) -> Result<u64> {
-        self.reader.decompress_partition_to(id, writer)
+        self.reader.decompress_partition_to_auto(id, writer)
     }
 
-    /// Stream the main HFS+/APFS partition to a writer (low memory usage)
+    /// Stream the main HFS+/APFS partition to a writer. Memory use is bounded
+    /// as for [`Self::extract_partition_to`].
     pub fn extract_main_partition_to<W: std::io::Write>(&mut self, writer: &mut W) -> Result<u64> {
         self.reader.decompress_main_partition_to_auto(writer)
     }
@@ -225,18 +245,21 @@ impl DmgArchive {
         self.reader.hfs_partition_id()
     }
 
-    /// Extract a partition to a file
+    /// Extract a partition to a file, streaming it as
+    /// [`Self::extract_partition_to`] does. A partly written file is removed
+    /// on error.
     pub fn extract_partition_to_file<P: AsRef<Path>>(&mut self, id: i32, path: P) -> Result<()> {
-        let data = self.reader.decompress_partition_auto(id)?;
-        std::fs::write(path, &data)?;
-        Ok(())
+        stream_to_file(path.as_ref(), |out| {
+            self.reader.decompress_partition_to_auto(id, out)
+        })
     }
 
-    /// Extract main partition to a file
+    /// Extract the main partition to a file, streaming it. A partly written
+    /// file is removed on error.
     pub fn extract_main_partition_to_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
-        let data = self.reader.decompress_main_partition_auto()?;
-        std::fs::write(path, &data)?;
-        Ok(())
+        stream_to_file(path.as_ref(), |out| {
+            self.reader.decompress_main_partition_to_auto(out)
+        })
     }
 
     /// Get the raw koly header

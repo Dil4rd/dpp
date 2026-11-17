@@ -27,10 +27,16 @@ impl<'a, R: Read + Seek> ForkReader<'a, R> {
             if extent.block_count == 0 {
                 break;
             }
-            let physical_start = extent.start_block as u64 * block_size;
-            let length = extent.block_count as u64 * block_size;
+            // An extent whose bytes do not fit in u64 ends the map; reads past
+            // the last mapped byte then fail as "beyond extent map".
+            let Some((physical_start, length)) = extent_bytes(extent, block_size) else {
+                break;
+            };
+            let Some(end) = logical_offset.checked_add(length) else {
+                break;
+            };
             extent_map.push((logical_offset, physical_start, length));
-            logical_offset += length;
+            logical_offset = end;
         }
 
         ForkReader {
@@ -119,6 +125,26 @@ impl<R: Read + Seek> Seek for ForkReader<'_, R> {
     }
 }
 
+/// Byte offset and byte length of an extent, or `None` when either, or the
+/// end of the extent, overflows u64 — possible with 2 GiB blocks.
+fn extent_bytes(extent: &ExtentDescriptor, block_size: u64) -> Option<(u64, u64)> {
+    let start = u64::from(extent.start_block).checked_mul(block_size)?;
+    let len = u64::from(extent.block_count).checked_mul(block_size)?;
+    start.checked_add(len)?;
+    Some((start, len))
+}
+
+/// Largest buffer a fork read uses. A block can be up to 2 GiB
+/// (`HFSMAXBSIZE`), so blocks are read in pieces of at most this size rather
+/// than whole.
+pub const MAX_READ_BUFFER: usize = 64 << 10;
+
+/// Size of the buffer for reading a fork on a volume with `block_size`-byte
+/// blocks: the block size, capped at [`MAX_READ_BUFFER`].
+pub fn read_buffer_len(block_size: u32) -> usize {
+    (block_size as usize).min(MAX_READ_BUFFER)
+}
+
 /// Fork types
 pub const FORK_TYPE_DATA: u8 = 0x00;
 pub const FORK_TYPE_RESOURCE: u8 = 0xFF;
@@ -193,7 +219,7 @@ where
     }
 
     let mut bytes_written: u64 = 0;
-    let mut buf = vec![0u8; block_size as usize];
+    let mut buf = vec![0u8; read_buffer_len(block_size)];
     let block_size = u64::from(block_size);
 
     // First, read from the inline extents (up to 8)
@@ -206,6 +232,7 @@ where
             extent,
             block_size,
             total_bytes - bytes_written,
+            file_id,
             &mut buf,
             writer,
         )?;
@@ -245,6 +272,7 @@ where
                 extent,
                 block_size,
                 total_bytes - bytes_written,
+                file_id,
                 &mut buf,
                 writer,
             )?;
@@ -271,31 +299,35 @@ fn block_count_overflow(file_id: u32) -> HfsPlusError {
     ))
 }
 
-/// Read data from a single extent, writing to the output.
+/// Read up to `remaining` bytes of one extent, writing them to the output.
 /// Returns bytes written.
+///
+/// An extent's blocks are contiguous on disk, so it is read as one byte range
+/// in `buf`-sized pieces: a block may be far larger than `buf` (up to 2 GiB).
 fn read_extent<R: Read + Seek, W: Write>(
     reader: &mut R,
     extent: &ExtentDescriptor,
     block_size: u64,
     remaining: u64,
+    file_id: u32,
     buf: &mut [u8],
     writer: &mut W,
 ) -> Result<u64> {
+    let (start, len) = extent_bytes(extent, block_size).ok_or_else(|| {
+        HfsPlusError::CorruptedData(format!(
+            "file {file_id}: extent at block {} of {} blocks lies beyond any byte offset",
+            extent.start_block, extent.block_count
+        ))
+    })?;
+    let to_write = len.min(remaining);
+
+    reader.seek(SeekFrom::Start(start))?;
     let mut written = 0u64;
-    let start_offset = extent.start_block as u64 * block_size;
-
-    for block_idx in 0..extent.block_count as u64 {
-        if written >= remaining {
-            break;
-        }
-
-        let offset = start_offset + block_idx * block_size;
-        reader.seek(SeekFrom::Start(offset))?;
-
-        let to_read = std::cmp::min(block_size, remaining - written) as usize;
-        reader.read_exact(&mut buf[..to_read])?;
-        writer.write_all(&buf[..to_read])?;
-        written += to_read as u64;
+    while written < to_write {
+        let chunk = (to_write - written).min(buf.len() as u64) as usize;
+        reader.read_exact(&mut buf[..chunk])?;
+        writer.write_all(&buf[..chunk])?;
+        written += chunk as u64;
     }
 
     Ok(written)

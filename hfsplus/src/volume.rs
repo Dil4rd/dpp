@@ -116,13 +116,13 @@ impl VolumeHeader {
         let file_count = reader.read_u32::<BigEndian>()?;
         let folder_count = reader.read_u32::<BigEndian>()?;
         let block_size = reader.read_u32::<BigEndian>()?;
-        // block_size sizes the block buffer in read_fork_data
-        // (`vec![0u8; block_size]`) and multiplies into every physical offset,
-        // so an unchecked value from a crafted header is both an allocation DoS
-        // (block_size = 0xFFFF_FFFF asks for a 4 GiB buffer) and an overflow
-        // risk. HFS+ allocation blocks are a power of two of at least 512 bytes;
-        // reject anything else before it reaches an allocation.
-        if !block_size.is_power_of_two() || !(512..=65536).contains(&block_size) {
+        // HFS+ allocation blocks are a power of two of at least 512 bytes, as
+        // `hfs_MountHFSPlusVolume` (core/hfs_vfsutils.c) checks, with no upper
+        // bound short of `HFSMAXBSIZE` (2^31, newfs_hfs.h) — the largest power
+        // of two a u32 holds. Nothing sizes a buffer by block_size (reads go
+        // through `extents::read_buffer_len`), and block-to-byte offsets use
+        // checked arithmetic, so a large value is safe to accept.
+        if !block_size.is_power_of_two() || block_size < 512 {
             return Err(HfsPlusError::CorruptedData(format!(
                 "implausible HFS+ allocation block size: {block_size}"
             )));
@@ -196,28 +196,28 @@ mod tests {
         img
     }
 
-    /// A block size read from a crafted header must be rejected before it sizes
-    /// a `vec![0u8; block_size]` allocation (a 4 GiB alloc otherwise).
+    /// Anything that is not a power of two of at least 512 is rejected.
     #[test]
-    fn parse_rejects_implausible_block_size() {
-        let err = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(u32::MAX)))
-            .expect_err("a 4 GiB block size must be rejected");
-        assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
+    fn parse_rejects_invalid_block_sizes() {
+        for block_size in [0, 256, 5000, 3 << 20, u32::MAX] {
+            let err = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(block_size)))
+                .expect_err("an invalid block size must be rejected");
+            assert!(
+                matches!(err, HfsPlusError::CorruptedData(_)),
+                "{block_size}: {err:?}"
+            );
+        }
     }
 
-    /// A non-power-of-two block size is equally rejected.
+    /// Every power of two from 512 to Apple's `HFSMAXBSIZE` (2^31) parses:
+    /// `newfs_hfs -b` makes volumes with blocks larger than 64 KiB.
     #[test]
-    fn parse_rejects_non_power_of_two_block_size() {
-        let err = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(5000)))
-            .expect_err("a non-power-of-two block size must be rejected");
-        assert!(matches!(err, HfsPlusError::CorruptedData(_)), "{err:?}");
-    }
-
-    /// A conventional 4 KiB block size still parses.
-    #[test]
-    fn parse_accepts_valid_block_size() {
-        let header = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(4096)))
-            .expect("a 4096-byte block size is valid");
-        assert_eq!(header.block_size, 4096);
+    fn parse_accepts_every_valid_block_size() {
+        for shift in 9..=31 {
+            let block_size = 1u32 << shift;
+            let header = VolumeHeader::parse(&mut Cursor::new(image_with_block_size(block_size)))
+                .expect("a power-of-two block size of at least 512 is valid");
+            assert_eq!(header.block_size, block_size);
+        }
     }
 }

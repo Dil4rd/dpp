@@ -25,9 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Validate the volume header `block_size` (a power of two, 512..=65536). A
-  crafted header could otherwise set it to size a `vec![0u8; block_size]`
-  allocation and force a multi-gigabyte allocation.
+- Validate the volume header `block_size`: any power of two of at least 512,
+  up to Apple's 2 GiB maximum. Volumes with blocks above 64 KiB
+  (`newfs_hfs -b`) now open. Reads no longer size a buffer by the block size
+  (at most 64 KiB, `extents::MAX_READ_BUFFER`), so a crafted 2 GiB block size
+  cannot force a multi-gigabyte allocation, and block-to-byte offsets use
+  checked arithmetic.
 - A folder that reappears inside its own subtree, a leaf chain that loops, an
   index node pointing back up the tree, and an overflow extent record with no
   extents now fail with an error. They used to overflow the stack (an abort)

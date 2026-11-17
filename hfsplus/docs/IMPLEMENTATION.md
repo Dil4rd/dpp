@@ -42,6 +42,8 @@ Thread records in the catalog map a CNID back to its parent CNID and name. They'
 
 Data fork reads must be aligned to the volume's block size. The logical size may be less than `total_blocks * block_size` — the last block can be partially used.
 
+A block is any power of two from 512 bytes to 2 GiB (`HFSMAXBSIZE`), so nothing allocates a whole block: each extent is read as one contiguous byte range in pieces of at most 64 KiB (`extents::MAX_READ_BUFFER`).
+
 ## Date conversion
 
 HFS+ epoch is 1904-01-01 00:00:00 UTC. The offset from Unix epoch (1970-01-01) is **2082844800 seconds**. Dates can be 0 (meaning "not set").

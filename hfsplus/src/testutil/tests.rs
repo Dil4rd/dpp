@@ -912,3 +912,51 @@ fn volumes_open_with_the_default_limit() {
     assert_eq!(vol.max_in_memory(), None);
     assert_eq!(vol.read_file("/hello.txt").unwrap(), b"Hello, World!\n");
 }
+
+#[test]
+fn large_block_volumes_open_and_read() {
+    use std::io::Read;
+    // Blocks above 64 KiB are valid HFS+ (`newfs_hfs -b`), and used to be
+    // rejected outright. The file spans two blocks, so the read crosses one.
+    for block_size in [128 << 10, 1 << 20] {
+        let content: Vec<u8> = (0..block_size as usize + 300)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let image = HfsPlusImageBuilder::new()
+            .block_size(block_size)
+            .add_file("big.bin", &content, 0o644)
+            .add_file("small.txt", b"hi", 0o644)
+            .build();
+
+        let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+        assert_eq!(vol.volume_header().block_size, block_size);
+        let names: Vec<String> = vol
+            .list_directory("/")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["big.bin", "small.txt"]);
+
+        assert_eq!(vol.read_file("/big.bin").unwrap(), content);
+        assert_eq!(vol.read_file("/small.txt").unwrap(), b"hi");
+        let mut streamed = Vec::new();
+        vol.read_file_to("/big.bin", &mut streamed).unwrap();
+        assert_eq!(streamed, content);
+        let mut forked = Vec::new();
+        vol.open_file("/big.bin")
+            .unwrap()
+            .read_to_end(&mut forked)
+            .unwrap();
+        assert_eq!(forked, content);
+    }
+}
+
+#[test]
+fn read_buffers_never_take_the_block_size() {
+    use crate::extents::{MAX_READ_BUFFER, read_buffer_len};
+    // A 2 GiB block size is valid, but must not size a 2 GiB buffer.
+    assert_eq!(MAX_READ_BUFFER, 64 << 10);
+    assert_eq!(read_buffer_len(1 << 31), MAX_READ_BUFFER);
+    assert_eq!(read_buffer_len(4096), 4096);
+}

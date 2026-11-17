@@ -5,14 +5,46 @@
 
 use crate::catalog::{CNID_ROOT_FOLDER, CNID_ROOT_PARENT};
 
+/// Default allocation block size.
 const BLOCK_SIZE: usize = 4096;
+/// B-tree node size, independent of the block size.
+const NODE_SIZE: usize = 4096;
 const HFSX_SIGNATURE: u16 = 0x4858;
 const HFSX_VERSION: u16 = 5;
 const CNID_FIRST_USER: u32 = 16;
 
-/// First block available for file data: blocks 0-5 hold the volume header and
-/// the extents, catalog and attributes B-trees.
-const FIRST_DATA_BLOCK: u32 = 6;
+/// Where the system files sit for a given block size: the volume header in
+/// block 0, then the extents B-tree (one node), the catalog and the
+/// attributes B-trees (two nodes each), then file data. At the default
+/// 4096-byte blocks that is blocks 1, 2-3, 4-5, and data from block 6.
+struct Layout {
+    block_size: usize,
+    extents: (u32, u32),
+    catalog: (u32, u32),
+    attributes: (u32, u32),
+    first_data_block: u32,
+}
+
+impl Layout {
+    fn new(block_size: usize) -> Self {
+        let blocks_for = |nodes: usize| (nodes * NODE_SIZE).div_ceil(block_size) as u32;
+        let extents = (1, blocks_for(1));
+        let catalog = (extents.0 + extents.1, blocks_for(2));
+        let attributes = (catalog.0 + catalog.1, blocks_for(2));
+        Layout {
+            block_size,
+            extents,
+            catalog,
+            attributes,
+            first_data_block: attributes.0 + attributes.1,
+        }
+    }
+
+    /// Byte offset of node `node` of a B-tree whose fork starts at `start`.
+    fn node_offset(&self, start: u32, node: usize) -> usize {
+        start as usize * self.block_size + node * NODE_SIZE
+    }
+}
 
 // Catalog record types
 const RECORD_TYPE_FOLDER: u16 = 0x0001;
@@ -52,6 +84,7 @@ pub struct HfsPlusImageBuilder {
     volume_name: String,
     files: Vec<FileEntry>,
     next_cnid: u32,
+    block_size: usize,
 }
 
 impl Default for HfsPlusImageBuilder {
@@ -67,7 +100,18 @@ impl HfsPlusImageBuilder {
             volume_name: "TestVolume".to_string(),
             files: Vec::new(),
             next_cnid: CNID_FIRST_USER,
+            block_size: BLOCK_SIZE,
         }
+    }
+
+    /// Use `block_size`-byte allocation blocks instead of 4096. B-tree nodes
+    /// stay 4096 bytes, so `block_size` must be at least 4096 and a power of
+    /// two. The image holds every file's data, so it grows with the block
+    /// size.
+    pub fn block_size(&mut self, block_size: u32) -> &mut Self {
+        assert!(block_size.is_power_of_two() && block_size as usize >= NODE_SIZE);
+        self.block_size = block_size as usize;
+        self
     }
 
     /// Add a file to the root directory. `mode` is the Unix permission bits
@@ -132,8 +176,11 @@ impl HfsPlusImageBuilder {
 
     /// Build the HFSX image and return the raw bytes.
     pub fn build(&self) -> Vec<u8> {
+        let layout = Layout::new(self.block_size);
+        let block_size = self.block_size;
+
         // Calculate block allocation for file data and resource forks
-        let mut data_block = FIRST_DATA_BLOCK;
+        let mut data_block = layout.first_data_block;
         let mut file_blocks: Vec<(u32, u32)> = Vec::new();
         let mut rsrc_blocks: Vec<(u32, u32)> = Vec::new();
 
@@ -141,7 +188,7 @@ impl HfsPlusImageBuilder {
             let blocks = if content.is_empty() {
                 0
             } else {
-                content.len().div_ceil(BLOCK_SIZE) as u32
+                content.len().div_ceil(block_size) as u32
             };
             let start = *next;
             *next += blocks;
@@ -154,37 +201,43 @@ impl HfsPlusImageBuilder {
         }
 
         let total_blocks = data_block;
-        let mut image = vec![0u8; total_blocks as usize * BLOCK_SIZE];
+        let mut image = vec![0u8; total_blocks as usize * block_size];
 
         // Block 0: Volume header at offset 1024
         write_volume_header(
             &mut image,
+            &layout,
             total_blocks,
             self.files.len() as u32,
             self.next_cnid,
         );
 
-        // Block 1: Extents overflow B-tree header node (empty tree)
-        write_btree_header_node(&mut image, BLOCK_SIZE, 0, 0, 10, 0);
+        // Extents overflow B-tree header node (empty tree)
+        write_btree_header_node(
+            &mut image,
+            layout.node_offset(layout.extents.0, 0),
+            0,
+            0,
+            10,
+            0,
+        );
 
-        // Block 2: Catalog B-tree header node
+        // Catalog B-tree header node, then its leaf node
         let num_catalog_records = 2 + self.files.len() * 2;
         write_btree_header_node(
             &mut image,
-            2 * BLOCK_SIZE,
+            layout.node_offset(layout.catalog.0, 0),
             1,
             num_catalog_records as u32,
             516,
             1,
         );
+        self.write_catalog_leaf(&mut image, &layout, &file_blocks, &rsrc_blocks);
 
-        // Block 3: Catalog B-tree leaf node
-        self.write_catalog_leaf(&mut image, &file_blocks, &rsrc_blocks);
+        // Attributes B-tree
+        self.write_attributes_btree(&mut image, &layout);
 
-        // Blocks 4 and 5: Attributes B-tree
-        self.write_attributes_btree(&mut image);
-
-        // Block 6+: File data, then resource forks
+        // File data, then resource forks
         for (i, file) in self.files.iter().enumerate() {
             for (content, (start_block, _)) in [
                 (&file.content, file_blocks[i]),
@@ -193,7 +246,7 @@ impl HfsPlusImageBuilder {
                 if content.is_empty() {
                     continue;
                 }
-                let offset = start_block as usize * BLOCK_SIZE;
+                let offset = start_block as usize * block_size;
                 image[offset..offset + content.len()].copy_from_slice(content);
             }
         }
@@ -203,7 +256,7 @@ impl HfsPlusImageBuilder {
 
     /// Write the Attributes B-tree header and its single leaf of inline
     /// records, sorted by `(fileID, name)` as `hfs_attrkeycompare` requires.
-    fn write_attributes_btree(&self, image: &mut [u8]) {
+    fn write_attributes_btree(&self, image: &mut [u8], layout: &Layout) {
         let mut records: Vec<(u32, Vec<u16>, Vec<u8>)> = Vec::new();
         for file in &self.files {
             for (name, value) in &file.xattrs {
@@ -217,20 +270,22 @@ impl HfsPlusImageBuilder {
         records.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let count = records.len() as u32;
-        // Node numbers are relative to the attributes fork, which starts at
-        // block 4, so the leaf in block 5 is node 1.
+        // Node numbers are relative to the attributes fork: the header is
+        // node 0 and the leaf node 1.
         let root = if count == 0 { 0 } else { 1 };
-        write_btree_header_node(image, 4 * BLOCK_SIZE, root, count, 266, 0);
+        let start = layout.attributes.0;
+        write_btree_header_node(image, layout.node_offset(start, 0), root, count, 266, 0);
 
         if count > 0 {
             let records: Vec<Vec<u8>> = records.into_iter().map(|(_, _, r)| r).collect();
-            write_leaf_node(image, 5 * BLOCK_SIZE, &records);
+            write_leaf_node(image, layout.node_offset(start, 1), &records);
         }
     }
 
     fn write_catalog_leaf(
         &self,
         image: &mut [u8],
+        layout: &Layout,
         file_blocks: &[(u32, u32)],
         rsrc_blocks: &[(u32, u32)],
     ) {
@@ -287,8 +342,8 @@ impl HfsPlusImageBuilder {
             ));
         }
 
-        // Write the leaf node at block 3
-        write_leaf_node(image, 3 * BLOCK_SIZE, &records);
+        // The leaf is node 1 of the catalog fork
+        write_leaf_node(image, layout.node_offset(layout.catalog.0, 1), &records);
     }
 }
 
@@ -296,7 +351,17 @@ impl HfsPlusImageBuilder {
 // Binary layout helpers
 // ---------------------------------------------------------------------------
 
-fn write_volume_header(image: &mut [u8], total_blocks: u32, file_count: u32, next_cnid: u32) {
+fn write_volume_header(
+    image: &mut [u8],
+    layout: &Layout,
+    total_blocks: u32,
+    file_count: u32,
+    next_cnid: u32,
+) {
+    let system_fork = |buf: &mut Vec<u8>, (start, blocks): (u32, u32)| {
+        let bytes = blocks as u64 * layout.block_size as u64;
+        push_fork_data(buf, bytes, blocks, start, blocks);
+    };
     let mut buf = Vec::with_capacity(512);
     push_u16(&mut buf, HFSX_SIGNATURE);
     push_u16(&mut buf, HFSX_VERSION);
@@ -309,7 +374,7 @@ fn write_volume_header(image: &mut [u8], total_blocks: u32, file_count: u32, nex
     push_u32(&mut buf, 0); // checked_date
     push_u32(&mut buf, file_count);
     push_u32(&mut buf, 1); // folder_count (root only)
-    push_u32(&mut buf, BLOCK_SIZE as u32);
+    push_u32(&mut buf, layout.block_size as u32);
     push_u32(&mut buf, total_blocks);
     push_u32(&mut buf, 0); // free_blocks
     push_u32(&mut buf, 0); // next_allocation
@@ -323,12 +388,9 @@ fn write_volume_header(image: &mut [u8], total_blocks: u32, file_count: u32, nex
     }
     // allocation_file (empty)
     push_fork_data(&mut buf, 0, 0, 0, 0);
-    // extents_file: 1 block at block 1
-    push_fork_data(&mut buf, BLOCK_SIZE as u64, 1, 1, 1);
-    // catalog_file: 2 blocks at blocks 2-3
-    push_fork_data(&mut buf, 2 * BLOCK_SIZE as u64, 2, 2, 2);
-    // attributes_file: 2 blocks at blocks 4-5
-    push_fork_data(&mut buf, 2 * BLOCK_SIZE as u64, 2, 4, 2);
+    system_fork(&mut buf, layout.extents);
+    system_fork(&mut buf, layout.catalog);
+    system_fork(&mut buf, layout.attributes);
     // startup_file (empty)
     push_fork_data(&mut buf, 0, 0, 0, 0);
 
@@ -344,7 +406,7 @@ fn write_btree_header_node(
     max_key_length: u16,
     key_compare_type: u8,
 ) {
-    let node = &mut image[offset..offset + BLOCK_SIZE];
+    let node = &mut image[offset..offset + NODE_SIZE];
 
     // Node descriptor (14 bytes)
     let mut hdr = Vec::with_capacity(64);
@@ -366,7 +428,7 @@ fn write_btree_header_node(
     push_u32(&mut hdr, leaf_records);
     push_u32(&mut hdr, first_leaf);
     push_u32(&mut hdr, last_leaf);
-    push_u16(&mut hdr, BLOCK_SIZE as u16); // node_size
+    push_u16(&mut hdr, NODE_SIZE as u16); // node_size
     push_u16(&mut hdr, max_key_length);
     push_u32(&mut hdr, total_nodes);
     push_u32(&mut hdr, 0); // free_nodes
@@ -381,12 +443,12 @@ fn write_btree_header_node(
 
     // Offset table: 2 entries for num_records=1
     let record_start: u16 = 14;
-    write_u16_at(node, BLOCK_SIZE - 2, record_start); // record_offsets[0]
-    write_u16_at(node, BLOCK_SIZE - 4, record_end); // record_offsets[1]
+    write_u16_at(node, NODE_SIZE - 2, record_start); // record_offsets[0]
+    write_u16_at(node, NODE_SIZE - 4, record_end); // record_offsets[1]
 }
 
 fn write_leaf_node(image: &mut [u8], offset: usize, records: &[Vec<u8>]) {
-    let node = &mut image[offset..offset + BLOCK_SIZE];
+    let node = &mut image[offset..offset + NODE_SIZE];
     let num_records = records.len() as u16;
 
     // Node descriptor
@@ -413,7 +475,7 @@ fn write_leaf_node(image: &mut [u8], offset: usize, records: &[Vec<u8>]) {
 
     // Write offset table at end of node (entry 0 at node_end-2, entry 1 at node_end-4, ...)
     for (i, &off) in offsets.iter().enumerate() {
-        write_u16_at(node, BLOCK_SIZE - (i + 1) * 2, off);
+        write_u16_at(node, NODE_SIZE - (i + 1) * 2, off);
     }
 }
 

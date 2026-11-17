@@ -285,12 +285,19 @@ pub fn compute_fork_offset(fork: &ForkData, block_size: u32, offset_in_fork: u64
         if extent.block_count == 0 {
             break;
         }
+        // Cannot overflow: a u32 count times a block size of at most 2^31.
         let extent_bytes = extent.block_count as u64 * block_size;
         if remaining < extent_bytes {
-            let block_within_extent = remaining / block_size;
-            let offset_within_block = remaining % block_size;
-            let absolute_block = extent.start_block as u64 + block_within_extent;
-            return Ok(absolute_block * block_size + offset_within_block);
+            // With 2 GiB blocks a far start block puts the byte offset past
+            // u64, so convert with checked arithmetic.
+            return (extent.start_block as u64)
+                .checked_mul(block_size)
+                .and_then(|start| start.checked_add(remaining))
+                .ok_or_else(|| {
+                    HfsPlusError::InvalidBTree(format!(
+                        "fork offset {offset_in_fork} lies beyond any byte offset"
+                    ))
+                });
         }
         remaining -= extent_bytes;
     }

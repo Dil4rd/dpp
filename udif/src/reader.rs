@@ -708,9 +708,37 @@ impl<R: Read + Seek> DmgReader<R> {
         Ok(partition.id)
     }
 
-    /// Decompress all partitions into a single raw disk image
+    /// Sectors the whole image spans: the furthest `first_sector +
+    /// sector_count` of any partition.
+    ///
+    /// The koly header's own `sector_count` is 0 in images macOS writes, so it
+    /// cannot size the image.
+    fn image_sectors(&self) -> Result<u64> {
+        self.partitions.iter().try_fold(0u64, |end, p| {
+            let map = &p.block_map;
+            map.first_sector
+                .checked_add(map.sector_count)
+                .map(|e| end.max(e))
+                .ok_or_else(|| {
+                    DppError::InvalidBlockMap(format!(
+                        "partition {} extends past the largest sector number",
+                        p.id
+                    ))
+                })
+        })
+    }
+
+    /// Decompress all partitions into a single raw disk image.
+    ///
+    /// The image is sized to cover every partition, and is subject to the
+    /// in-memory limit. An image whose partitions cover no sectors is an error.
     pub fn decompress_all(&mut self) -> Result<Vec<u8>> {
-        let total_sectors = self.koly.sector_count;
+        let total_sectors = self.image_sectors()?;
+        if total_sectors == 0 {
+            return Err(DppError::InvalidBlockMap(
+                "no partition covers any sectors".into(),
+            ));
+        }
         let total_bytes = sector_bytes(total_sectors)?;
         self.enforce_in_memory_limit(total_bytes)?;
         let total_size = usize::try_from(total_bytes).map_err(|_| {
@@ -1406,6 +1434,35 @@ mod tests {
         assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
         #[cfg(feature = "parallel")]
         assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+    }
+
+    /// `decompress_all` sizes the image from its partitions, not the koly
+    /// sector count (0 here, as in real images), and places each partition at
+    /// its first sector.
+    #[test]
+    fn decompress_all_spans_every_partition() {
+        let mut data = vec![0xAB; 512];
+        data.extend_from_slice(&[0xCD; 512]);
+        let mut dmg = reader_with(2, vec![run(BlockType::Raw, 0, 1, 0, 512)], data);
+        let mut second = dmg.partitions[0].clone();
+        second.id = 1;
+        second.block_map.first_sector = 2;
+        second.block_map.block_runs = vec![run(BlockType::Raw, 1, 1, 512, 512)];
+        dmg.partitions.push(second);
+        assert_eq!(dmg.koly.sector_count, 0);
+
+        let image = dmg.decompress_all().unwrap();
+        assert_eq!(image.len(), 4 * 512);
+        assert_eq!(&image[..512], &[0xAB; 512][..]);
+        assert!(image[512..1536].iter().all(|&b| b == 0));
+        assert_eq!(&image[1536..], &[0xCD; 512][..]);
+    }
+
+    /// An image whose partitions cover nothing is an error, not an empty image.
+    #[test]
+    fn decompress_all_with_nothing_to_cover_is_an_error() {
+        let mut dmg = reader_with(0, vec![], vec![]);
+        assert_bad_block_map(dmg.decompress_all().unwrap_err());
     }
 
     /// A compressed block over the per-block cap is rejected the same way in

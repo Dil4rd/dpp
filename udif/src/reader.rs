@@ -111,6 +111,15 @@ fn run_window(run: &BlockRun, partition_sectors: u64, produced: u64) -> Result<(
     Ok((offset, sector_bytes(run.sector_count)?))
 }
 
+/// Whether a run's stored bytes are compressed and must be decoded.
+#[cfg(feature = "parallel")]
+fn is_decoded(run: &BlockRun) -> bool {
+    matches!(
+        run.block_type,
+        BlockType::Zlib | BlockType::Bzip2 | BlockType::Lzfse | BlockType::Xz
+    )
+}
+
 /// Whether a run carries stored bytes that must be read from the data fork.
 #[cfg(feature = "parallel")]
 fn has_stored_data(run: &BlockRun) -> bool {
@@ -857,17 +866,32 @@ impl<R: Read + Seek> DmgReader<R> {
         self.decompress_partition_auto(id)
     }
 
-    /// Stream the main HFS+/APFS partition to a writer, using auto-selected strategy.
-    pub fn decompress_main_partition_to_auto<W: Write>(&mut self, writer: &mut W) -> Result<u64> {
+    /// Stream a partition to a writer, decoding in parallel when the
+    /// `parallel` feature is enabled.
+    ///
+    /// Either way the partition is streamed, never assembled in memory: peak
+    /// memory is bounded by a block (sequential) or a batch of about 64 MiB
+    /// (parallel). The output is bounded by `max_output`, not `max_in_memory`.
+    pub fn decompress_partition_to_auto<W: Write>(
+        &mut self,
+        partition_id: i32,
+        writer: &mut W,
+    ) -> Result<u64> {
         #[cfg(feature = "parallel")]
         {
-            let id = self.main_partition_id()?;
-            self.decompress_partition_to_parallel(id, writer)
+            self.decompress_partition_to_parallel(partition_id, writer)
         }
         #[cfg(not(feature = "parallel"))]
         {
-            self.decompress_main_partition_to(writer)
+            self.decompress_partition_to(partition_id, writer)
         }
+    }
+
+    /// Stream the main HFS+/APFS partition to a writer, using auto-selected
+    /// strategy. See [`Self::decompress_partition_to_auto`].
+    pub fn decompress_main_partition_to_auto<W: Write>(&mut self, writer: &mut W) -> Result<u64> {
+        let id = self.main_partition_id()?;
+        self.decompress_partition_to_auto(id, writer)
     }
 
     /// Get info about block compression types used
@@ -963,30 +987,27 @@ fn decompress_block(block: &ReadBlock, output: &mut [u8]) -> Result<()> {
 
 #[cfg(feature = "parallel")]
 impl<R: Read + Seek> DmgReader<R> {
-    /// Decompress a specific partition using parallel block decompression.
-    ///
-    /// The block map is validated first, without reading or allocating: runs
-    /// must lie inside the partition and the data fork, come in order without
-    /// overlapping, and store no more in total than the data fork holds. Runs
-    /// are then read sequentially in batches of about 64 MiB of stored bytes,
-    /// and each batch is decoded in parallel straight into its own slices of
-    /// the output buffer.
-    pub fn decompress_partition_parallel(&mut self, partition_id: i32) -> Result<Vec<u8>> {
-        let partition = self
-            .partitions
+    /// Look up a partition by ID.
+    fn find_partition(&self, partition_id: i32) -> Result<PartitionEntry> {
+        self.partitions
             .iter()
             .find(|p| p.id == partition_id)
-            .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
-            .clone();
+            .cloned()
+            .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))
+    }
 
+    /// Validate a partition's block map for the parallel paths, without
+    /// reading or allocating, and list the runs that carry stored bytes with
+    /// their output window (byte offset, byte length).
+    ///
+    /// Runs must lie inside the partition and the data fork, come in order
+    /// without overlapping, store no more in total than the data fork holds,
+    /// and an uncompressed run must not store more than it declares.
+    fn plan_stored_runs<'p>(
+        &self,
+        partition: &'p PartitionEntry,
+    ) -> Result<Vec<(&'p BlockRun, u64, u64)>> {
         let partition_sectors = partition.block_map.sector_count;
-        let total_bytes = sector_bytes(partition_sectors)?;
-        self.enforce_in_memory_limit(total_bytes)?;
-        let total_size = usize::try_from(total_bytes).map_err(|_| {
-            DppError::InvalidBlockMap("partition size exceeds this platform's address space".into())
-        })?;
-
-        // Validate the whole block map before any I/O or allocation.
         let mut runs = Vec::with_capacity(partition.block_map.block_runs.len());
         let mut produced = 0u64;
         let mut stored = 0u64;
@@ -1000,28 +1021,56 @@ impl<R: Read + Seek> DmgReader<R> {
             check_block_size(block_run, out_size)?;
             // Cannot overflow: run_window keeps the run inside the partition.
             produced = out_offset + out_size;
-            if has_stored_data(block_run) {
-                run_source(&self.koly, block_run)?;
-                stored = stored
-                    .checked_add(block_run.compressed_length)
-                    .filter(|&s| s <= self.koly.data_fork_length)
-                    .ok_or_else(|| {
-                        DppError::InvalidBlockMap(format!(
-                            "partition {partition_id}'s block runs store more than the {}-byte data fork",
-                            self.koly.data_fork_length
-                        ))
-                    })?;
-                // Both fit in usize: the run lies inside the partition, whose
-                // size was converted above.
-                runs.push((block_run, out_offset as usize, out_size as usize));
+            if !has_stored_data(block_run) {
+                continue;
             }
+            if !is_decoded(block_run) && block_run.compressed_length > out_size {
+                return Err(DppError::InvalidBlockMap(format!(
+                    "block run stores {} bytes but declares only {out_size}",
+                    block_run.compressed_length
+                )));
+            }
+            run_source(&self.koly, block_run)?;
+            stored = stored
+                .checked_add(block_run.compressed_length)
+                .filter(|&s| s <= self.koly.data_fork_length)
+                .ok_or_else(|| {
+                    DppError::InvalidBlockMap(format!(
+                        "partition {}'s block runs store more than the {}-byte data fork",
+                        partition.id, self.koly.data_fork_length
+                    ))
+                })?;
+            runs.push((block_run, out_offset, out_size));
         }
+        Ok(runs)
+    }
+
+    /// Decompress a specific partition using parallel block decompression.
+    ///
+    /// The block map is validated first, without reading or allocating: runs
+    /// must lie inside the partition and the data fork, come in order without
+    /// overlapping, and store no more in total than the data fork holds. Runs
+    /// are then read sequentially in batches of about 64 MiB of stored bytes,
+    /// and each batch is decoded in parallel straight into its own slices of
+    /// the output buffer.
+    pub fn decompress_partition_parallel(&mut self, partition_id: i32) -> Result<Vec<u8>> {
+        let partition = self.find_partition(partition_id)?;
+        let total_bytes = sector_bytes(partition.block_map.sector_count)?;
+        self.enforce_in_memory_limit(total_bytes)?;
+        let total_size = usize::try_from(total_bytes).map_err(|_| {
+            DppError::InvalidBlockMap("partition size exceeds this platform's address space".into())
+        })?;
+        // Every window lies inside the partition, whose size fits in usize.
+        let runs = self
+            .plan_stored_runs(&partition)?
+            .into_iter()
+            .map(|(run, offset, size)| (run, offset as usize, size as usize));
 
         // Pre-allocate the output buffer (zeroed for ZeroFill runs and gaps).
         let mut output = zeroed_output(total_size)?;
         let mut remaining = output.as_mut_slice();
         let mut position = 0usize;
-        let mut runs = runs.into_iter().peekable();
+        let mut runs = runs.peekable();
         let mut pending: Vec<(ReadBlock, &mut [u8])> = Vec::new();
 
         // Each round decodes the batch read in the previous round on the
@@ -1070,20 +1119,129 @@ impl<R: Read + Seek> DmgReader<R> {
         Ok(output)
     }
 
-    /// Decompress a partition using parallel decompression and stream to a writer.
+    /// Decompress a partition in parallel and stream it to a writer.
     ///
-    /// Decompresses all blocks in parallel, then writes the complete result.
-    /// Returns the total number of bytes written.
+    /// Compressed runs are read and decoded in batches of about 64 MiB (of
+    /// stored or of decoded bytes, whichever fills first), and each batch is
+    /// written in order once decoded, while the next one is read. Zero runs and
+    /// gaps are written directly, and uncompressed runs are copied straight
+    /// from the image, so peak memory is bounded by the batch size rather than
+    /// the partition. The output is bounded by `max_output`, not
+    /// `max_in_memory`. Returns the total number of bytes written.
     pub fn decompress_partition_to_parallel<W: Write>(
         &mut self,
         partition_id: i32,
         writer: &mut W,
     ) -> Result<u64> {
-        let output = self.decompress_partition_parallel(partition_id)?;
-        let len = output.len() as u64;
-        writer.write_all(&output)?;
-        Ok(len)
+        let partition = self.find_partition(partition_id)?;
+        let total_bytes = sector_bytes(partition.block_map.sector_count)?;
+        // Every run lies inside the partition, so its declared size bounds
+        // what is written; check it before writing anything.
+        self.enforce_output_limit(total_bytes)?;
+        let mut runs = self.plan_stored_runs(&partition)?.into_iter().peekable();
+        let mut written = 0u64;
+        let mut pending: Vec<PendingBlock> = Vec::new();
+
+        loop {
+            // Decode the batch read last round on the thread pool while this
+            // thread reads the next one. `in_place_scope` runs the reading
+            // closure here and waits for the decode, so the reader needs no
+            // `Send`.
+            let to_decode = std::mem::take(&mut pending);
+            let mut decoded = Ok(Vec::new());
+            let mut next = Vec::new();
+            let reader = &mut self.reader;
+            let koly = &self.koly;
+            let read: Result<()> = rayon::in_place_scope(|scope| {
+                let decoded = &mut decoded;
+                scope.spawn(move |_| *decoded = decode_pending(to_decode));
+
+                let (mut stored, mut out) = (0u64, 0u64);
+                while stored < PARALLEL_BATCH_BYTES && out < PARALLEL_BATCH_BYTES {
+                    // Uncompressed runs end the batch: they are copied
+                    // straight through below, never buffered.
+                    let Some(&(run, offset, size)) = runs.peek() else {
+                        break;
+                    };
+                    if !is_decoded(run) {
+                        break;
+                    }
+                    runs.next();
+                    reader.seek(SeekFrom::Start(run_source(koly, run)?))?;
+                    let data = read_exact_bounded(reader, run.compressed_length)?;
+                    stored += run.compressed_length;
+                    out += size;
+                    next.push(PendingBlock {
+                        offset,
+                        // Fits: check_block_size capped it at MAX_BLOCK_BYTES.
+                        size: size as usize,
+                        block: ReadBlock {
+                            block_type: run.block_type,
+                            data,
+                        },
+                    });
+                }
+                Ok(())
+            });
+            for (offset, buf) in decoded? {
+                write_zeros(writer, offset - written)?;
+                writer.write_all(&buf)?;
+                written = offset + buf.len() as u64;
+            }
+            read?;
+            pending = next;
+            if !pending.is_empty() {
+                continue;
+            }
+
+            // Nothing left to decode: the next run, if any, is uncompressed.
+            let Some((run, offset, size)) = runs.next() else {
+                break;
+            };
+            write_zeros(writer, offset - written)?;
+            self.reader
+                .seek(SeekFrom::Start(run_source(&self.koly, run)?))?;
+            let len = run.compressed_length;
+            let copied = std::io::copy(&mut (&mut self.reader).take(len), writer)?;
+            if copied != len {
+                return Err(DppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("expected {len} stored bytes, found {copied}"),
+                )));
+            }
+            // PROVISIONAL(anomaly-channel): the zeroed remainder is
+            // indistinguishable from recovered data. plan_stored_runs checked
+            // that the run stores no more than it declares.
+            write_zeros(writer, size - len)?;
+            written = offset + size;
+        }
+
+        write_zeros(writer, total_bytes - written)?;
+        Ok(total_bytes)
     }
+}
+
+/// A compressed block read for the streaming parallel path, with the output
+/// window it decodes into.
+#[cfg(feature = "parallel")]
+struct PendingBlock {
+    offset: u64,
+    size: usize,
+    block: ReadBlock,
+}
+
+/// Decode a batch of blocks in parallel, each into its own buffer, keeping
+/// their order.
+#[cfg(feature = "parallel")]
+fn decode_pending(batch: Vec<PendingBlock>) -> Result<Vec<(u64, Vec<u8>)>> {
+    batch
+        .into_par_iter()
+        .map(|pending| {
+            let mut buf = vec![0u8; pending.size];
+            decompress_block(&pending.block, &mut buf)?;
+            Ok((pending.offset, buf))
+        })
+        .collect()
 }
 
 /// Statistics about a DMG file
@@ -1434,6 +1592,89 @@ mod tests {
         assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
         #[cfg(feature = "parallel")]
         assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+    }
+
+    /// A partition with a compressed run, a ZeroFill run, an uncompressed run
+    /// and a trailing gap.
+    fn mixed_partition() -> DmgReader<Cursor<Vec<u8>>> {
+        let mut data = zlib_compress(&[0xAB; 512]);
+        let zlib_len = data.len() as u64;
+        data.extend_from_slice(&[0xCD; 512]);
+        let runs = vec![
+            run(BlockType::Zlib, 0, 1, 0, zlib_len),
+            run(BlockType::ZeroFill, 1, 1, 0, 0),
+            run(BlockType::Raw, 2, 1, zlib_len, 512),
+        ];
+        reader_with(4, runs, data)
+    }
+
+    fn assert_mixed_partition(out: &[u8]) {
+        assert_eq!(out.len(), 4 * 512);
+        assert_eq!(&out[..512], &[0xAB; 512][..]);
+        assert!(out[512..1024].iter().all(|&b| b == 0));
+        assert_eq!(&out[1024..1536], &[0xCD; 512][..]);
+        assert!(out[1536..].iter().all(|&b| b == 0));
+    }
+
+    /// The writer-based auto path streams: a partition larger than the
+    /// in-memory limit still goes through, bounded by `max_output` instead.
+    #[test]
+    fn auto_streaming_is_not_bound_by_the_in_memory_limit() {
+        let mut dmg = mixed_partition();
+        dmg.max_in_memory = Some(512);
+        assert!(matches!(
+            dmg.decompress_partition_auto(0).unwrap_err(),
+            DppError::OutputTooLarge { .. }
+        ));
+
+        let mut out = Vec::new();
+        assert_eq!(
+            dmg.decompress_main_partition_to_auto(&mut out).unwrap(),
+            2048
+        );
+        assert_mixed_partition(&out);
+
+        dmg.max_output = Some(1024);
+        let err = dmg
+            .decompress_main_partition_to_auto(&mut Vec::new())
+            .unwrap_err();
+        assert!(matches!(err, DppError::OutputTooLarge { .. }), "{err:?}");
+    }
+
+    /// The parallel streaming path writes the same bytes as the sequential one
+    /// and rejects what the sequential one rejects.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_streaming_matches_sequential_streaming() {
+        let mut dmg = mixed_partition();
+        let mut sequential = Vec::new();
+        dmg.decompress_partition_to(0, &mut sequential).unwrap();
+        let mut parallel = Vec::new();
+        assert_eq!(
+            dmg.decompress_partition_to_parallel(0, &mut parallel)
+                .unwrap(),
+            2048
+        );
+        assert_mixed_partition(&parallel);
+        assert_eq!(parallel, sequential);
+
+        let overlapping = vec![
+            run(BlockType::Raw, 0, 1, 0, 512),
+            run(BlockType::Raw, 0, 1, 0, 512),
+        ];
+        let mut dmg = reader_with(2, overlapping, vec![0xAB; 512]);
+        let mut out = CappedWriter::new();
+        assert_bad_block_map(
+            dmg.decompress_partition_to_parallel(0, &mut out)
+                .unwrap_err(),
+        );
+        assert_eq!(out.written, 0);
+
+        let mut dmg = reader_with(1 << 50, vec![], vec![]);
+        let err = dmg
+            .decompress_partition_to_parallel(0, &mut CappedWriter::new())
+            .unwrap_err();
+        assert!(matches!(err, DppError::OutputTooLarge { .. }), "{err:?}");
     }
 
     /// `decompress_all` sizes the image from its partitions, not the koly

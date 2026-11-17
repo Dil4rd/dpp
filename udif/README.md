@@ -67,10 +67,18 @@ for p in archive.partitions() {
     println!("{}: {} bytes", p.name, p.size);
 }
 
-// Extract main HFS+/APFS partition
+// Extract main HFS+/APFS partition into memory
 let data = archive.extract_main_partition()?;
-std::fs::write("disk.raw", &data)?;
+
+// Or stream it to a file without holding it in memory
+archive.extract_main_partition_to_file("disk.raw")?;
 ```
+
+`extract_main_partition` builds the whole partition in memory.
+`extract_main_partition_to`, `extract_partition_to` and the `*_to_file`
+methods stream instead: peak memory stays bounded by a block, or by a batch of
+about 64 MiB when the `parallel` feature decodes in parallel, whatever the
+partition size.
 
 ### Create DMG
 
@@ -112,7 +120,7 @@ written, and both fail with `DppError::OutputTooLarge`:
 - `max_in_memory` (default 4 GiB, `DEFAULT_MAX_IN_MEMORY`): the largest
   partition the Vec-returning `decompress_*` methods assemble in memory.
 - `max_output` (default 64 GiB, `DEFAULT_MAX_OUTPUT`): the largest partition
-  the streaming `*_to` methods write.
+  the streaming `*_to` and `*_to_file` methods write.
 
 ```rust
 use udif::{DmgArchive, DmgReaderOptions};

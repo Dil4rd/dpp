@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `DmgReaderOptions::max_output` and `DEFAULT_MAX_OUTPUT` (64 GiB): the largest
   partition the streaming `*_to` methods write, checked against its declared
   size before writing. A larger one is rejected with `DppError::OutputTooLarge`.
+- `DmgReader::decompress_partition_to_auto`: streams a partition by ID, in
+  parallel when the `parallel` feature is enabled.
 
 ### Changed
 
@@ -61,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   checked offset arithmetic (previously a panic in debug and a wrapped offset
   in release). `uncompressed_size`, `compressed_size` and `stats()` saturate
   instead of overflowing.
+- The writer-based methods stream under the `parallel` feature too.
+  `extract_main_partition_to`, `extract_partition_to`, the `*_to_file` methods
+  and `decompress_partition_to_parallel` built the whole partition in memory
+  before writing it. They now decode in batches of about 64 MiB and write each
+  in order, so peak memory no longer grows with the partition (1.1 GB to
+  256 MB extracting a 1 GiB image). They are bounded by `max_output`, not
+  `max_in_memory`. `*_to_file` removes a partly written file on error.
 - `decompress_all` (and `DmgArchive::extract_all`) returns the whole image.
   It sized its output from the koly `sector_count`, which is 0 in images macOS
   writes, so it returned an empty `Vec`. It now spans every partition, is

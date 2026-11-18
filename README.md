@@ -140,9 +140,38 @@ let mut out = std::fs::File::create("kernel")?;
 hfs.read_file_to("/System/Library/Kernels/kernel", &mut out)?;
 ```
 
+### Size Limits
+
+Every size in an image is declared by the image itself, so **reads are
+bounded by default** and a crafted image cannot exhaust memory or fill the
+disk:
+
+| Limit | Default |
+|-------|---------|
+| Partition held in memory (`--in-memory`, `ExtractMode::InMemory`) | 4 GiB |
+| File, extended attribute or package entry read into memory | 4 GiB |
+| Payload decompressed into memory | 2 GiB |
+| Partition or payload written to disk by a streaming read | 64 GiB |
+
+A read over a limit fails with an error naming the size and the limit, before
+allocating. The format crates (`udif`, `hfsplus`, `apfs`, `xara`) apply the
+same 4 GiB in-memory default on their own. Raise or remove the limits for
+trusted input:
+
+```rust
+let limits = dpp::Limits::default().with_payload(Some(6 << 30));
+let mut pipeline = dpp::DmgPipeline::open_with_limits("kdk.dmg", limits)?;
+
+// No limits at all, for trusted input only
+let mut pipeline = dpp::DmgPipeline::open_with_limits("trusted.dmg", dpp::Limits::none())?;
+```
+
+The CLI takes `--max-in-memory <SIZE|none>` and `--max-payload <SIZE|none>`,
+and Python takes `max_in_memory=` and `max_payload=` (`None` for no limit).
+
 ## CLI Commands
 
-Global options: `--temp-file` (default, low memory), `--in-memory` (faster for small DMGs), `--no-color` (disable ANSI; auto-detected when piped).
+Global options: `--temp-file` (default, low memory), `--in-memory` (faster for small DMGs), `--max-in-memory <SIZE|none>` (default 4GiB), `--max-payload <SIZE|none>` (default 2GiB), `--no-color` (disable ANSI; auto-detected when piped).
 
 | Command | Description |
 |---------|-------------|

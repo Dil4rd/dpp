@@ -246,6 +246,84 @@ def test_dmg_archive_context_manager(tmp_path):
     assert "closed" in repr(archive)
 
 
+# ── Size limits ─────────────────────────────────────────────────────────
+
+
+def test_default_limits_exposed():
+    """The default limits are module constants."""
+    assert dpp.DEFAULT_MAX_IN_MEMORY == 4 << 30
+    assert dpp.DEFAULT_MAX_PAYLOAD == 2 << 30
+
+
+def _write_pbzx(path, content):
+    cpio = dpp.CpioBuilder()
+    cpio.add_file("./blob", content, mode=0o644)
+    writer = dpp.PbzxWriter(str(path), compression_level=0)
+    writer.write_cpio(cpio.finish())
+    writer.finish()
+
+
+def test_pbzx_open_max_size(tmp_path):
+    """Archive.open refuses a payload over max_size before decompressing."""
+    path = tmp_path / "payload.pbzx"
+    _write_pbzx(path, b"x" * 65536)
+
+    with pytest.raises(dpp.LimitExceededError):
+        dpp.Archive.open(str(path), max_size=1024)
+
+    # The default and no limit both read it.
+    assert any(f.path == "./blob" for f in dpp.Archive.open(str(path)).list())
+    assert dpp.Archive.open(str(path), max_size=None).list()
+
+
+def test_dmg_archive_max_in_memory(tmp_path):
+    """DmgArchive.open bounds partitions extracted into memory."""
+    dmg_path = str(tmp_path / "test.dmg")
+    builder = dpp.DmgBuilder()
+    builder.add_partition("test", b"\x00" * 8192)
+    builder.build(dmg_path)
+
+    with dpp.DmgArchive.open(dmg_path, max_in_memory=1024) as archive:
+        part = archive.partitions[0]
+        with pytest.raises(dpp.LimitExceededError):
+            archive.extract_partition(part.id)
+
+        # Streaming to a file is not bounded by the in-memory limit.
+        out = tmp_path / "part.bin"
+        archive.extract_partition_to(part.id, str(out))
+        assert out.stat().st_size >= 8192
+
+    with dpp.DmgArchive.open(dmg_path, max_in_memory=None) as archive:
+        assert len(archive.extract_partition(archive.partitions[0].id)) >= 8192
+
+
+def test_limit_exceeded_is_a_dpp_error(tmp_path):
+    """LimitExceededError is catchable as DppError."""
+    path = tmp_path / "payload.pbzx"
+    _write_pbzx(path, b"y" * 4096)
+    with pytest.raises(dpp.DppError):
+        dpp.Archive.open(str(path), max_size=16)
+
+
+def test_limit_keywords_accepted():
+    """Every entry point takes its limit keyword, including None."""
+    for call in (
+        lambda: dpp.open("/nonexistent.dmg", max_in_memory=None, max_payload=None),
+        lambda: dpp.open("/nonexistent.dmg", max_in_memory=1 << 20),
+        lambda: dpp.find_packages("/nonexistent.dmg", max_in_memory=None),
+        lambda: dpp.extract_pkg_payload(
+            "/nonexistent.dmg", "/a.pkg", "", max_in_memory=None, max_payload=6 << 30
+        ),
+        lambda: dpp.DmgArchive.open("/nonexistent.dmg", max_in_memory=None),
+        lambda: dpp.HfsVolume.open("/nonexistent.img", max_in_memory=None),
+        lambda: dpp.ApfsVolume.open("/nonexistent.img", max_in_memory=1 << 30),
+        lambda: dpp.XarArchive.open("/nonexistent.xar", max_file_size=None),
+        lambda: dpp.Archive.open("/nonexistent.pbzx", max_size=None),
+    ):
+        with pytest.raises(dpp.IoError):
+            call()
+
+
 # ── DMG fixture-based tests (skipped if no fixture) ────────────────────
 
 DMG_FIXTURE = os.environ.get("DPP_TEST_DMG")

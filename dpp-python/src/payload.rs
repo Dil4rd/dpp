@@ -37,13 +37,24 @@ impl PyArchive {
 
 #[pymethods]
 impl PyArchive {
-    /// Open a PBZX file from disk.
+    /// Open a PBZX file from disk and decompress it into memory.
+    ///
+    /// Args:
+    ///     path: Path to the PBZX file.
+    ///     max_size: Largest decompressed size, in bytes (default
+    ///         ``DEFAULT_MAX_PAYLOAD``, 2 GiB). A file declaring more raises
+    ///         ``LimitExceededError`` before decompressing. ``None`` removes
+    ///         the limit.
     #[staticmethod]
-    fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (path, max_size = Some(dpp::DEFAULT_MAX_PAYLOAD)))]
+    fn open(py: Python<'_>, path: &str, max_size: Option<u64>) -> PyResult<Self> {
         let path = path.to_string();
         let archive = py
-            .detach(|| dpp::pbzx::Archive::open(&path))
-            .map_err(|e| to_pyerr(dpp::DppError::Pbzx(e)))?;
+            .detach(|| {
+                let file = std::fs::File::open(&path)?;
+                dpp::pbzx_archive(std::io::BufReader::new(file), max_size)
+            })
+            .map_err(to_pyerr)?;
         Ok(PyArchive {
             inner: Some(archive),
         })

@@ -145,3 +145,26 @@ fn test_extent_offset_past_the_address_space_is_rejected() {
         "expected CorruptedData, got {err:?}"
     );
 }
+
+/// Positions and sizes are u64 and came through an `as i64` cast, so anything
+/// above i64::MAX wrapped: an overflowing seek landed at a small offset, and a
+/// seek to a valid high offset was refused as negative.
+#[test]
+fn test_fork_reader_seek_arithmetic_does_not_wrap() {
+    let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+    let mut fork = ApfsForkReader::new(&mut cursor, 4096, Vec::new(), u64::MAX);
+
+    assert_eq!(
+        fork.seek(SeekFrom::Start(u64::MAX - 1)).unwrap(),
+        u64::MAX - 1
+    );
+    let err = fork.seek(SeekFrom::Current(10)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let err = fork.seek(SeekFrom::End(1)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    assert_eq!(fork.seek(SeekFrom::Start(0)).unwrap(), 0);
+    let err = fork.seek(SeekFrom::Current(-1)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(fork.seek(SeekFrom::End(-1)).unwrap(), u64::MAX - 1);
+}

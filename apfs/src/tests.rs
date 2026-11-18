@@ -121,3 +121,20 @@ fn walk_rejects_nesting_past_the_depth_limit() {
         .expect_err("unbounded nesting must be rejected");
     assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
 }
+
+/// The writer `read_file` reads through passes bytes up to the limit and
+/// refuses the write that would cross it, recording how far it would go.
+#[test]
+fn limited_writer_refuses_the_write_that_crosses_the_limit() {
+    let mut sink = Vec::new();
+    let mut out = LimitedWriter {
+        inner: &mut sink,
+        limit: 8,
+        written: 0,
+        refused: None,
+    };
+    out.write_all(&[1; 8]).unwrap();
+    assert!(out.write_all(&[2]).is_err());
+    assert_eq!((out.written, out.refused), (8, Some(9)));
+    assert_eq!(sink, [1; 8]);
+}

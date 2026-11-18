@@ -246,20 +246,20 @@ impl<R: Read + Seek> Read for ApfsForkReader<'_, R> {
 
 impl<R: Read + Seek> Seek for ApfsForkReader<'_, R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        // logical_size comes from disk, so it can sit anywhere in u64; casting
+        // it or the position to i64 would wrap above i64::MAX.
         let new_pos = match pos {
-            SeekFrom::Start(offset) => offset as i64,
-            SeekFrom::Current(offset) => self.position as i64 + offset,
-            SeekFrom::End(offset) => self.logical_size as i64 + offset,
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.logical_size.checked_add_signed(delta),
         };
 
-        if new_pos < 0 {
-            return Err(std::io::Error::new(
+        self.position = new_pos.ok_or_else(|| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "seek before start of file",
-            ));
-        }
-
-        self.position = new_pos as u64;
+                "seek to a negative or overflowing position",
+            )
+        })?;
         Ok(self.position)
     }
 }

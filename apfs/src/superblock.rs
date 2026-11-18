@@ -279,46 +279,65 @@ impl ApfsSuperblock {
     }
 }
 
+/// Highest bit of `nx_xp_desc_blocks`. Per the Apple File System Reference,
+/// when it is set the checkpoint descriptor area is not contiguous and
+/// `nx_xp_desc_base` holds the physical OID of a B-tree mapping the area's
+/// fragments, not the address of its first block. The bit is not part of the
+/// count.
+pub const XP_DESC_NONCONTIGUOUS: u32 = 0x8000_0000;
+
 /// Scan the checkpoint descriptor area for the latest valid NX superblock.
 ///
-/// The checkpoint descriptor area starts at `xp_desc_base` and contains
-/// `xp_desc_blocks` blocks. We scan all of them looking for NX_SUPERBLOCK
-/// objects and return the one with the highest transaction ID (xid).
+/// For a contiguous area, the `xp_desc_blocks` blocks from `xp_desc_base` are
+/// scanned for NX superblocks and the one with the highest transaction ID wins.
+/// The count is capped by the container's `block_count`, and the scan stops at
+/// the first block past the end of the image: the area is one contiguous run,
+/// so every later block lies past the end too. A block inside the image that
+/// fails its checksum or does not parse is skipped, not treated as the end.
+///
+/// A non-contiguous area is not scanned: its address tree is not read, so the
+/// block-zero superblock is used, as it is when no newer one is found.
 pub fn find_latest_nxsb<R: Read + Seek>(
     reader: &mut R,
     nxsb: &NxSuperblock,
 ) -> Result<NxSuperblock> {
-    let block_size = nxsb.block_size;
+    if nxsb.xp_desc_blocks & XP_DESC_NONCONTIGUOUS != 0 {
+        return Ok(nxsb.clone());
+    }
+
+    let block_size = u64::from(nxsb.block_size);
     let base = nxsb.xp_desc_base;
-    let count = nxsb.xp_desc_blocks;
+    let count = u64::from(nxsb.xp_desc_blocks).min(nxsb.block_count);
+    // A run that would end past the address space cannot be scanned in full;
+    // the blocks it starts with are already far past any real image.
+    let Some(end) = base.checked_add(count) else {
+        return Ok(nxsb.clone());
+    };
+    let image_len = reader.seek(SeekFrom::End(0))?;
 
     let mut best: Option<NxSuperblock> = None;
     let mut best_xid: u64 = 0;
+    let mut block = vec![0u8; nxsb.block_size as usize];
 
-    for i in 0..count as u64 {
-        // base and count come from the superblock; a wild value must not
-        // overflow the offset computation (a debug panic, or a wrapped seek to
-        // the wrong block in release). Past the addressable range there is
-        // nothing to scan, so stop.
-        let Some(block_num) = base.checked_add(i) else {
+    for block_num in base..end {
+        let Some(offset) = block_num.checked_mul(block_size) else {
             break;
         };
-        let Some(offset) = block_num.checked_mul(block_size as u64) else {
+        if offset.checked_add(block_size).is_none_or(|e| e > image_len) {
             break;
-        };
-
-        reader.seek(SeekFrom::Start(offset))?;
-        let mut block = vec![0u8; block_size as usize];
-        if reader.read_exact(&mut block).is_err() {
-            continue;
         }
 
-        // Verify checksum
+        reader.seek(SeekFrom::Start(offset))?;
+        match reader.read_exact(&mut block) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => continue,
+        }
+
         if !fletcher::verify_object(&block) {
             continue;
         }
 
-        // Parse header to check type
         let header = match ObjectHeader::parse(&block) {
             Ok(h) => h,
             Err(_) => continue,
@@ -328,7 +347,6 @@ pub fn find_latest_nxsb<R: Read + Seek>(
             continue;
         }
 
-        // Parse the full superblock
         let candidate = match NxSuperblock::parse(&block) {
             Ok(sb) => sb,
             Err(_) => continue,
@@ -413,6 +431,94 @@ mod tests {
             matches!(result, Err(ApfsError::Unsupported(_))),
             "{result:?}"
         );
+    }
+
+    const BS: usize = 4096;
+
+    /// A checksummed container superblock with the given checkpoint fields.
+    fn nxsb_block(xid: u64, desc_blocks: u32, desc_base: u64, block_count: u64) -> Vec<u8> {
+        let mut block = vec![0u8; BS];
+        block[8..16].copy_from_slice(&1u64.to_le_bytes());
+        block[16..24].copy_from_slice(&xid.to_le_bytes());
+        block[24..28].copy_from_slice(&OBJECT_TYPE_NX_SUPERBLOCK.to_le_bytes());
+        block[32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
+        block[36..40].copy_from_slice(&(BS as u32).to_le_bytes());
+        block[40..48].copy_from_slice(&block_count.to_le_bytes());
+        block[104..108].copy_from_slice(&desc_blocks.to_le_bytes());
+        block[112..120].copy_from_slice(&desc_base.to_le_bytes());
+        let checksum = fletcher::fletcher64(&block[8..]);
+        block[..8].copy_from_slice(&checksum.to_le_bytes());
+        block
+    }
+
+    /// Resolve the latest superblock of an image made of `blocks`, whose
+    /// block 0 is the superblock the scan starts from.
+    fn latest_xid(blocks: &[Vec<u8>]) -> u64 {
+        let mut reader = std::io::Cursor::new(blocks.concat());
+        let nxsb = NxSuperblock::parse(&blocks[0]).unwrap();
+        find_latest_nxsb(&mut reader, &nxsb).unwrap().header.xid
+    }
+
+    #[test]
+    fn finds_the_latest_superblock_in_a_contiguous_area() {
+        let blocks = [
+            nxsb_block(5, 3, 1, 4),
+            nxsb_block(6, 3, 1, 4),
+            nxsb_block(8, 3, 1, 4),
+            nxsb_block(7, 3, 1, 4),
+        ];
+        assert_eq!(latest_xid(&blocks), 8);
+    }
+
+    /// A block inside the image that fails its checksum is skipped; the scan
+    /// goes on to the blocks after it.
+    #[test]
+    fn a_corrupt_block_inside_the_area_is_skipped() {
+        let blocks = [
+            nxsb_block(5, 3, 1, 4),
+            vec![0xA5; BS],
+            nxsb_block(8, 3, 1, 4),
+            nxsb_block(7, 3, 1, 4),
+        ];
+        assert_eq!(latest_xid(&blocks), 8);
+    }
+
+    /// The count is a u32 from disk. A huge one used to drive up to 2^31 reads
+    /// past the end of a two-block image; the scan now stops at the end.
+    #[test]
+    fn a_huge_count_stops_at_the_end_of_the_image() {
+        let blocks = [
+            nxsb_block(5, 0x7FFF_FFFF, 1, u64::MAX),
+            nxsb_block(6, 0, 0, 0),
+        ];
+        assert_eq!(latest_xid(&blocks), 6);
+    }
+
+    /// With the top bit set, `xp_desc_base` names an address tree, not the
+    /// area's first block, so the blocks after it are not superblocks to scan.
+    #[test]
+    fn a_non_contiguous_area_is_not_scanned_linearly() {
+        let blocks = [nxsb_block(5, 0x8000_0001, 1, 2), nxsb_block(9, 0, 0, 0)];
+        assert_eq!(latest_xid(&blocks), 5);
+    }
+
+    /// The area cannot extend past the container, so the count is capped by
+    /// the container's block count.
+    #[test]
+    fn the_count_is_capped_by_the_container_size() {
+        let blocks = [
+            nxsb_block(5, 10, 1, 2),
+            nxsb_block(6, 0, 0, 0),
+            nxsb_block(6, 0, 0, 0),
+            nxsb_block(9, 0, 0, 0),
+        ];
+        assert_eq!(latest_xid(&blocks), 6);
+    }
+
+    #[test]
+    fn an_area_past_the_address_space_falls_back_to_block_zero() {
+        let blocks = [nxsb_block(5, 8, u64::MAX - 1, u64::MAX)];
+        assert_eq!(latest_xid(&blocks), 5);
     }
 
     /// A non-power-of-two block size is equally rejected.

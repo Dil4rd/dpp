@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   field, so a crafted header forced a multi-gigabyte allocation before any byte
   was decoded. Buffers now start from a capped hint and grow to the size the
   decoder actually produces.
+- Stop zlib and LZFSE decoding one byte past the declared size, inline and in
+  resource forks. A small payload declaring a few bytes could otherwise
+  inflate to gigabytes before the length check, which also slipped past the
+  in-memory limits of `apfs` and `hfsplus`.
 
 ## [0.1.0] - 2026-09-19
 

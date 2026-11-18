@@ -8,6 +8,11 @@ use crate::object::{OBJECT_TYPE_NX_SUPERBLOCK, ObjectHeader};
 /// NX_MAGIC = "NXSB" as little-endian u32
 pub const NX_MAGIC: u32 = 0x4253584E;
 
+/// Smallest container block size the APFS spec allows (`NX_MINIMUM_BLOCK_SIZE`).
+pub const NX_MINIMUM_BLOCK_SIZE: u32 = 4096;
+/// Largest container block size the APFS spec allows (`NX_MAXIMUM_BLOCK_SIZE`).
+pub const NX_MAXIMUM_BLOCK_SIZE: u32 = 65536;
+
 /// APSB_MAGIC = "APSB" as little-endian u32
 pub const APSB_MAGIC: u32 = 0x42535041;
 
@@ -61,11 +66,15 @@ impl NxSuperblock {
         // (`vec![0u8; block_size]` in object/extents/superblock), so an
         // unchecked value read from a crafted container is an allocation DoS: a
         // valid 4 KiB checksum plus block_size = 0xFFFF_FFFF asks for a 4 GiB
-        // buffer. Real APFS containers use a small power of two (4096 in
-        // practice), so reject anything else before it reaches an allocation.
-        if !block_size.is_power_of_two() || !(512..=65536).contains(&block_size) {
-            return Err(ApfsError::Unsupported(format!(
-                "implausible container block size: {block_size}"
+        // buffer. The spec allows a power of two from NX_MINIMUM_BLOCK_SIZE to
+        // NX_MAXIMUM_BLOCK_SIZE (4096 in practice), so reject anything else
+        // before it reaches an allocation.
+        if !block_size.is_power_of_two()
+            || !(NX_MINIMUM_BLOCK_SIZE..=NX_MAXIMUM_BLOCK_SIZE).contains(&block_size)
+        {
+            return Err(ApfsError::CorruptedData(format!(
+                "container block size {block_size} is outside the APFS range \
+                 ({NX_MINIMUM_BLOCK_SIZE}..={NX_MAXIMUM_BLOCK_SIZE}, a power of two)"
             )));
         }
         let block_count = cursor.read_u64::<LittleEndian>()?;
@@ -428,7 +437,7 @@ mod tests {
         block[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
         let result = NxSuperblock::parse(&block);
         assert!(
-            matches!(result, Err(ApfsError::Unsupported(_))),
+            matches!(result, Err(ApfsError::CorruptedData(_))),
             "{result:?}"
         );
     }
@@ -521,6 +530,36 @@ mod tests {
         assert_eq!(latest_xid(&blocks), 5);
     }
 
+    fn nxsb_with_block_size(block_size: u32) -> Vec<u8> {
+        let mut block = vec![0u8; 4096];
+        block[24..28].copy_from_slice(&0x01u32.to_le_bytes());
+        block[32..36].copy_from_slice(&NX_MAGIC.to_le_bytes());
+        block[36..40].copy_from_slice(&block_size.to_le_bytes());
+        block
+    }
+
+    /// Powers of two below the spec minimum are refused, though no allocation
+    /// they size would be large.
+    #[test]
+    fn test_nxsb_rejects_block_size_below_spec_minimum() {
+        for block_size in [512u32, 1024, 2048] {
+            let result = NxSuperblock::parse(&nxsb_with_block_size(block_size));
+            assert!(
+                matches!(result, Err(ApfsError::CorruptedData(_))),
+                "{block_size}: {result:?}"
+            );
+        }
+    }
+
+    /// Every power of two the spec allows is accepted.
+    #[test]
+    fn test_nxsb_accepts_spec_block_sizes() {
+        for block_size in [4096u32, 8192, 16384, 32768, 65536] {
+            let result = NxSuperblock::parse(&nxsb_with_block_size(block_size));
+            assert!(result.is_ok(), "{block_size}: {result:?}");
+        }
+    }
+
     /// A non-power-of-two block size is equally rejected.
     #[test]
     fn test_nxsb_rejects_non_power_of_two_block_size() {
@@ -530,7 +569,7 @@ mod tests {
         block[36..40].copy_from_slice(&5000u32.to_le_bytes());
         let result = NxSuperblock::parse(&block);
         assert!(
-            matches!(result, Err(ApfsError::Unsupported(_))),
+            matches!(result, Err(ApfsError::CorruptedData(_))),
             "{result:?}"
         );
     }

@@ -71,6 +71,33 @@ pub enum ExtractMode {
     InMemory,
 }
 
+/// Where an opened package's bytes live: in memory or in a temp file.
+/// Returned inside the reader from [`FilesystemHandle::open_pkg_with_mode`].
+pub enum PkgSource {
+    /// Read into memory, under the file limit.
+    Memory(Cursor<Vec<u8>>),
+    /// Copied to a temp file.
+    File(BufReader<std::fs::File>),
+}
+
+impl std::io::Read for PkgSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PkgSource::Memory(r) => r.read(buf),
+            PkgSource::File(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for PkgSource {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        match self {
+            PkgSource::Memory(r) => r.seek(pos),
+            PkgSource::File(r) => r.seek(pos),
+        }
+    }
+}
+
 /// Main pipeline entry point: DMG → HFS+/APFS → PKG → PBZX
 pub struct DmgPipeline {
     archive: udif::DmgArchive,
@@ -811,6 +838,31 @@ impl FilesystemHandle {
             FilesystemHandle::Hfs(h) => h.open_pkg_streaming(pkg_path),
             FilesystemHandle::Apfs(h) => h.open_pkg_streaming(pkg_path),
         }
+    }
+
+    /// Open a .pkg file into memory ([`ExtractMode::InMemory`]) or via a temp
+    /// file ([`ExtractMode::TempFile`]), behind one reader type.
+    pub fn open_pkg_with_mode(
+        &mut self,
+        pkg_path: &str,
+        mode: ExtractMode,
+    ) -> Result<xara::PkgReader<PkgSource>> {
+        let source = match mode {
+            ExtractMode::InMemory => PkgSource::Memory(Cursor::new(self.read_file(pkg_path)?)),
+            ExtractMode::TempFile => {
+                let mut tmp = tempfile::tempfile()?;
+                {
+                    let mut writer = BufWriter::new(&mut tmp);
+                    self.read_file_to(pkg_path, &mut writer)?;
+                    std::io::Write::flush(&mut writer)?;
+                }
+                tmp.seek(std::io::SeekFrom::Start(0))?;
+                PkgSource::File(BufReader::new(tmp))
+            }
+        };
+        let mut pkg = xara::PkgReader::open(source)?;
+        pkg.xar_mut().set_max_file_size(self.limits().file);
+        Ok(pkg)
     }
 
     /// Decompress a package component's payload into memory, under this

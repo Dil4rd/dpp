@@ -10,7 +10,7 @@ pub use payload::{StreamedPayload, open_payload, open_payload_streaming, pbzx_ar
 pub use pipeline::ExtractStats;
 pub use pipeline::{
     ApfsHandle, DmgPipeline, ExtractMode, FilesystemHandle, FsDirEntry, FsEntryKind, FsFileStat,
-    FsType, FsVolumeInfo, FsWalkEntry, FsXattr, HfsHandle,
+    FsType, FsVolumeInfo, FsWalkEntry, FsXattr, HfsHandle, PkgSource,
 };
 
 /// Whether an extended attribute is user data or compression machinery.

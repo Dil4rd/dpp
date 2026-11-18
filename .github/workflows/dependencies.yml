@@ -33,7 +33,7 @@ jobs:
         with:
           # Keep the token off the runner disk; nothing here talks to git again.
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@62ae3a85dbdd2bedbb5819da8ce45635129289a1 # 1.98.0
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - run: cargo install cargo-machete --version 0.9.2 --locked
       - run: cargo machete
 
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@62ae3a85dbdd2bedbb5819da8ce45635129289a1 # 1.98.0
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
 
       # --features cli is required: without it the crate builds as a library
       # and no `cargo about` subcommand is installed.

@@ -32,12 +32,20 @@ impl PyHfsVolume {
 #[pymethods]
 impl PyHfsVolume {
     /// Open an HFS+ volume from a raw partition image.
+    ///
+    /// Args:
+    ///     path: Path to the raw partition image.
+    ///     max_in_memory: Largest file or extended attribute read into
+    ///         memory, in bytes (default ``DEFAULT_MAX_IN_MEMORY``). ``None``
+    ///         removes the limit.
     #[staticmethod]
-    fn open(path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (path, max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY)))]
+    fn open(path: &str, max_in_memory: Option<u64>) -> PyResult<Self> {
         let file = std::fs::File::open(path).map_err(|e| to_pyerr(dpp::DppError::Io(e)))?;
         let reader = BufReader::new(file);
-        let volume =
+        let mut volume =
             dpp::hfsplus::HfsVolume::open(reader).map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))?;
+        volume.set_max_in_memory(max_in_memory);
         Ok(PyHfsVolume {
             inner: Some(volume),
         })
@@ -148,12 +156,20 @@ impl PyApfsVolume {
 #[pymethods]
 impl PyApfsVolume {
     /// Open an APFS volume from a raw partition image.
+    ///
+    /// Args:
+    ///     path: Path to the raw partition image.
+    ///     max_in_memory: Largest file or extended attribute read into
+    ///         memory, in bytes (default ``DEFAULT_MAX_IN_MEMORY``). ``None``
+    ///         removes the limit.
     #[staticmethod]
-    fn open(path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (path, max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY)))]
+    fn open(path: &str, max_in_memory: Option<u64>) -> PyResult<Self> {
         let file = std::fs::File::open(path).map_err(|e| to_pyerr(dpp::DppError::Io(e)))?;
         let reader = BufReader::new(file);
-        let volume =
+        let mut volume =
             dpp::apfs::ApfsVolume::open(reader).map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
+        volume.set_max_in_memory(max_in_memory);
         Ok(PyApfsVolume {
             inner: Some(volume),
         })

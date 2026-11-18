@@ -74,6 +74,9 @@ pub fn to_pyerr(err: dpp::DppError) -> PyErr {
         // Invalid path
         E::InvalidPath(_) => InvalidFormatError::new_err(err.to_string()),
 
+        // A size limit refused the read; the input may be valid.
+        E::LimitExceeded { .. } => LimitExceededError::new_err(err.to_string()),
+
         // DMG sub-errors: dispatch by variant
         E::Dmg(dmg_err) => dmg_to_pyerr(dmg_err, &err),
 

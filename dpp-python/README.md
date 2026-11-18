@@ -118,6 +118,33 @@ with dpp.open("large.dmg") as dmg:
     fs = dmg.filesystem(mode="temp_file")
 ```
 
+### Size Limits
+
+Every size in an image is declared by the image itself, so reads are
+**bounded by default** and a crafted image cannot exhaust memory:
+
+| Limit | Default | Keyword |
+|-------|---------|---------|
+| Partition, file, extended attribute or package entry held in memory | 4 GiB (`dpp.DEFAULT_MAX_IN_MEMORY`) | `max_in_memory` |
+| Payload decompressed in memory | 2 GiB (`dpp.DEFAULT_MAX_PAYLOAD`) | `max_payload` |
+
+A read over a limit raises `dpp.LimitExceededError` (a `DppError`) before
+allocating. Raise the limit, or pass `None` for trusted input:
+
+```python
+# A Kernel Debug Kit's payload decompresses to 4 GiB
+with dpp.open("kdk.dmg", max_payload=6 << 30) as dmg:
+    ...
+
+# No limits at all, for trusted input only
+with dpp.open("trusted.dmg", max_in_memory=None, max_payload=None) as dmg:
+    ...
+```
+
+The standalone readers take the same kind of keyword: `DmgArchive.open`,
+`HfsVolume.open` and `ApfsVolume.open` take `max_in_memory`,
+`XarArchive.open` takes `max_file_size`, and `Archive.open` takes `max_size`.
+
 ### Extract a PKG Payload
 
 ```python
@@ -158,11 +185,13 @@ with dpp.open("installer.dmg") as dmg:
 # Find all .pkg files in a DMG
 packages = dpp.find_packages("image.dmg")
 
-# Extract a specific component payload in one call
+# Extract a specific component payload in one call. It is held in memory,
+# so a payload over 2 GiB needs a higher max_payload.
 archive = dpp.extract_pkg_payload(
     "image.dmg",
     "/path/to/installer.pkg",
     "com.apple.pkg.KDK",
+    max_payload=6 << 30,
 )
 for entry in archive.list():
     print(entry.path, entry.size)

@@ -29,11 +29,22 @@ impl PyDmgArchive {
 #[pymethods]
 impl PyDmgArchive {
     /// Open a DMG file.
+    ///
+    /// Args:
+    ///     path: Path to the DMG file.
+    ///     max_in_memory: Largest partition ``extract_partition`` holds in
+    ///         memory, in bytes (default ``DEFAULT_MAX_IN_MEMORY``). ``None``
+    ///         removes the limit.
     #[staticmethod]
-    fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (path, max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY)))]
+    fn open(py: Python<'_>, path: &str, max_in_memory: Option<u64>) -> PyResult<Self> {
         let path = path.to_string();
+        let options = dpp::udif::DmgReaderOptions {
+            max_in_memory,
+            ..Default::default()
+        };
         let archive = py
-            .detach(|| dpp::udif::DmgArchive::open(&path))
+            .detach(|| dpp::udif::DmgArchive::open_with_options(&path, options))
             .map_err(|e| to_pyerr(dpp::DppError::Dmg(e)))?;
         Ok(PyDmgArchive {
             inner: Some(archive),

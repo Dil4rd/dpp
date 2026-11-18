@@ -61,6 +61,9 @@ from dpp._dpp import (
     DecompressionError,
     UnsupportedError,
     LimitExceededError,
+    # Default size limits
+    DEFAULT_MAX_IN_MEMORY,
+    DEFAULT_MAX_PAYLOAD,
 )
 
 __all__ = [
@@ -106,4 +109,7 @@ __all__ = [
     "DecompressionError",
     "UnsupportedError",
     "LimitExceededError",
+    # Default size limits
+    "DEFAULT_MAX_IN_MEMORY",
+    "DEFAULT_MAX_PAYLOAD",
 ]

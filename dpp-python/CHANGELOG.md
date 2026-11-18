@@ -10,11 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `LimitExceededError`, a `DppError` subclass for a read refused by a size
-  limit rather than by a malformed image. Raised for the in-memory limits of
-  `xara`, `udif`, `apfs` and `hfsplus`.
+  limit rather than by a malformed image. Raised for every limit below.
+- Size-limit keywords, each taking a byte count or `None` for no limit:
+  `max_in_memory` on `dpp.open`, `DmgPipeline`, `find_packages`,
+  `extract_pkg_payload`, `DmgArchive.open`, `HfsVolume.open` and
+  `ApfsVolume.open`; `max_payload` on `dpp.open`, `DmgPipeline` and
+  `extract_pkg_payload`; `max_file_size` on `XarArchive.open`; `max_size` on
+  `Archive.open`.
+- `dpp.DEFAULT_MAX_IN_MEMORY` (4 GiB) and `dpp.DEFAULT_MAX_PAYLOAD` (2 GiB).
 
 ### Changed
 
+- **Breaking:** reads are bounded by default. A partition, file, extended
+  attribute or package entry held in memory is limited to 4 GiB, and a
+  payload decompressed in memory (`PkgReader.payload`,
+  `extract_pkg_payload`, `Archive.open`) to 2 GiB. Larger reads raise
+  `LimitExceededError`; pass a higher limit, or `None` for trusted input.
+  A Kernel Debug Kit's payload (4 GiB) needs `max_payload=6 << 30`.
 - Internal `dpp` pin follows its 0.7 bump.
 
 ## [0.4.1] - 2026-10-06

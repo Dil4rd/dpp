@@ -15,6 +15,10 @@ fn _dpp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Register exception types
     error::register(m)?;
 
+    // Default size limits
+    m.add("DEFAULT_MAX_IN_MEMORY", dpp::DEFAULT_MAX_IN_MEMORY)?;
+    m.add("DEFAULT_MAX_PAYLOAD", dpp::DEFAULT_MAX_PAYLOAD)?;
+
     // Top-level convenience functions
     m.add_function(wrap_pyfunction!(py_open, m)?)?;
     m.add_function(wrap_pyfunction!(py_find_packages, m)?)?;
@@ -59,30 +63,56 @@ fn _dpp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// Limits from the Python keyword arguments.
+pub(crate) fn limits(max_in_memory: Option<u64>, max_payload: Option<u64>) -> dpp::Limits {
+    dpp::Limits::default()
+        .with_in_memory(max_in_memory)
+        .with_payload(max_payload)
+}
+
 /// Open a DMG file for reading. Use as a context manager.
 ///
 /// Args:
 ///     path: Path to the DMG file.
+///     max_in_memory: Largest partition or file held in memory, in bytes
+///         (default ``DEFAULT_MAX_IN_MEMORY``, 4 GiB). ``None`` removes the
+///         limit; use it only for trusted input.
+///     max_payload: Largest payload decompressed in memory, in bytes
+///         (default ``DEFAULT_MAX_PAYLOAD``, 2 GiB). ``None`` removes it.
 ///
 /// Returns:
 ///     A DmgPipeline instance.
 #[pyfunction]
 #[pyo3(name = "open")]
-fn py_open(py: Python<'_>, path: &str) -> PyResult<pipeline::PyDmgPipeline> {
-    pipeline::PyDmgPipeline::new(py, path)
+#[pyo3(signature = (
+    path,
+    max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY),
+    max_payload = Some(dpp::DEFAULT_MAX_PAYLOAD),
+))]
+fn py_open(
+    py: Python<'_>,
+    path: &str,
+    max_in_memory: Option<u64>,
+    max_payload: Option<u64>,
+) -> PyResult<pipeline::PyDmgPipeline> {
+    pipeline::PyDmgPipeline::new(py, path, max_in_memory, max_payload)
 }
 
 /// Find all .pkg files inside a DMG.
 ///
 /// Args:
 ///     path: Path to the DMG file.
+///     max_in_memory: Largest partition or file held in memory, in bytes
+///         (default ``DEFAULT_MAX_IN_MEMORY``). ``None`` removes the limit.
 ///
 /// Returns:
 ///     List of package file paths found in the DMG.
 #[pyfunction]
 #[pyo3(name = "find_packages")]
-fn py_find_packages(path: &str) -> PyResult<Vec<String>> {
-    dpp::pipeline::find_packages(path).map_err(error::to_pyerr)
+#[pyo3(signature = (path, max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY)))]
+fn py_find_packages(path: &str, max_in_memory: Option<u64>) -> PyResult<Vec<String>> {
+    let limits = dpp::Limits::default().with_in_memory(max_in_memory);
+    dpp::pipeline::find_packages_with_limits(path, limits).map_err(error::to_pyerr)
 }
 
 /// Extract a PKG payload from a DMG in one call.
@@ -91,17 +121,38 @@ fn py_find_packages(path: &str) -> PyResult<Vec<String>> {
 ///     dmg_path: Path to the DMG file.
 ///     pkg_path: Path to the .pkg file inside the DMG filesystem.
 ///     component: Component name within the package.
+///     max_in_memory: Largest partition or file held in memory, in bytes
+///         (default ``DEFAULT_MAX_IN_MEMORY``, 4 GiB). ``None`` removes the
+///         limit; use it only for trusted input.
+///     max_payload: Largest payload decompressed in memory, in bytes
+///         (default ``DEFAULT_MAX_PAYLOAD``, 2 GiB). ``None`` removes it.
 ///
 /// Returns:
-///     An Archive instance for reading the payload contents.
+///     An Archive instance for reading the payload contents. The payload is
+///     held in memory, so one larger than ``max_payload`` raises
+///     ``LimitExceededError``.
 #[pyfunction]
 #[pyo3(name = "extract_pkg_payload")]
+#[pyo3(signature = (
+    dmg_path,
+    pkg_path,
+    component,
+    max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY),
+    max_payload = Some(dpp::DEFAULT_MAX_PAYLOAD),
+))]
 fn py_extract_pkg_payload(
+    py: Python<'_>,
     dmg_path: &str,
     pkg_path: &str,
     component: &str,
+    max_in_memory: Option<u64>,
+    max_payload: Option<u64>,
 ) -> PyResult<payload::PyArchive> {
-    let archive = dpp::pipeline::extract_pkg_payload(dmg_path, pkg_path, component)
+    let limits = limits(max_in_memory, max_payload);
+    let archive = py
+        .detach(|| {
+            dpp::pipeline::extract_pkg_payload_with_limits(dmg_path, pkg_path, component, limits)
+        })
         .map_err(error::to_pyerr)?;
     Ok(payload::PyArchive::from_archive(archive))
 }

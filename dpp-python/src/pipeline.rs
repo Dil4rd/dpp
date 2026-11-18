@@ -31,10 +31,21 @@ impl PyDmgPipeline {
 #[pymethods]
 impl PyDmgPipeline {
     #[new]
-    pub fn new(py: Python<'_>, path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (
+        path,
+        max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY),
+        max_payload = Some(dpp::DEFAULT_MAX_PAYLOAD),
+    ))]
+    pub fn new(
+        py: Python<'_>,
+        path: &str,
+        max_in_memory: Option<u64>,
+        max_payload: Option<u64>,
+    ) -> PyResult<Self> {
         let path = path.to_string();
+        let limits = crate::limits(max_in_memory, max_payload);
         let pipeline = py
-            .detach(|| dpp::DmgPipeline::open(&path))
+            .detach(|| dpp::DmgPipeline::open_with_limits(&path, limits))
             .map_err(to_pyerr)?;
         Ok(PyDmgPipeline {
             inner: Some(pipeline),
@@ -274,16 +285,17 @@ impl PyFilesystemHandle {
         let mut handle = self.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("FilesystemHandle is closed")
         })?;
+        let payload_limit = handle.limits().payload;
         if streaming {
             let result = py.detach(|| handle.open_pkg_streaming(&pkg_path));
             self.inner = Some(handle);
             let pkg = result.map_err(to_pyerr)?;
-            Ok(PyPkgReader::from_file_reader(pkg))
+            Ok(PyPkgReader::from_file_reader(pkg, payload_limit))
         } else {
             let result = py.detach(|| handle.open_pkg(&pkg_path));
             self.inner = Some(handle);
             let pkg = result.map_err(to_pyerr)?;
-            Ok(PyPkgReader::from_memory_reader(pkg))
+            Ok(PyPkgReader::from_memory_reader(pkg, payload_limit))
         }
     }
 

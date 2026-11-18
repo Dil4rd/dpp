@@ -36,18 +36,28 @@ macro_rules! dispatch_pkg {
 #[pyclass(name = "PkgReader")]
 pub struct PyPkgReader {
     inner: Option<PkgInner>,
+    /// Largest payload `payload()` decompresses into memory.
+    payload_limit: Option<u64>,
 }
 
 impl PyPkgReader {
-    pub fn from_memory_reader(pkg: dpp::xara::PkgReader<Cursor<Vec<u8>>>) -> Self {
+    pub fn from_memory_reader(
+        pkg: dpp::xara::PkgReader<Cursor<Vec<u8>>>,
+        payload_limit: Option<u64>,
+    ) -> Self {
         PyPkgReader {
             inner: Some(PkgInner::Memory(pkg)),
+            payload_limit,
         }
     }
 
-    pub fn from_file_reader(pkg: dpp::xara::PkgReader<BufReader<std::fs::File>>) -> Self {
+    pub fn from_file_reader(
+        pkg: dpp::xara::PkgReader<BufReader<std::fs::File>>,
+        payload_limit: Option<u64>,
+    ) -> Self {
         PyPkgReader {
             inner: Some(PkgInner::File(pkg)),
+            payload_limit,
         }
     }
 
@@ -114,16 +124,20 @@ impl PyPkgReader {
     }
 
     /// Extract the payload for a component, returning an Archive for reading files.
+    ///
+    /// The payload is decompressed into memory, so one larger than the
+    /// pipeline's ``max_payload`` raises ``LimitExceededError`` before any of
+    /// it is decompressed.
     fn payload(&mut self, py: Python<'_>, component: &str) -> PyResult<PyArchive> {
         let component = component.to_string();
+        let limit = self.payload_limit;
         let mut pkg_inner = self
             .inner
             .take()
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("PkgReader is closed"))?;
-        let result = py.detach(|| {
-            let data =
-                dispatch_pkg!(&mut pkg_inner, payload, &component).map_err(dpp::DppError::Xar)?;
-            dpp::pbzx::Archive::from_reader(Cursor::new(data)).map_err(dpp::DppError::Pbzx)
+        let result = py.detach(|| match &mut pkg_inner {
+            PkgInner::Memory(pkg) => dpp::open_payload(pkg, &component, limit),
+            PkgInner::File(pkg) => dpp::open_payload(pkg, &component, limit),
         });
         self.inner = Some(pkg_inner);
         let archive = result.map_err(to_pyerr)?;
@@ -169,12 +183,19 @@ pub struct PyXarArchive {
 #[pymethods]
 impl PyXarArchive {
     /// Open a XAR archive from a file path.
+    ///
+    /// Args:
+    ///     path: Path to the archive.
+    ///     max_file_size: Largest entry ``read_file`` holds in memory, in
+    ///         bytes (default ``DEFAULT_MAX_IN_MEMORY``). ``None`` removes it.
     #[staticmethod]
-    fn open(path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (path, max_file_size = Some(dpp::DEFAULT_MAX_IN_MEMORY)))]
+    fn open(path: &str, max_file_size: Option<u64>) -> PyResult<Self> {
         let file = std::fs::File::open(path).map_err(|e| to_pyerr(dpp::DppError::Io(e)))?;
         let reader = BufReader::new(file);
-        let archive =
+        let mut archive =
             dpp::xara::XarArchive::open(reader).map_err(|e| to_pyerr(dpp::DppError::Xar(e)))?;
+        archive.set_max_file_size(max_file_size);
         Ok(PyXarArchive {
             inner: Some(archive),
         })

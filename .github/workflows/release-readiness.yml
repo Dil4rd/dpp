@@ -34,35 +34,32 @@ jobs:
     name: Cargo dependencies current
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Reports only; see the step below.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The pinned toolchain, like every other job: cargo 1.100 is the first
+      # with `registry.global-min-publish-age`, so the pin already has it, and
+      # `stable` would let a Rust release change this job's behaviour.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
 
       # Cargo reports two kinds of staleness:
       #
       #   Updating x -> y              inside the declared requirement; a
       #                                Cargo.lock change only.
-      #   Unchanged x (available: y)   outside it; requires editing a
-      #                                Cargo.toml, which changes a published
-      #                                crate and so requires a version bump.
+      #   ... (available: y)           outside it, on an Unchanged or Updating
+      #                                line; requires editing a Cargo.toml,
+      #                                which changes a published crate and so
+      #                                requires a version bump.
       #
-      # Reports without blocking, because the cooldown cannot be applied on the
-      # pinned toolchain. `registry.global-min-publish-age` filters candidates
-      # by publication age and falls back to the newest version past the
-      # window, but it became stable only in cargo 1.100. Without it a week-old
-      # update cannot be told from an hour-old one, and blocking on both would
-      # require adopting versions on their release day.
-      #
-      # TO ENABLE BLOCKING, once cargo 1.100 is stable:
-      #   - point this job's toolchain at `stable`
-      #   - add `--config 'registry.global-min-publish-age="7 days"'`
-      #   - drop `continue-on-error` above
-      - name: Report available updates
+      # `registry.global-min-publish-age` applies the cooldown: candidates
+      # younger than the window are withheld, cargo falls back to the newest
+      # version past it, and names what it withheld with ", published N ago".
+      # Only updates past the window fail the job, so a week-old update is
+      # actionable and an hour-old one is not.
+      - name: Check available updates
         run: |
           set -uo pipefail
-          cargo update --dry-run --verbose > update.txt 2>&1
+          cargo update --dry-run --verbose \
+            --config 'registry.global-min-publish-age="7 days"' > update.txt 2>&1
           cat update.txt
 
           # ' -> ' is required: the progress line "Updating crates.io index"
@@ -79,25 +76,28 @@ jobs:
           declined='criterion'
           # Ending at the version is what distinguishes an actionable bump from
           # one cargo withheld: a withheld version carries ", published N ago".
-          manifest=$(grep -E '^\s+Unchanged .*\(available: v[^,)]*\)\s*$' update.txt \
-                     | grep -vE "^\s+Unchanged ($declined) " || true)
-          cooling=$(grep -E '^\s+Unchanged .*, published .* ago\)\s*$' update.txt || true)
+          # Updating lines count too: cargo reports a requirement bump on the
+          # line of a package it also moves within its requirement.
+          manifest=$(grep -E '^\s+(Unchanged|Updating) .*\(available: v[^,)]*\)\s*$' update.txt \
+                     | grep -vE "^\s+(Unchanged|Updating) ($declined) " || true)
+          cooling=$(grep -E '^\s+(Unchanged|Updating) .*, published .* ago\)\s*$' update.txt || true)
 
+          if [ -n "$cooling" ]; then
+            echo "Inside the cooldown window, not actionable:"
+            echo "$cooling"
+          fi
           if [ -z "$lockfile" ] && [ -z "$manifest" ]; then
             echo "Cargo dependencies are current."
             exit 0
           fi
           if [ -n "$lockfile" ]; then
-            echo "::notice::lockfile updates are available; run 'cargo update'"
+            echo "::error::lockfile updates past the cooldown are available; run 'cargo update'"
           fi
           if [ -n "$manifest" ]; then
-            echo "::notice::updates outside the declared requirements are available; editing a Cargo.toml also needs a -dev bump on that crate"
+            echo "::error::updates outside the declared requirements are available; editing a Cargo.toml also needs a -dev bump on that crate"
             echo "$manifest"
           fi
-          if [ -n "$cooling" ]; then
-            echo "Inside the cooldown window, not actionable:"
-            echo "$cooling"
-          fi
+          exit 1
 
   actions-current:
     name: Pinned actions current

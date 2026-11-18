@@ -215,21 +215,15 @@ before being taken.
 Advisories are exempt and are acted on immediately. `cargo audit` does not apply
 the cooldown.
 
-The action check applies the window now, as a cutoff date passed to
-`cargo xtask actions-current`. The cargo check does not yet, because of the
-toolchain. `registry.global-min-publish-age` filters candidate versions by
-publication age and falls back to the newest version past the window, naming
-what it withheld, but it became a stable cargo feature only in 1.100 and the
-workspace pins an earlier release. Without it a week-old update cannot be
-distinguished from an hour-old one, and blocking on both would require adopting
-versions on their release day. The cargo job therefore reports without
-blocking.
-
-To finish it once cargo 1.100 is the stable release, follow the block comment in
-`release-readiness.yml`: point that job's toolchain at `stable`, add
-`--config 'registry.global-min-publish-age="7 days"'`, and drop its
-`continue-on-error`. Keep the change to that job — do not bump
-`rust-toolchain.toml` for it, since that is a deliberate commit of its own.
+Both checks apply the window and both block. The action check passes a cutoff
+date to `cargo xtask actions-current`. The cargo check runs
+`cargo update --dry-run` with
+`--config 'registry.global-min-publish-age="7 days"'`, stable since cargo 1.100:
+cargo withholds candidates younger than the window, falls back to the newest
+version past it, and names what it withheld with ", published N ago". Withheld
+versions are listed but do not fail the job; anything past the window does.
+The job runs on the pinned toolchain like every other job, so a Rust release
+cannot change its behaviour.
 
 ### Security updates
 

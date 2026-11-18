@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `--max-in-memory <SIZE|none>` (default 4 GiB) and `--max-payload <SIZE|none>`
+  (default 2 GiB). A refused read prints a hint naming the flag to raise.
+
 ### Changed
 
+- **Breaking:** reads are bounded by default: 4 GiB for a partition or file
+  held in memory, 2 GiB for a payload decompressed in memory, 64 GiB written
+  by a streaming read. `--in-memory` on a larger image now fails with a hint
+  instead of exhausting memory.
+- `pkg` and `payload` commands stream through temp files unless `--in-memory`
+  is given. A Kernel Debug Kit payload (4 GiB) now needs about 250 MB instead
+  of holding the whole payload in memory.
 - Internal pins follow the workspace crate bumps.
 
 ## [0.6.1] - 2026-10-06

@@ -54,7 +54,7 @@ fn info(
 
     spinner_msg(&format!("Opening {pkg_path}"));
     let t = Instant::now();
-    let pkg = fs.open_pkg(pkg_path)?;
+    let pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
     spinner_done(&format!(" ({})", format_duration(t.elapsed())));
 
     let (d, r, b, g, y) = (dim(), reset(), bold(), green(), yellow());
@@ -174,7 +174,7 @@ fn ls(
 
     spinner_msg(&format!("Opening {pkg_path}"));
     let t = Instant::now();
-    let pkg = fs.open_pkg(pkg_path)?;
+    let pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
     spinner_done(&format!(" ({})", format_duration(t.elapsed())));
 
     let (d, r) = (dim(), reset());
@@ -250,7 +250,7 @@ fn find(
 
     spinner_msg(&format!("Opening {pkg_path}"));
     let t = Instant::now();
-    let pkg = fs.open_pkg(pkg_path)?;
+    let pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
     spinner_done(&format!(" ({})", format_duration(t.elapsed())));
 
     let files = pkg.xar().files();
@@ -308,9 +308,9 @@ fn cat(
     file_path: &str,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut pipeline = dpp::DmgPipeline::open(dmg_path)?;
+    let mut pipeline = crate::pipeline::open_pipeline_quiet(dmg_path)?;
     let mut fs = pipeline.open_filesystem_with_mode(mode)?;
-    let mut pkg = fs.open_pkg(pkg_path)?;
+    let mut pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
 
     let xar_file = pkg
         .xar()
@@ -336,7 +336,7 @@ fn extract(
 
     spinner_msg(&format!("Opening {pkg_path}"));
     let t = Instant::now();
-    let mut pkg = fs.open_pkg(pkg_path)?;
+    let mut pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
     spinner_done(&format!(" ({})", format_duration(t.elapsed())));
 
     let display_path = filter_path.unwrap_or("/");

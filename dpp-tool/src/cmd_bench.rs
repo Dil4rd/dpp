@@ -15,7 +15,7 @@ pub(crate) fn run(
     // Stage 1: DMG open
     section("Stage 1: DMG Open (UDIF parse)");
     let t = Instant::now();
-    let mut pipeline = dpp::DmgPipeline::open(dmg_path)?;
+    let mut pipeline = crate::pipeline::open_pipeline_quiet(dmg_path)?;
     let dmg_time = t.elapsed();
     let partitions = pipeline.partitions();
     kv("Time", &format_duration(dmg_time));
@@ -107,7 +107,7 @@ pub(crate) fn run(
                 section("Stage 4: PKG Open (XAR parse)");
                 let pkg_path = &pkg_files[0].path;
                 let t = Instant::now();
-                let pkg = fs.open_pkg(pkg_path)?;
+                let pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
                 let pkg_time_local = t.elapsed();
                 pkg_time = Some(pkg_time_local);
                 kv("Time", &format_duration(pkg_time_local));
@@ -143,7 +143,7 @@ pub(crate) fn run(
                         kv("Uncompressed payload", &format_size(data.size));
                     }
 
-                    let mut pkg_mut = fs.open_pkg(&pkg_files[0].path)?;
+                    let mut pkg_mut = fs.open_pkg_with_mode(&pkg_files[0].path, mode)?;
                     let t = Instant::now();
                     let payload = pkg_mut.payload(comp)?;
                     let payload_time = t.elapsed();
@@ -151,7 +151,17 @@ pub(crate) fn run(
 
                     if payload.len() >= 4 && &payload[..4] == b"pbzx" {
                         let t = Instant::now();
-                        let archive = pbzx::Archive::from_reader(Cursor::new(&payload))?;
+                        let archive = match dpp::pbzx_archive(
+                            Cursor::new(&payload),
+                            crate::pipeline::limits().payload,
+                        ) {
+                            Ok(archive) => archive,
+                            Err(e) if e.limit_exceeded().is_some() => {
+                                warn_msg(&format!("payload not decompressed: {e}"));
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
                         let pbzx_entries = archive.list()?;
                         let pbzx_time = t.elapsed();
 

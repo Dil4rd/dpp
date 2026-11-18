@@ -577,7 +577,7 @@ fn test_limits_kdk_payload() {
     let component = pkg
         .components()
         .into_iter()
-        .find(|c| c.contains("KDK"))
+        .find(|c| c == "KDK.pkg")
         .expect("KDK component");
 
     // Default limit: refused before decompressing.

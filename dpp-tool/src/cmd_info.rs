@@ -15,7 +15,8 @@ pub(crate) fn run(
     let mut pipeline = open_pipeline(dmg_path)?;
     let partitions = pipeline.partitions();
     let archive_stats = {
-        let archive = udif::DmgArchive::open(dmg_path)?;
+        let archive =
+            udif::DmgArchive::open_with_options(dmg_path, crate::pipeline::dmg_options())?;
         (archive.stats(), archive.compression_info())
     };
     let (stats, comp_info) = archive_stats;

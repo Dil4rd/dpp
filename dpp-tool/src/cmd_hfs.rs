@@ -187,7 +187,7 @@ fn cat(
     path: &str,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut pipeline = dpp::DmgPipeline::open(dmg_path)?;
+    let mut pipeline = crate::pipeline::open_pipeline_quiet(dmg_path)?;
     let mut hfs = pipeline.open_hfs_with_mode(mode)?;
 
     let mut stdout = io::stdout().lock();

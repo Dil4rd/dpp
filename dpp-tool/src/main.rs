@@ -37,16 +37,31 @@ EXAMPLES:
     dpp-tool fs tree Kernel_Debug_Kit.dmg /Library
     dpp-tool fs find Kernel_Debug_Kit.dmg -n \"*.kext\" -t d
     dpp-tool pkg ls Kernel_Debug_Kit.dmg /KernelDebugKit.pkg
-    dpp-tool payload ls Kernel_Debug_Kit.dmg /path.pkg com.apple.pkg.KDK /"
+    dpp-tool payload ls Kernel_Debug_Kit.dmg /path.pkg com.apple.pkg.KDK /
+    dpp-tool --in-memory --max-payload 6GiB payload ls Kernel_Debug_Kit.dmg /path.pkg com.apple.pkg.KDK
+
+LIMITS:
+    Reads are bounded so a crafted image cannot exhaust memory: 4 GiB for a
+    partition or file held in memory, 2 GiB for a payload decompressed in
+    memory. Without --in-memory, partitions, packages and payloads stream
+    through temp files and only the in-memory file limit applies."
 )]
 struct Cli {
-    /// Extract partitions via temp file (default, low memory)
+    /// Extract partitions, packages and payloads via temp files (default, low memory)
     #[arg(long, global = true, conflicts_with = "in_memory")]
     temp_file: bool,
 
-    /// Buffer partitions in memory (faster for small DMGs)
+    /// Buffer partitions, packages and payloads in memory (faster for small DMGs)
     #[arg(long, global = true)]
     in_memory: bool,
+
+    /// Largest partition or file held in memory: bytes, or KiB/MiB/GiB/TiB, or `none` [default: 4GiB]
+    #[arg(long, global = true, value_name = "SIZE", value_parser = SizeLimit::parse)]
+    max_in_memory: Option<SizeLimit>,
+
+    /// Largest payload decompressed in memory (with --in-memory), or `none` [default: 2GiB]
+    #[arg(long, global = true, value_name = "SIZE", value_parser = SizeLimit::parse)]
+    max_payload: Option<SizeLimit>,
 
     /// Disable colored output
     #[arg(long, global = true)]
@@ -459,11 +474,30 @@ enum PayloadCommand {
 
 // ── main ─────────────────────────────────────────────────────────────────
 
+/// A parsed `--max-in-memory` / `--max-payload` value; `None` is no limit.
+#[derive(Clone, Copy)]
+struct SizeLimit(Option<u64>);
+
+impl SizeLimit {
+    fn parse(s: &str) -> Result<Self, String> {
+        pipeline::parse_size_limit(s).map(SizeLimit)
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
 
     // Initialize color support
     style::init_color(cli.no_color);
+
+    let mut limits = dpp::Limits::default();
+    if let Some(SizeLimit(max)) = cli.max_in_memory {
+        limits = limits.with_in_memory(max);
+    }
+    if let Some(SizeLimit(max)) = cli.max_payload {
+        limits = limits.with_payload(max);
+    }
+    pipeline::set_limits(limits);
 
     let mode = if cli.in_memory {
         dpp::ExtractMode::InMemory
@@ -489,6 +523,23 @@ fn main() {
 
     if let Err(e) = result {
         eprintln!("{}error:{} {e}", style::red(), style::reset());
+        if let Some((size, _, is_payload)) = pipeline::limit_of(e.as_ref()) {
+            // Round up to whole GiB for the suggestion.
+            let suggest = size.div_ceil(1 << 30).max(1);
+            let (flag, stream) = if is_payload {
+                ("--max-payload", "drop --in-memory to stream the payload")
+            } else {
+                (
+                    "--max-in-memory",
+                    "drop --in-memory to stream through temp files",
+                )
+            };
+            eprintln!(
+                "{}hint:{} {stream}, or pass {flag} {suggest}GiB (or {flag} none for trusted input)",
+                style::yellow(),
+                style::reset()
+            );
+        }
         process::exit(1);
     }
 }

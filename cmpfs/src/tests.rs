@@ -352,3 +352,27 @@ fn rejects_huge_inline_zlib_without_allocating() {
     attr.push(0x08); // low nibble != 0xf, so it reaches the zlib decoder
     assert!(decompress(&attr, None).is_err());
 }
+
+/// The LZVN output buffer is capped by the payload length times
+/// `LZVN_MAX_EXPANSION`. A stream made almost entirely of the densest opcode
+/// must still fit, or the cap would reject real data.
+#[test]
+fn lzvn_expansion_cap_fits_the_densest_stream() {
+    let repeats = 100;
+    // One literal, then a 3-byte match at distance 1 to set the distance,
+    // then large matches (0xf0, 255 + 16 bytes each) reusing it, then EOS.
+    let mut stream = vec![0xe1, b'a', 0x00, 0x01];
+    for _ in 0..repeats {
+        stream.extend_from_slice(&[0xf0, 0xff]);
+    }
+    stream.push(0x06);
+    let expected = vec![b'a'; 1 + 3 + 271 * repeats];
+    assert!(
+        expected.len() > stream.len() * 130,
+        "stream must be near the bound"
+    );
+
+    let mut attr = header(7, expected.len() as u64);
+    attr.extend_from_slice(&stream);
+    assert_eq!(decompress(&attr, None).unwrap(), expected);
+}

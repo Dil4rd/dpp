@@ -18,7 +18,7 @@ pub(crate) fn run(
 
 fn info(dmg_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let dmg_str = dmg_path.display();
-    let archive = udif::DmgArchive::open(dmg_path)?;
+    let archive = udif::DmgArchive::open_with_options(dmg_path, crate::pipeline::dmg_options())?;
     let stats = archive.stats();
     let comp_info = archive.compression_info();
 
@@ -116,7 +116,8 @@ fn ls(dmg_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cat(dmg_path: &Path, partition_id: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut archive = udif::DmgArchive::open(dmg_path)?;
+    let mut archive =
+        udif::DmgArchive::open_with_options(dmg_path, crate::pipeline::dmg_options())?;
     let mut stdout = io::stdout().lock();
 
     if let Some(id) = partition_id {

@@ -21,6 +21,30 @@ Commands are organized by pipeline layer with consistent verbs across layers:
 | `tree` | Browse tree structure |
 | `stat` | Show file metadata |
 
+### Global Options and Size Limits
+
+| Option | Meaning |
+|--------|---------|
+| `--temp-file` | Stream partitions, packages and payloads through temp files (default) |
+| `--in-memory` | Hold partitions, packages and payloads in memory |
+| `--max-in-memory <SIZE>` | Largest partition or file held in memory (default `4GiB`) |
+| `--max-payload <SIZE>` | Largest payload decompressed in memory with `--in-memory` (default `2GiB`) |
+| `--no-color` | Disable colored output |
+
+Every size in an image is declared by the image itself, so reads are bounded
+by default and a crafted image cannot exhaust memory. `SIZE` is bytes or a
+number with `KiB`, `MiB`, `GiB` or `TiB` (`K`, `M`, `G`, `T` also work), or
+`none` to remove the limit for trusted input; `0` is rejected. A refused read
+prints a hint naming the flag to raise:
+
+```
+error: payload is 4273274922 bytes, over the 2147483648-byte limit
+hint: drop --in-memory to stream the payload, or pass --max-payload 4GiB (or --max-payload none for trusted input)
+```
+
+Without `--in-memory`, a Kernel Debug Kit's 4 GiB payload streams through a
+temp file in about 250 MB of memory. Streaming output is bounded at 64 GiB.
+
 ### Overview Commands
 
 ```bash

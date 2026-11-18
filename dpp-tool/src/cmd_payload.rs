@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -87,27 +87,77 @@ fn basename_of(p: &str) -> &str {
 }
 
 /// Open the PBZX payload for a component and return the parsed Archive.
+/// A payload decompressed into memory (`--in-memory`, under `--max-payload`)
+/// or into a temp file (the default).
+enum Payload {
+    Memory(pbzx::Archive),
+    Stream(dpp::StreamedPayload),
+}
+
+impl Payload {
+    fn open(
+        fs: &mut dpp::FilesystemHandle,
+        pkg_path: &str,
+        component: &str,
+        mode: dpp::ExtractMode,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
+        Ok(match mode {
+            dpp::ExtractMode::InMemory => Payload::Memory(fs.open_payload(&mut pkg, component)?),
+            dpp::ExtractMode::TempFile => {
+                Payload::Stream(fs.open_payload_streaming(&mut pkg, component)?)
+            }
+        })
+    }
+
+    fn decompressed_size(&self) -> u64 {
+        match self {
+            Payload::Memory(a) => a.decompressed_size() as u64,
+            Payload::Stream(s) => s.decompressed_size(),
+        }
+    }
+
+    fn list(&mut self) -> Result<Vec<pbzx::FileEntry>, Box<dyn std::error::Error>> {
+        Ok(match self {
+            Payload::Memory(a) => a.list()?,
+            Payload::Stream(s) => s.list()?,
+        })
+    }
+
+    fn extract_file(&mut self, path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Ok(match self {
+            Payload::Memory(a) => a.extract_file(path)?,
+            Payload::Stream(s) => s.extract_file(path)?,
+        })
+    }
+
+    fn extract_path(
+        &mut self,
+        base: &str,
+        dest: &Path,
+    ) -> Result<pbzx::ExtractStats, Box<dyn std::error::Error>> {
+        Ok(match self {
+            Payload::Memory(a) => a.extract_path(base, dest)?,
+            Payload::Stream(s) => s.extract_path(base, dest)?,
+        })
+    }
+}
+
 fn open_archive(
     dmg_path: &Path,
     pkg_path: &str,
     component: &str,
     mode: dpp::ExtractMode,
-) -> Result<pbzx::Archive, Box<dyn std::error::Error>> {
+) -> Result<Payload, Box<dyn std::error::Error>> {
     let mut pipeline = open_pipeline(dmg_path)?;
     let mut fs = open_filesystem(&mut pipeline, mode)?;
 
-    spinner_msg(&format!("Opening {pkg_path}"));
+    spinner_msg(&format!("Opening {pkg_path} and decompressing payload"));
     let t = Instant::now();
-    let mut pkg = fs.open_pkg(pkg_path)?;
-    spinner_done(&format!(" ({})", format_duration(t.elapsed())));
-
-    spinner_msg("Decompressing payload");
-    let t = Instant::now();
-    let payload = pkg.payload(component)?;
-    let archive = pbzx::Archive::from_reader(Cursor::new(payload))?;
+    let archive = Payload::open(&mut fs, pkg_path, component, mode)?;
     spinner_done(&format!(
         " ({} decompressed, {})",
-        format_size(archive.decompressed_size() as u64),
+        format_size(archive.decompressed_size()),
         format_duration(t.elapsed()),
     ));
 
@@ -122,7 +172,7 @@ fn info(
     component: &str,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
     let entries = archive.list()?;
 
     header(&format!("Payload: {component}"));
@@ -130,7 +180,7 @@ fn info(
     section("CPIO Archive");
     kv(
         "Decompressed size",
-        &format_size(archive.decompressed_size() as u64),
+        &format_size(archive.decompressed_size()),
     );
 
     let file_count = entries
@@ -166,7 +216,7 @@ fn ls(
     let dir_arg = path.unwrap_or("/");
     let dir = normalize_user_path(dir_arg);
 
-    let archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
     let entries = archive.list()?;
 
     // Collect direct children of `dir`
@@ -238,7 +288,7 @@ fn tree(
     let base_arg = path.unwrap_or("/");
     let base = normalize_user_path(base_arg);
 
-    let archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
     let entries = archive.list()?;
 
     // Build parent → children map
@@ -335,7 +385,7 @@ fn find(
         Some(other) => return Err(format!("unknown type '{other}' (use f, d, or l)").into()),
     };
 
-    let archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
     let entries = archive.list()?;
 
     let matches: Vec<_> = entries
@@ -397,12 +447,9 @@ fn cat(
     file_path: &str,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut pipeline = dpp::DmgPipeline::open(dmg_path)?;
+    let mut pipeline = crate::pipeline::open_pipeline_quiet(dmg_path)?;
     let mut fs = pipeline.open_filesystem_with_mode(mode)?;
-    let mut pkg = fs.open_pkg(pkg_path)?;
-
-    let payload = pkg.payload(component)?;
-    let archive = pbzx::Archive::from_reader(Cursor::new(payload))?;
+    let mut archive = Payload::open(&mut fs, pkg_path, component, mode)?;
 
     // Normalize the requested path to match CPIO conventions
     let normalized = normalize_user_path(file_path);
@@ -428,7 +475,7 @@ fn extract(
     output: &Path,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
 
     let display_path = filter_path.unwrap_or("/");
     header(&format!("Extract Payload: {component}:{display_path}"));

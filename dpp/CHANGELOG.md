@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `Limits` and `DmgPipeline::open_with_limits`: size limits for every stage,
+  carried into the volumes and packages a pipeline opens. `Limits::none()`
+  removes them; `with_partition`, `with_file`, `with_payload`, `with_output`
+  adjust one.
+- `open_payload` / `FilesystemHandle::open_payload` (in memory, under the
+  payload limit) and `open_payload_streaming` / `StreamedPayload` (via a
+  temp file, under the output limit). `pbzx_archive` decompresses any PBZX
+  reader under a limit.
+- `extract_pkg_payload_with_limits` and `find_packages_with_limits`.
+- `DppError::limit_exceeded()`: `(size, limit)` whichever layer refused.
+
 ### Changed
 
+- **Breaking:** reads are bounded by default. A partition held in memory and
+  a file read into memory are limited to 4 GiB (`DEFAULT_MAX_IN_MEMORY`), a
+  payload decompressed into memory to 2 GiB (`DEFAULT_MAX_PAYLOAD`), and a
+  streaming read to 64 GiB on disk (`DEFAULT_MAX_OUTPUT`). Raise them with
+  `DmgPipeline::open_with_limits`, or pass `Limits::none()` for trusted input.
+- **Breaking:** new `DppError::LimitExceeded` variant. A payload is refused
+  from its chunk headers, before any of it is decompressed.
+- **Breaking:** `extract_pkg_payload` holds the payload in memory, so a
+  payload over 2 GiB (a Kernel Debug Kit's is 4 GiB) now fails; use
+  `extract_pkg_payload_with_limits` or `open_payload_streaming`.
 - Internal pins follow the `apfs`, `hfsplus`, `udif` and `xara` 0.5 bumps, and
   the `pbzx` and `cmpfs` patch bumps. `dpp` re-exports these crates, so their
   breaking changes are breaking here too.

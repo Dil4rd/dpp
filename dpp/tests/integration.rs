@@ -466,3 +466,126 @@ fn test_apfs_open_and_read() {
         assert!(vol.exists(&entry.path).unwrap());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Size limits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_limits_partition_in_memory_is_refused() {
+    let tmp = write_test_dmg_to_file();
+    let limits = dpp::Limits::default().with_partition(Some(512));
+    let mut pipeline = dpp::DmgPipeline::open_with_limits(tmp.path(), limits).unwrap();
+    let Err(err) = pipeline.open_filesystem_with_mode(dpp::ExtractMode::InMemory) else {
+        panic!("a partition over the in-memory limit must be refused");
+    };
+    assert_eq!(err.limit_exceeded().map(|(_, l)| l), Some(512), "{err:?}");
+
+    // Streaming ignores the in-memory partition limit.
+    let mut fs = pipeline
+        .open_filesystem_with_mode(dpp::ExtractMode::TempFile)
+        .unwrap();
+    assert!(fs.exists("/hello.txt").unwrap());
+}
+
+#[test]
+fn test_limits_file_bounds_reads_and_packages() {
+    let tmp = write_test_dmg_to_file();
+    let limits = dpp::Limits::default().with_file(Some(8));
+    let mut pipeline = dpp::DmgPipeline::open_with_limits(tmp.path(), limits).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    // hello.txt is 14 bytes.
+    let err = fs.read_file("/hello.txt").unwrap_err();
+    assert_eq!(err.limit_exceeded(), Some((14, 8)), "{err:?}");
+    assert!(fs.open_pkg("/test.pkg").is_err());
+
+    // Streaming reads are not bounded by the in-memory file limit.
+    let mut out = Vec::new();
+    assert_eq!(fs.read_file_to("/hello.txt", &mut out).unwrap(), 14);
+}
+
+#[test]
+fn test_limits_payload_in_memory_and_streaming() {
+    let tmp = write_test_dmg_to_file();
+    let limits = dpp::Limits::default().with_payload(Some(16));
+    let mut pipeline = dpp::DmgPipeline::open_with_limits(tmp.path(), limits).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    let mut pkg = fs.open_pkg_streaming("/test.pkg").unwrap();
+
+    let Err(err) = fs.open_payload(&mut pkg, "") else {
+        panic!("a payload over the limit must be refused");
+    };
+    assert!(
+        matches!(
+            err,
+            dpp::DppError::LimitExceeded {
+                what: "payload",
+                limit: 16,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    let mut streamed = fs.open_payload_streaming(&mut pkg, "").unwrap();
+    let names: Vec<String> = streamed
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert!(names.iter().any(|n| n.ends_with("hello.txt")), "{names:?}");
+}
+
+#[test]
+fn test_limits_none_is_unbounded() {
+    let tmp = write_test_dmg_to_file();
+    let mut pipeline = dpp::DmgPipeline::open_with_limits(tmp.path(), dpp::Limits::none()).unwrap();
+    assert_eq!(pipeline.limits(), dpp::Limits::none());
+    let mut fs = pipeline
+        .open_filesystem_with_mode(dpp::ExtractMode::InMemory)
+        .unwrap();
+    let mut pkg = fs.open_pkg("/test.pkg").unwrap();
+    assert!(fs.open_payload(&mut pkg, "").is_ok());
+}
+
+/// Requires ../tests/kdk.dmg. The KDK payload decompresses to 3.98 GiB: over
+/// the 2 GiB default, so it needs streaming or a raised limit.
+#[test]
+#[ignore]
+fn test_limits_kdk_payload() {
+    let path = "../tests/kdk.dmg";
+    let pkg_path = "/KernelDebugKit.pkg";
+
+    let mut pipeline = dpp::DmgPipeline::open(path).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    let mut pkg = fs.open_pkg_streaming(pkg_path).unwrap();
+    let component = pkg
+        .components()
+        .into_iter()
+        .find(|c| c.contains("KDK"))
+        .expect("KDK component");
+
+    // Default limit: refused before decompressing.
+    let Err(err) = fs.open_payload(&mut pkg, &component) else {
+        panic!("the KDK payload exceeds the 2 GiB default");
+    };
+    assert_eq!(
+        err.limit_exceeded().map(|(_, l)| l),
+        Some(dpp::DEFAULT_MAX_PAYLOAD)
+    );
+
+    // Streaming works under the defaults.
+    let mut streamed = fs.open_payload_streaming(&mut pkg, &component).unwrap();
+    assert!(streamed.decompressed_size() > dpp::DEFAULT_MAX_PAYLOAD);
+    let streamed_entries = streamed.list().unwrap().len();
+    assert!(streamed_entries > 0);
+    drop(streamed);
+
+    // In memory with an explicit 6 GiB limit.
+    let limits = dpp::Limits::default().with_payload(Some(6 << 30));
+    let archive =
+        dpp::pipeline::extract_pkg_payload_with_limits(path, pkg_path, &component, limits).unwrap();
+    assert_eq!(archive.list().unwrap().len(), streamed_entries);
+}

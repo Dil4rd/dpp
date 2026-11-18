@@ -1,7 +1,11 @@
 pub mod error;
+pub mod limits;
+pub mod payload;
 pub mod pipeline;
 
 pub use error::{DppError, Result};
+pub use limits::{DEFAULT_MAX_IN_MEMORY, DEFAULT_MAX_OUTPUT, DEFAULT_MAX_PAYLOAD, Limits};
+pub use payload::{StreamedPayload, open_payload, open_payload_streaming, pbzx_archive};
 #[cfg(feature = "extract")]
 pub use pipeline::ExtractStats;
 pub use pipeline::{

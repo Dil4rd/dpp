@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   in debug builds and reading the wrong data in release.
 - Keys stored out of order are reported as `InvalidBTree` rather than tripping
   a debug assertion.
+- The checkpoint scan at open ignores the non-contiguous flag bit in the block
+  count, caps the count by the container size and stops at the end of the
+  image, so a crafted count no longer means up to 2^31 reads. A non-contiguous
+  checkpoint area is not scanned linearly; the block-zero superblock is used.
+- `ApfsForkReader::seek` no longer wraps positions above `i64::MAX`; an
+  overflowing seek fails with `InvalidInput`.
+- `read_file` resolves the path and reads the decmpfs attribute once, and holds
+  the bytes it writes to the in-memory limit as well as the declared size.
 
 - Harden B-tree parsing: out-of-range `btn_table_space_off`/`val_off` and an
   untrusted `btn_nkeys` allocation count now return `ApfsError::InvalidBTree`

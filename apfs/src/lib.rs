@@ -178,6 +178,34 @@ fn read_xattr_stream<R: Read + Seek>(
     Ok(data)
 }
 
+/// A writer that refuses to pass more than `limit` bytes in total.
+///
+/// A refused write records the total it would have reached in `refused`, so a
+/// caller can tell the refusal apart from any other write error.
+struct LimitedWriter<'a, W: Write> {
+    inner: &'a mut W,
+    limit: u64,
+    written: u64,
+    refused: Option<u64>,
+}
+
+impl<W: Write> Write for LimitedWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let total = self.written.saturating_add(buf.len() as u64);
+        if total > self.limit {
+            self.refused = Some(total);
+            return Err(std::io::Error::other("in-memory limit exceeded"));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Depth-first walk from `root`, listing each directory through `list`.
 ///
 /// A directory reached twice is refused: a valid volume has no directory hard
@@ -383,14 +411,15 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// the size reads the file's decmpfs attribute, which the same limit
     /// bounds. The streaming readers do not limit file contents.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
-        if let Some(limit) = self.max_in_memory {
-            let size = self.stat(path)?.size;
-            if size > limit {
-                return Err(ApfsError::OutputTooLarge { size, limit });
-            }
-        }
+        let (oid, inode) = catalog::resolve_path(
+            &mut self.reader,
+            self.catalog_root_block,
+            self.vol_omap_root_block,
+            self.block_size,
+            path,
+        )?;
         let mut buf = Vec::new();
-        self.read_file_to(path, &mut buf)?;
+        self.read_inode(oid, &inode, &mut buf, self.max_in_memory)?;
         Ok(buf)
     }
 
@@ -489,10 +518,17 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// The `com.apple.decmpfs` header of a transparently compressed inode, or
     /// `None` when the file stores its bytes in the data fork as usual.
     fn compression(&mut self, oid: u64) -> Result<Option<CompressionHeader>> {
+        Ok(self.compression_attr(oid)?.map(|(_, header)| header))
+    }
+
+    /// The raw `com.apple.decmpfs` attribute and its parsed header, so a read
+    /// can size the file and decompress it from one attribute read.
+    fn compression_attr(&mut self, oid: u64) -> Result<Option<(Vec<u8>, CompressionHeader)>> {
         let Some(attr) = self.read_xattr(oid, cmpfs::XATTR_NAME)? else {
             return Ok(None);
         };
-        Ok(Some(CompressionHeader::parse(&attr)?))
+        let header = CompressionHeader::parse(&attr)?;
+        Ok(Some((attr, header)))
     }
 
     /// Decompress a transparently compressed file.
@@ -500,11 +536,12 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// Whole-file, unlike the extent path: compression blocks are addressed
     /// relative to the decompressed output, so nothing can be emitted before
     /// the block covering it has been decoded.
-    fn read_compressed(&mut self, oid: u64, header: &CompressionHeader) -> Result<Vec<u8>> {
-        let attr = self.read_xattr(oid, cmpfs::XATTR_NAME)?.ok_or_else(|| {
-            ApfsError::CorruptedData(format!("inode {oid} lost its decmpfs attribute"))
-        })?;
-
+    fn read_compressed(
+        &mut self,
+        oid: u64,
+        attr: &[u8],
+        header: &CompressionHeader,
+    ) -> Result<Vec<u8>> {
         let resource_fork = match header.storage() {
             CompressionStorage::ResourceFork => Some(
                 self.read_xattr(oid, cmpfs::RESOURCE_FORK_XATTR_NAME)?
@@ -517,7 +554,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             _ => None,
         };
 
-        Ok(cmpfs::decompress(&attr, resource_fork.as_deref())?)
+        Ok(cmpfs::decompress(attr, resource_fork.as_deref())?)
     }
 
     /// Stream a file to a writer
@@ -532,41 +569,86 @@ impl<R: Read + Seek> ApfsVolume<R> {
             self.block_size,
             path,
         )?;
+        self.read_inode(oid, &inode, writer, None)
+    }
 
-        if inode.kind() != catalog::INODE_SYMLINK_TYPE
-            && let Some(header) = self.compression(oid)?
+    /// Write a resolved inode's contents to `writer`.
+    ///
+    /// The size is worked out once, from the decmpfs header, the symlink
+    /// target or the inode, and with a `limit` is checked before the contents
+    /// are read. The bytes actually written are held to the same limit, so a
+    /// read producing more than the size it claimed cannot slip past it.
+    fn read_inode<W: Write>(
+        &mut self,
+        oid: u64,
+        inode: &catalog::InodeVal,
+        writer: &mut W,
+        limit: Option<u64>,
+    ) -> Result<u64> {
+        let is_symlink = inode.kind() == catalog::INODE_SYMLINK_TYPE;
+        let compressed = if is_symlink {
+            None
+        } else {
+            self.compression_attr(oid)?
+        };
+        // Symlink inodes carry no extents; the target lives in an xattr.
+        // Images that store it as file data fall through to the extent read.
+        let target = if is_symlink {
+            self.symlink_target(oid)?
+        } else {
+            None
+        };
+
+        let size = match (&compressed, &target) {
+            (Some((_, header)), _) => header.uncompressed_size,
+            (None, Some(target)) => target.len() as u64,
+            (None, None) => inode.size(),
+        };
+        if let Some(limit) = limit
+            && size > limit
         {
-            let data = self.read_compressed(oid, &header)?;
-            writer.write_all(&data)?;
-            return Ok(data.len() as u64);
+            return Err(ApfsError::OutputTooLarge { size, limit });
         }
 
-        // Symlink inodes carry no extents; read the target from the xattr.
-        // Falls through to the extent read for images that store the target
-        // as file data.
-        if inode.kind() == catalog::INODE_SYMLINK_TYPE
-            && let Some(target) = self.symlink_target(oid)?
-        {
-            writer.write_all(&target)?;
-            return Ok(target.len() as u64);
+        let mut out = LimitedWriter {
+            inner: writer,
+            limit: limit.unwrap_or(u64::MAX),
+            written: 0,
+            refused: None,
+        };
+        let result = if let Some((attr, header)) = compressed {
+            self.read_compressed(oid, &attr, &header)
+                .and_then(|data| Ok(out.write_all(&data)?))
+        } else if let Some(target) = target {
+            out.write_all(&target).map_err(ApfsError::from)
+        } else {
+            // File extents are keyed by private_id, not the inode OID
+            catalog::lookup_extents(
+                &mut self.reader,
+                self.catalog_root_block,
+                self.vol_omap_root_block,
+                self.block_size,
+                inode.private_id,
+            )
+            .and_then(|file_extents| {
+                extents::read_file_data(
+                    &mut self.reader,
+                    self.block_size,
+                    &file_extents,
+                    inode.size(),
+                    &mut out,
+                )
+                .map(|_| ())
+            })
+        };
+        match (result, out.refused) {
+            (Ok(()), _) => Ok(out.written),
+            (Err(_), Some(size)) => Err(ApfsError::OutputTooLarge {
+                size,
+                limit: out.limit,
+            }),
+            (Err(e), None) => Err(e),
         }
-
-        // File extents are keyed by private_id, not the inode OID
-        let file_extents = catalog::lookup_extents(
-            &mut self.reader,
-            self.catalog_root_block,
-            self.vol_omap_root_block,
-            self.block_size,
-            inode.private_id,
-        )?;
-
-        extents::read_file_data(
-            &mut self.reader,
-            self.block_size,
-            &file_extents,
-            inode.size(),
-            writer,
-        )
     }
 
     /// Open a file for streaming Read+Seek access

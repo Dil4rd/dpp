@@ -206,7 +206,7 @@ fn decompress_inline(compression_type: u32, payload: &[u8], size: usize) -> Resu
         // rather than testing it. Verified here so an unexpected byte fails
         // instead of silently shifting the output by one.
         9 => strip_marker(payload, 0xCC),
-        11 => decode_lzfse(payload, size),
+        11 => decode_lzfse(&mut lzfse_rust::LzfseRingDecoder::default(), payload, size),
         // LZBITMAP. No Rust decoder exists; reported rather than guessed.
         13 => Err(CmpfsError::Unsupported(compression_type)),
         other => Err(CmpfsError::Unsupported(other)),
@@ -281,6 +281,9 @@ fn zlib_resource_fork(rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
 fn offset_table_resource_fork(compression_type: u32, rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
     let count = block_count(size);
     let mut out = Vec::with_capacity(size.min(MAX_PREALLOC));
+    // Only type 12 needs it; created on first use so LZVN forks don't pay for
+    // its buffers.
+    let mut lzfse = None;
 
     for k in 0..count {
         let start = le_u32(rsrc, k.checked_mul(4).ok_or_else(table_overflow)?)? as usize;
@@ -302,7 +305,7 @@ fn offset_table_resource_fork(compression_type: u32, rsrc: &[u8], size: usize) -
             // reference. Stripped without checking its value, as apfs-fuse
             // does, because there is nothing to check it against.
             10 => block.get(1..).unwrap_or_default().to_vec(),
-            _ => decode_lzfse(block, expected)?,
+            _ => decode_lzfse(lzfse.get_or_insert_with(Default::default), block, expected)?,
         };
         if decoded.len() != expected {
             return Err(CmpfsError::CorruptedData(format!(
@@ -333,8 +336,10 @@ fn decode_zlib(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(expected.min(MAX_PREALLOC));
     flate2::read::ZlibDecoder::new(data)
+        .take(decode_limit(expected))
         .read_to_end(&mut out)
         .map_err(|e| CmpfsError::Decompression(format!("zlib: {e}")))?;
+    reject_overrun(out.len(), expected)?;
     Ok(out)
 }
 
@@ -355,11 +360,42 @@ fn decode_lzvn(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_lzfse(data: &[u8], expected: usize) -> Result<Vec<u8>> {
+/// LZFSE, streamed through `decoder` and stopped one byte past `expected`.
+///
+/// `decode_bytes` would decode the whole stream before the length could be
+/// checked, so a small file declaring a few bytes could inflate to gigabytes.
+/// The ring decoder holds its working buffers itself; callers decoding several
+/// blocks pass the same one rather than allocating it per block.
+fn decode_lzfse(
+    decoder: &mut lzfse_rust::LzfseRingDecoder,
+    data: &[u8],
+    expected: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(expected.min(MAX_PREALLOC));
-    lzfse_rust::decode_bytes(data, &mut out)
-        .map_err(|e| CmpfsError::Decompression(format!("lzfse: {e:?}")))?;
+    decoder
+        .reader_bytes(data)
+        .take(decode_limit(expected))
+        .read_to_end(&mut out)
+        .map_err(|e| CmpfsError::Decompression(format!("lzfse: {e}")))?;
+    reject_overrun(out.len(), expected)?;
     Ok(out)
+}
+
+/// How far a streaming decoder may run: one byte past `expected`, so output
+/// longer than declared is detected without decoding the rest of it.
+fn decode_limit(expected: usize) -> u64 {
+    (expected as u64).saturating_add(1)
+}
+
+/// Reject output that ran past `expected`. Short output is left to the
+/// callers' own length checks, which know which block they are reading.
+fn reject_overrun(len: usize, expected: usize) -> Result<()> {
+    if len > expected {
+        return Err(CmpfsError::CorruptedData(format!(
+            "decompressed more than the {expected} bytes declared"
+        )));
+    }
+    Ok(())
 }
 
 fn strip_marker(data: &[u8], marker: u8) -> Result<Vec<u8>> {

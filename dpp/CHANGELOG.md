@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   temp file, under the output limit). `pbzx_archive` decompresses any PBZX
   reader under a limit.
 - `extract_pkg_payload_with_limits` and `find_packages_with_limits`.
+- `FilesystemHandle::open_pkg_with_mode` and `PkgSource`: open a package in
+  memory or through a temp file behind one reader type.
 - `DppError::limit_exceeded()`: `(size, limit)` whichever layer refused.
 
 ### Changed

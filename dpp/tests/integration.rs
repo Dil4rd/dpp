@@ -539,6 +539,19 @@ fn test_limits_payload_in_memory_and_streaming() {
 }
 
 #[test]
+fn test_open_pkg_with_mode_both_sources() {
+    let tmp = write_test_dmg_to_file();
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    for mode in [dpp::ExtractMode::InMemory, dpp::ExtractMode::TempFile] {
+        let mut pkg = fs.open_pkg_with_mode("/test.pkg", mode).unwrap();
+        assert_eq!(pkg.components(), vec![String::new()]);
+        assert_eq!(pkg.xar().max_file_size(), Some(dpp::DEFAULT_MAX_IN_MEMORY));
+        assert!(fs.open_payload(&mut pkg, "").is_ok());
+    }
+}
+
+#[test]
 fn test_limits_none_is_unbounded() {
     let tmp = write_test_dmg_to_file();
     let mut pipeline = dpp::DmgPipeline::open_with_limits(tmp.path(), dpp::Limits::none()).unwrap();

@@ -56,12 +56,23 @@ pub const BLOCK_SIZE: usize = 0x1_0000;
 /// Upper bound on a buffer pre-sized from the header's `uncompressed_size`.
 ///
 /// `uncompressed_size` is untrusted, so it only *hints* a buffer's initial
-/// capacity: the buffer still grows to whatever the decoder actually emits
-/// (checked against `uncompressed_size` afterwards), but a crafted size cannot
-/// commit gigabytes before a single byte is decoded. Comfortably above any
-/// real inline payload (bounded by the ~3.8 KiB attribute) and any single 64
-/// KiB block.
+/// capacity: a crafted size cannot commit gigabytes before a single byte is
+/// decoded. For zlib and LZFSE the buffer then grows with what the decoder
+/// emits, which is itself stopped one byte past `uncompressed_size`. LZVN
+/// decodes into a fixed buffer instead, sized by this cap and by
+/// [`LZVN_MAX_EXPANSION`], so a declared size above either fails as output
+/// that does not fit. Comfortably above any real inline payload (bounded by
+/// the ~3.8 KiB attribute) and any single 64 KiB block.
 const MAX_PREALLOC: usize = 16 * 1024 * 1024;
+
+/// Most output bytes one input byte of an LZVN stream can produce.
+///
+/// The densest opcode is the large match (`0xf0`): two bytes for up to
+/// 255 + 16 = 271 output bytes, so 135.5 per input byte. Every other opcode
+/// expands less: a small match is one byte for at most 15, and the opcodes
+/// that carry a distance spend their extra bytes on it. Rounded up so the
+/// bound is never short.
+const LZVN_MAX_EXPANSION: usize = 136;
 
 /// What an extended attribute is, once transparent compression is accounted
 /// for.
@@ -353,7 +364,10 @@ fn decode_lzvn(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     if first == 0x06 {
         return Ok(data.get(1..).unwrap_or_default().to_vec());
     }
-    let mut out = vec![0u8; expected.min(MAX_PREALLOC)];
+    let cap = expected
+        .min(MAX_PREALLOC)
+        .min(data.len().saturating_mul(LZVN_MAX_EXPANSION));
+    let mut out = vec![0u8; cap];
     let n = lzvn::decode_into(data, &mut out)
         .map_err(|e| CmpfsError::Decompression(format!("lzvn: {e}")))?;
     out.truncate(n);

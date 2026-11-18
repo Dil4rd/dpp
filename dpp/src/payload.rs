@@ -1,0 +1,205 @@
+//! Opening a component payload (PBZX-compressed CPIO) under a size limit.
+
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::error::{DppError, Result};
+
+/// Sum of the chunk sizes a PBZX stream declares, rejecting it when a limit is
+/// set and the total — or any single chunk — exceeds it.
+///
+/// Reads only the chunk headers. Decoding stops each chunk at its declared
+/// size, so the declared total bounds what decompression can produce, and
+/// checking it here refuses a payload before any of it is decompressed.
+fn check_declared_size<R: Read + Seek>(
+    reader: &mut R,
+    limit: Option<u64>,
+    what: &'static str,
+) -> Result<u64> {
+    let start = reader.stream_position()?;
+    let chunks = pbzx::PbzxReader::new(&mut *reader)?.chunk_info()?;
+    reader.seek(SeekFrom::Start(start))?;
+
+    let mut total = 0u64;
+    for chunk in &chunks {
+        total = total.saturating_add(chunk.uncompressed_size);
+    }
+    if let Some(limit) = limit
+        && total > limit
+    {
+        return Err(DppError::LimitExceeded {
+            what,
+            size: total,
+            limit,
+        });
+    }
+    Ok(total)
+}
+
+/// Decompress a PBZX stream into memory, refusing one that declares more than
+/// `limit` bytes before decoding any of it.
+pub fn pbzx_archive<R: Read + Seek>(mut reader: R, limit: Option<u64>) -> Result<pbzx::Archive> {
+    check_declared_size(&mut reader, limit, "payload")?;
+    Ok(pbzx::Archive::from_reader(reader)?)
+}
+
+/// Decompress a component's payload into memory.
+///
+/// The compressed payload is read under the package's file limit, and the
+/// decompressed size under `limit` (normally [`crate::Limits::payload`]).
+/// For payloads too large to hold, use [`open_payload_streaming`].
+pub fn open_payload<R: Read + Seek>(
+    pkg: &mut xara::PkgReader<R>,
+    component: &str,
+    limit: Option<u64>,
+) -> Result<pbzx::Archive> {
+    let data = pkg.payload(component)?;
+    pbzx_archive(Cursor::new(data), limit)
+}
+
+/// Decompress a component's payload into a temporary file and read it from
+/// there, holding none of it in memory.
+///
+/// `max_output` (normally [`crate::Limits::output`]) bounds what is written
+/// to disk; a payload declaring more is refused before decompression.
+pub fn open_payload_streaming<R: Read + Seek>(
+    pkg: &mut xara::PkgReader<R>,
+    component: &str,
+    max_output: Option<u64>,
+) -> Result<StreamedPayload> {
+    let mut compressed = tempfile::tempfile()?;
+    {
+        let mut writer = BufWriter::new(&mut compressed);
+        pkg.payload_to(component, &mut writer)?;
+        writer.flush()?;
+    }
+    compressed.seek(SeekFrom::Start(0))?;
+    let mut compressed = BufReader::new(compressed);
+    check_declared_size(&mut compressed, max_output, "payload output")?;
+
+    let mut cpio = tempfile::tempfile()?;
+    let size = {
+        let mut writer = BufWriter::new(&mut cpio);
+        let n = pbzx::PbzxReader::new(compressed)?.decompress_to(&mut writer)?;
+        writer.flush()?;
+        n
+    };
+    cpio.seek(SeekFrom::Start(0))?;
+
+    Ok(StreamedPayload {
+        cpio: pbzx::CpioReader::new(BufReader::new(cpio)),
+        size,
+    })
+}
+
+/// A payload decompressed to a temporary file, read with a
+/// [`pbzx::CpioReader`]. Returned by [`open_payload_streaming`].
+pub struct StreamedPayload {
+    cpio: pbzx::CpioReader<BufReader<std::fs::File>>,
+    size: u64,
+}
+
+impl StreamedPayload {
+    /// Decompressed (CPIO) size in bytes.
+    pub fn decompressed_size(&self) -> u64 {
+        self.size
+    }
+
+    /// List every entry.
+    pub fn list(&mut self) -> Result<Vec<pbzx::FileEntry>> {
+        Ok(self.cpio.list()?)
+    }
+
+    /// Read one file into memory.
+    pub fn extract_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        Ok(self.cpio.extract_file(path)?)
+    }
+
+    /// Extract every entry under `dest`.
+    pub fn extract_all<P: AsRef<Path>>(&mut self, dest: P) -> Result<pbzx::ExtractStats> {
+        Ok(self.cpio.extract_all(dest)?)
+    }
+
+    /// Extract the entries under `base_path` into `dest`.
+    pub fn extract_path<P: AsRef<Path>>(
+        &mut self,
+        base_path: &str,
+        dest: P,
+    ) -> Result<pbzx::ExtractStats> {
+        Ok(self.cpio.extract_path(base_path, dest)?)
+    }
+
+    /// The underlying CPIO reader.
+    pub fn cpio_mut(&mut self) -> &mut pbzx::CpioReader<BufReader<std::fs::File>> {
+        &mut self.cpio
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pbzx_of(cpio: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut writer = pbzx::PbzxWriter::new(&mut out).compression_level(0);
+        writer.write_cpio(cpio).unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    fn sample_cpio(size: usize) -> Vec<u8> {
+        let mut builder = pbzx::CpioBuilder::new();
+        builder.add_file("blob", &vec![7u8; size], 0o644);
+        builder.finish()
+    }
+
+    #[test]
+    fn payload_within_the_limit_decodes() {
+        let cpio = sample_cpio(4096);
+        let archive = pbzx_archive(Cursor::new(pbzx_of(&cpio)), Some(1 << 20)).unwrap();
+        assert_eq!(archive.cpio_data(), &cpio[..]);
+    }
+
+    #[test]
+    fn payload_over_the_limit_is_refused_before_decoding() {
+        let cpio = sample_cpio(64 * 1024);
+        let Err(err) = pbzx_archive(Cursor::new(pbzx_of(&cpio)), Some(1024)) else {
+            panic!("a payload over the limit must be refused");
+        };
+        assert!(
+            matches!(
+                err,
+                DppError::LimitExceeded {
+                    what: "payload",
+                    limit: 1024,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.limit_exceeded().map(|(_, l)| l), Some(1024));
+    }
+
+    #[test]
+    fn no_limit_means_unbounded() {
+        let cpio = sample_cpio(64 * 1024);
+        assert!(pbzx_archive(Cursor::new(pbzx_of(&cpio)), None).is_ok());
+    }
+
+    /// A chunk that declares far more than the limit is refused from its
+    /// header, so even the parallel decoder never buffers it.
+    #[test]
+    fn huge_declared_chunk_is_refused_from_its_header() {
+        let mut data = b"pbzx".to_vec();
+        data.extend_from_slice(&(16u64 << 20).to_be_bytes());
+        data.extend_from_slice(&(1u64 << 40).to_be_bytes()); // declared output
+        data.extend_from_slice(&8u64.to_be_bytes()); // compressed length
+        data.extend_from_slice(&[0u8; 8]);
+        let Err(err) = pbzx_archive(Cursor::new(data), Some(DEFAULT)) else {
+            panic!("a chunk declaring 1 TiB must be refused");
+        };
+        assert_eq!(err.limit_exceeded(), Some((1 << 40, DEFAULT)));
+    }
+
+    const DEFAULT: u64 = crate::DEFAULT_MAX_PAYLOAD;
+}

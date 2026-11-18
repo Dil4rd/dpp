@@ -2,6 +2,7 @@ use std::io::{BufReader, BufWriter, Cursor, Seek};
 use std::path::Path;
 
 use crate::error::Result;
+use crate::limits::Limits;
 use apfs::XattrKind;
 
 /// Statistics returned after extraction.
@@ -73,13 +74,25 @@ pub enum ExtractMode {
 /// Main pipeline entry point: DMG → HFS+/APFS → PKG → PBZX
 pub struct DmgPipeline {
     archive: udif::DmgArchive,
+    limits: Limits,
 }
 
 impl DmgPipeline {
-    /// Open a DMG file
+    /// Open a DMG file under the default [`Limits`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let archive = udif::DmgArchive::open(path)?;
-        Ok(DmgPipeline { archive })
+        Self::open_with_limits(path, Limits::default())
+    }
+
+    /// Open a DMG file under the given limits. Volumes and packages opened
+    /// from the pipeline inherit them.
+    pub fn open_with_limits(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+        let archive = udif::DmgArchive::open_with_options(path, limits.dmg_options())?;
+        Ok(DmgPipeline { archive, limits })
+    }
+
+    /// The limits this pipeline applies.
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// List partitions in the DMG
@@ -111,17 +124,21 @@ impl DmgPipeline {
                 }
                 tmp.seek(std::io::SeekFrom::Start(0))?;
                 let reader = BufReader::new(tmp);
-                let volume = hfsplus::HfsVolume::open(reader)?;
+                let mut volume = hfsplus::HfsVolume::open(reader)?;
+                volume.set_max_in_memory(self.limits.file);
                 Ok(HfsHandle {
                     inner: HfsHandleInner::File(volume),
+                    limits: self.limits,
                 })
             }
             ExtractMode::InMemory => {
                 let partition_data = self.archive.extract_partition(partition_id)?;
                 let cursor = Cursor::new(partition_data);
-                let volume = hfsplus::HfsVolume::open(cursor)?;
+                let mut volume = hfsplus::HfsVolume::open(cursor)?;
+                volume.set_max_in_memory(self.limits.file);
                 Ok(HfsHandle {
                     inner: HfsHandleInner::Memory(volume),
+                    limits: self.limits,
                 })
             }
         }
@@ -147,17 +164,21 @@ impl DmgPipeline {
                 }
                 tmp.seek(std::io::SeekFrom::Start(0))?;
                 let reader = BufReader::new(tmp);
-                let volume = apfs::ApfsVolume::open(reader)?;
+                let mut volume = apfs::ApfsVolume::open(reader)?;
+                volume.set_max_in_memory(self.limits.file);
                 Ok(ApfsHandle {
                     inner: ApfsHandleInner::File(volume),
+                    limits: self.limits,
                 })
             }
             ExtractMode::InMemory => {
                 let partition_data = self.archive.extract_partition(partition_id)?;
                 let cursor = Cursor::new(partition_data);
-                let volume = apfs::ApfsVolume::open(cursor)?;
+                let mut volume = apfs::ApfsVolume::open(cursor)?;
+                volume.set_max_in_memory(self.limits.file);
                 Ok(ApfsHandle {
                     inner: ApfsHandleInner::Memory(volume),
+                    limits: self.limits,
                 })
             }
         }
@@ -217,6 +238,7 @@ impl DmgPipeline {
 /// Type-erased over the underlying reader (temp file vs in-memory).
 pub struct HfsHandle {
     inner: HfsHandleInner,
+    limits: Limits,
 }
 
 enum HfsHandleInner {
@@ -279,7 +301,8 @@ impl HfsHandle {
     pub fn open_pkg(&mut self, pkg_path: &str) -> Result<xara::PkgReader<Cursor<Vec<u8>>>> {
         let data = dispatch!(self, read_file, pkg_path)?;
         let cursor = Cursor::new(data);
-        let pkg = xara::PkgReader::open(cursor)?;
+        let mut pkg = xara::PkgReader::open(cursor)?;
+        pkg.xar_mut().set_max_file_size(self.limits.file);
         Ok(pkg)
     }
 
@@ -295,8 +318,14 @@ impl HfsHandle {
         }
         tmp.seek(std::io::SeekFrom::Start(0))?;
         let reader = BufReader::new(tmp);
-        let pkg = xara::PkgReader::open(reader)?;
+        let mut pkg = xara::PkgReader::open(reader)?;
+        pkg.xar_mut().set_max_file_size(self.limits.file);
         Ok(pkg)
+    }
+
+    /// The limits this handle applies.
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Access volume header info
@@ -314,6 +343,7 @@ impl HfsHandle {
 /// Type-erased over the underlying reader (temp file vs in-memory).
 pub struct ApfsHandle {
     inner: ApfsHandleInner,
+    limits: Limits,
 }
 
 enum ApfsHandleInner {
@@ -371,6 +401,11 @@ impl ApfsHandle {
         Ok(dispatch_apfs!(self, exists, path)?)
     }
 
+    /// The limits this handle applies.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// Get volume information
     pub fn volume_info(&self) -> &apfs::VolumeInfo {
         match &self.inner {
@@ -383,7 +418,8 @@ impl ApfsHandle {
     pub fn open_pkg(&mut self, pkg_path: &str) -> Result<xara::PkgReader<Cursor<Vec<u8>>>> {
         let data = dispatch_apfs!(self, read_file, pkg_path)?;
         let cursor = Cursor::new(data);
-        let pkg = xara::PkgReader::open(cursor)?;
+        let mut pkg = xara::PkgReader::open(cursor)?;
+        pkg.xar_mut().set_max_file_size(self.limits.file);
         Ok(pkg)
     }
 
@@ -399,7 +435,8 @@ impl ApfsHandle {
         }
         tmp.seek(std::io::SeekFrom::Start(0))?;
         let reader = BufReader::new(tmp);
-        let pkg = xara::PkgReader::open(reader)?;
+        let mut pkg = xara::PkgReader::open(reader)?;
+        pkg.xar_mut().set_max_file_size(self.limits.file);
         Ok(pkg)
     }
 }
@@ -612,6 +649,14 @@ pub enum FilesystemHandle {
 }
 
 impl FilesystemHandle {
+    /// The limits this handle applies.
+    pub fn limits(&self) -> Limits {
+        match self {
+            FilesystemHandle::Hfs(h) => h.limits(),
+            FilesystemHandle::Apfs(h) => h.limits(),
+        }
+    }
+
     /// Get the filesystem type
     pub fn fs_type(&self) -> FsType {
         match self {
@@ -768,6 +813,26 @@ impl FilesystemHandle {
         }
     }
 
+    /// Decompress a package component's payload into memory, under this
+    /// handle's payload limit. See [`crate::open_payload`].
+    pub fn open_payload<R: std::io::Read + Seek>(
+        &self,
+        pkg: &mut xara::PkgReader<R>,
+        component: &str,
+    ) -> Result<pbzx::Archive> {
+        crate::payload::open_payload(pkg, component, self.limits().payload)
+    }
+
+    /// Decompress a package component's payload to a temp file, under this
+    /// handle's output limit. See [`crate::open_payload_streaming`].
+    pub fn open_payload_streaming<R: std::io::Read + Seek>(
+        &self,
+        pkg: &mut xara::PkgReader<R>,
+        component: &str,
+    ) -> Result<crate::payload::StreamedPayload> {
+        crate::payload::open_payload_streaming(pkg, component, self.limits().output)
+    }
+
     /// Access the inner HFS+ handle, if this is an HFS+ volume
     pub fn as_hfs(&self) -> Option<&HfsHandle> {
         match self {
@@ -906,7 +971,15 @@ impl FilesystemHandle {
 
 /// Convenience: walk a DMG and list all .pkg files found
 pub fn find_packages(dmg_path: impl AsRef<Path>) -> Result<Vec<String>> {
-    let mut pipeline = DmgPipeline::open(dmg_path)?;
+    find_packages_with_limits(dmg_path, Limits::default())
+}
+
+/// [`find_packages`] under the given limits.
+pub fn find_packages_with_limits(
+    dmg_path: impl AsRef<Path>,
+    limits: Limits,
+) -> Result<Vec<String>> {
+    let mut pipeline = DmgPipeline::open_with_limits(dmg_path, limits)?;
     let mut fs = pipeline.open_filesystem()?;
 
     let entries = fs.walk()?;
@@ -919,18 +992,30 @@ pub fn find_packages(dmg_path: impl AsRef<Path>) -> Result<Vec<String>> {
     Ok(pkgs)
 }
 
-/// Convenience: extract a PKG payload from a DMG in one call
+/// Convenience: extract a PKG payload from a DMG in one call, into memory.
+///
+/// Uses the default [`Limits`], so a payload over
+/// [`crate::DEFAULT_MAX_PAYLOAD`] is refused; see
+/// [`extract_pkg_payload_with_limits`].
 pub fn extract_pkg_payload(
     dmg_path: impl AsRef<Path>,
     pkg_path: &str,
     component: &str,
 ) -> Result<pbzx::Archive> {
-    let mut pipeline = DmgPipeline::open(dmg_path)?;
+    extract_pkg_payload_with_limits(dmg_path, pkg_path, component, Limits::default())
+}
+
+/// [`extract_pkg_payload`] under the given limits.
+pub fn extract_pkg_payload_with_limits(
+    dmg_path: impl AsRef<Path>,
+    pkg_path: &str,
+    component: &str,
+    limits: Limits,
+) -> Result<pbzx::Archive> {
+    let mut pipeline = DmgPipeline::open_with_limits(dmg_path, limits)?;
     let mut fs = pipeline.open_filesystem()?;
-    let mut pkg = fs.open_pkg(pkg_path)?;
-    let payload_data = pkg.payload(component)?;
-    let archive = pbzx::Archive::from_reader(Cursor::new(payload_data))?;
-    Ok(archive)
+    let mut pkg = fs.open_pkg_streaming(pkg_path)?;
+    fs.open_payload(&mut pkg, component)
 }
 
 #[cfg(all(test, feature = "extract"))]

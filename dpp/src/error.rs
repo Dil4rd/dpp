@@ -37,6 +37,33 @@ pub enum DppError {
 
     #[error("no entries found under: {0}")]
     NoEntriesFound(String),
+
+    /// A size limit from [`crate::Limits`] refused the read. The input may be
+    /// valid: raise the limit or use a streaming read.
+    #[error("{what} is {size} bytes, over the {limit}-byte limit")]
+    LimitExceeded {
+        /// What was refused, e.g. `"payload"`.
+        what: &'static str,
+        size: u64,
+        limit: u64,
+    },
+}
+
+impl DppError {
+    /// `(size, limit)` when a size limit refused the read, whichever layer
+    /// enforced it: `dpp` itself or one of the format crates.
+    pub fn limit_exceeded(&self) -> Option<(u64, u64)> {
+        match self {
+            DppError::LimitExceeded { size, limit, .. }
+            | DppError::Dmg(udif::DppError::OutputTooLarge { size, limit })
+            | DppError::Hfs(hfsplus::HfsPlusError::OutputTooLarge { size, limit })
+            | DppError::Apfs(apfs::ApfsError::OutputTooLarge { size, limit })
+            | DppError::Xar(xara::XarError::OutputTooLarge { size, limit }) => {
+                Some((*size, *limit))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, DppError>;

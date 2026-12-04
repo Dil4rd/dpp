@@ -79,13 +79,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Yanked releases are not advisories, so the action above ignores them.
-      # pyo3 0.28.1 was yanked and sat pinned in an uncommitted lock with
-      # nothing to notice, which is the case this catches.
+      # Plain cargo audit fails on advisories, and --deny yanked on yanked
+      # releases too: pyo3 0.28.1 was yanked and sat pinned in an uncommitted
+      # lock with nothing to notice. rustsec/audit-check is not used: it
+      # publishes a check run, which needs checks: write, and failed the job
+      # on a mere "unmaintained" warning when it could not.
       - run: cargo install cargo-audit --locked
       - run: cargo audit --deny yanked
 

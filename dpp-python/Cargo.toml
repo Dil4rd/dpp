@@ -11,4 +11,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dpp = { version = "0.7.0-dev", path = "../dpp", features = ["parallel"] }
-pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }

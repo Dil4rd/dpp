@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "dpp-py"
 dynamic = ["version"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 description = "Python bindings for parsing Apple DMG disk images, HFS+/APFS filesystems, PKG installers, and PBZX/CPIO payloads"
 readme = "README.md"
 license = "MIT"

@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** Python 3.9 is no longer supported; it reached end of life in
+  October 2025. The oldest supported version is now 3.10.
 - **Breaking:** reads are bounded by default. A partition, file, extended
   attribute or package entry held in memory is limited to 4 GiB, and a
   payload decompressed in memory (`PkgReader.payload`,

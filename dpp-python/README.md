@@ -6,7 +6,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/dpp-py.svg)](https://pypi.org/project/dpp-py/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Python](https://img.shields.io/badge/python-3.9%2B-blue)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey)
 
 Open macOS `.dmg` disk images from Python — browse HFS+/APFS filesystems, extract `.pkg` installers, and unpack payloads.

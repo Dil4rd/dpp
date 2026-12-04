@@ -222,7 +222,7 @@ Used by:
 ## Apache License 2.0
 
 Used by:
-- [lzma-rust2 0.21.0](https://github.com/hasenbanck/lzma-rust2/)
+- [lzma-rust2 0.26.0](https://github.com/hasenbanck/lzma-rust2/)
 
 ```
                                  Apache License
@@ -500,7 +500,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [errno 0.3.14](https://github.com/lambda-fairy/rust-errno)
+- [errno 0.3.15](https://github.com/lambda-fairy/rust-errno)
 
 ```
 Copyright (c) 2014 Chris Wong
@@ -602,7 +602,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [flate2 1.1.10](https://github.com/rust-lang/flate2-rs)
+- [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
 
 ```
 Copyright (c) 2014-2026 Alex Crichton
@@ -636,7 +636,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [either 1.18.0](https://github.com/rayon-rs/either)
+- [either 1.19.0](https://github.com/rayon-rs/either)
 
 ```
 Copyright (c) 2015
@@ -670,7 +670,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [plist 1.10.1](https://github.com/ebarnard/rust-plist/)
+- [plist 1.10.4](https://github.com/ebarnard/rust-plist/)
 
 ```
 Copyright (c) 2015 Edward Barnard
@@ -765,7 +765,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
+- [hashbrown 0.17.2](https://github.com/rust-lang/hashbrown)
 
 ```
 Copyright (c) 2016 Amanieu d&#x27;Antras
@@ -833,7 +833,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [equivalent 1.0.2](https://github.com/indexmap-rs/equivalent)
+- [equivalent 1.0.3](https://github.com/indexmap-rs/equivalent)
 
 ```
 Copyright (c) 2016--2023
@@ -867,7 +867,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [sha2 0.11.0](https://github.com/RustCrypto/hashes)
+- [sha2 0.11.1](https://github.com/RustCrypto/hashes)
 
 ```
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -1008,7 +1008,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [const-oid 0.10.2](https://github.com/RustCrypto/formats)
+- [const-oid 0.10.3](https://github.com/RustCrypto/formats)
 - [cpufeatures 0.3.1](https://github.com/RustCrypto/utils)
 
 ```
@@ -1111,7 +1111,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [powerfmt 0.2.0](https://github.com/jhpratt/powerfmt)
+- [powerfmt 0.2.1](https://github.com/jhpratt/powerfmt)
 
 ```
 Copyright (c) 2023 Jacob Pratt et al.
@@ -1139,11 +1139,11 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [pyo3-ffi 0.29.2](https://github.com/pyo3/pyo3)
-- [pyo3-macros-backend 0.29.2](https://github.com/pyo3/pyo3)
-- [pyo3-macros 0.29.2](https://github.com/pyo3/pyo3)
-- [pyo3 0.29.2](https://github.com/pyo3/pyo3)
-- [pyo3 0.29.2](https://github.com/pyo3/pyo3)
+- [pyo3-ffi 0.29.3](https://github.com/pyo3/pyo3)
+- [pyo3-macros-backend 0.29.3](https://github.com/pyo3/pyo3)
+- [pyo3-macros 0.29.3](https://github.com/pyo3/pyo3)
+- [pyo3 0.29.3](https://github.com/pyo3/pyo3)
+- [pyo3 0.29.3](https://github.com/pyo3/pyo3)
 
 ```
 Copyright (c) 2023-present PyO3 Project and Contributors.  https://github.com/PyO3
@@ -1177,7 +1177,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [deranged 0.5.8](https://github.com/jhpratt/deranged)
+- [deranged 0.5.9](https://github.com/jhpratt/deranged)
 
 ```
 Copyright (c) 2024 Jacob Pratt et al.
@@ -1262,7 +1262,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [libc 0.2.189](https://github.com/rust-lang/libc)
+- [libc 0.2.191](https://github.com/rust-lang/libc)
 
 ```
 Copyright (c) The Rust Project Developers
@@ -1296,7 +1296,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [crc32fast 1.5.2](https://github.com/srijs/rust-crc32fast)
+- [crc32fast 1.5.6](https://github.com/srijs/rust-crc32fast)
 
 ```
 MIT License
@@ -1524,14 +1524,14 @@ Used by:
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
-- [rustix 1.1.5](https://github.com/bytecodealliance/rustix)
+- [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [serde 1.0.229](https://github.com/serde-rs/serde)
 - [serde_core 1.0.229](https://github.com/serde-rs/serde)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
-- [syn 3.0.6](https://github.com/dtolnay/syn)
+- [syn 3.0.10](https://github.com/dtolnay/syn)
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
 - [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
-- [unicode-ident 1.0.26](https://github.com/dtolnay/unicode-ident)
+- [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 
 ```
 Permission is hereby granted, free of charge, to any
@@ -1724,7 +1724,7 @@ THE SOFTWARE.
 ## Unicode License v3
 
 Used by:
-- [unicode-ident 1.0.26](https://github.com/dtolnay/unicode-ident)
+- [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 
 ```
 UNICODE LICENSE V3
@@ -1772,7 +1772,7 @@ authorization of the copyright holder.
 ## bzip2 and libbzip2 License v1.0.6
 
 Used by:
-- [libbz2-rs-sys 0.2.5](https://github.com/trifectatechfoundation/libbzip2-rs)
+- [libbz2-rs-sys 0.2.7](https://github.com/trifectatechfoundation/libbzip2-rs)
 
 ```
 

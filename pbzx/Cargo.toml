@@ -10,7 +10,7 @@ categories = ["compression", "parsing"]
 
 [dependencies]
 # XZ/LZMA compression (pure Rust, so no C toolchain is needed to build)
-lzma-rust2 = "0.21"
+lzma-rust2 = "0.26"
 
 # Error handling
 thiserror = "2"

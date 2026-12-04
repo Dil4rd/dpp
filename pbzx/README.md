@@ -85,7 +85,7 @@ let stats = archive.extract_path("usr/bin", "output_dir")?;
 Enable the `parallel` feature for multi-threaded XZ decompression:
 
 ```toml
-pbzx = { version = "0.3", features = ["parallel"] }
+pbzx = { version = "0.5", features = ["parallel"] }
 ```
 
 All `Archive::open()` and `Archive::from_reader()` calls automatically use parallel decompression when the feature is enabled. You can also call `decompress_parallel()` directly on `PbzxReader`.

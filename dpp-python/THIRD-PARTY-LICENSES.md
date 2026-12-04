@@ -1139,11 +1139,11 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [pyo3-ffi 0.29.3](https://github.com/pyo3/pyo3)
-- [pyo3-macros-backend 0.29.3](https://github.com/pyo3/pyo3)
-- [pyo3-macros 0.29.3](https://github.com/pyo3/pyo3)
-- [pyo3 0.29.3](https://github.com/pyo3/pyo3)
-- [pyo3 0.29.3](https://github.com/pyo3/pyo3)
+- [pyo3-ffi 0.30.1](https://github.com/pyo3/pyo3)
+- [pyo3-macros-backend 0.30.1](https://github.com/pyo3/pyo3)
+- [pyo3-macros 0.30.1](https://github.com/pyo3/pyo3)
+- [pyo3 0.30.1](https://github.com/pyo3/pyo3)
+- [pyo3 0.30.1](https://github.com/pyo3/pyo3)
 
 ```
 Copyright (c) 2023-present PyO3 Project and Contributors.  https://github.com/PyO3
@@ -1527,7 +1527,6 @@ Used by:
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [serde 1.0.229](https://github.com/serde-rs/serde)
 - [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.10](https://github.com/dtolnay/syn)
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
 - [thiserror 2.0.21](https://github.com/dtolnay/thiserror)

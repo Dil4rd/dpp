@@ -2,7 +2,7 @@ use pyo3::prelude::*;
 
 // ── Partition Info ──────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "PartitionInfo")]
+#[pyclass(frozen, name = "PartitionInfo")]
 #[derive(Clone)]
 pub struct PyPartitionInfo {
     #[pyo3(get)]
@@ -44,7 +44,7 @@ impl From<&dpp::udif::PartitionInfo> for PyPartitionInfo {
 
 // ── Directory Entry ─────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "DirEntry")]
+#[pyclass(frozen, name = "DirEntry")]
 #[derive(Clone)]
 pub struct PyDirEntry {
     #[pyo3(get)]
@@ -77,7 +77,7 @@ impl From<&dpp::FsDirEntry> for PyDirEntry {
 
 // ── File Stat ───────────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "FileStat")]
+#[pyclass(frozen, name = "FileStat")]
 #[derive(Clone)]
 pub struct PyFileStat {
     #[pyo3(get)]
@@ -142,7 +142,7 @@ impl From<&dpp::FsFileStat> for PyFileStat {
 
 // ── Extended Attribute ──────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "Xattr")]
+#[pyclass(frozen, name = "Xattr")]
 #[derive(Clone)]
 pub struct PyXattr {
     #[pyo3(get)]
@@ -172,7 +172,7 @@ impl From<&dpp::FsXattr> for PyXattr {
 
 // ── Volume Info ─────────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "VolumeInfo")]
+#[pyclass(frozen, name = "VolumeInfo")]
 #[derive(Clone)]
 pub struct PyVolumeInfo {
     #[pyo3(get)]
@@ -226,7 +226,7 @@ impl From<&dpp::FsVolumeInfo> for PyVolumeInfo {
 
 // ── Walk Entry ──────────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "WalkEntry")]
+#[pyclass(frozen, name = "WalkEntry")]
 #[derive(Clone)]
 pub struct PyWalkEntry {
     #[pyo3(get)]
@@ -262,7 +262,7 @@ impl From<&dpp::FsWalkEntry> for PyWalkEntry {
 
 // ── File Entry (CPIO) ───────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "FileEntry")]
+#[pyclass(frozen, name = "FileEntry")]
 #[derive(Clone)]
 pub struct PyFileEntry {
     #[pyo3(get)]
@@ -320,7 +320,7 @@ impl From<&dpp::pbzx::FileEntry> for PyFileEntry {
 
 // ── Compression Info ────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "CompressionInfo")]
+#[pyclass(frozen, name = "CompressionInfo")]
 #[derive(Clone)]
 pub struct PyCompressionInfo {
     #[pyo3(get)]
@@ -370,7 +370,7 @@ impl From<&dpp::udif::CompressionInfo> for PyCompressionInfo {
 
 // ── DMG Stats ───────────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "DmgStats")]
+#[pyclass(frozen, name = "DmgStats")]
 #[derive(Clone)]
 pub struct PyDmgStats {
     #[pyo3(get)]
@@ -421,7 +421,7 @@ impl From<&dpp::udif::DmgStats> for PyDmgStats {
 
 // ── XAR File ────────────────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "XarFile")]
+#[pyclass(frozen, name = "XarFile")]
 #[derive(Clone)]
 pub struct PyXarFile {
     #[pyo3(get)]
@@ -493,7 +493,7 @@ mod xar_file_tests {
 
 // ── Chunk Info (PBZX) ───────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "ChunkInfo")]
+#[pyclass(frozen, name = "ChunkInfo")]
 #[derive(Clone)]
 pub struct PyChunkInfo {
     #[pyo3(get)]
@@ -536,7 +536,7 @@ impl From<&dpp::pbzx::ChunkInfo> for PyChunkInfo {
 // ── Extract Stats ────────────────────────────────────────────────────────
 
 /// Statistics returned after extraction.
-#[pyclass(frozen, skip_from_py_object, name = "ExtractStats")]
+#[pyclass(frozen, name = "ExtractStats")]
 #[derive(Clone)]
 pub struct PyExtractStats {
     #[pyo3(get)]
@@ -594,7 +594,7 @@ impl From<dpp::xara::ExtractStats> for PyExtractStats {
 
 // ── Archive Stats (PBZX) ────────────────────────────────────────────────
 
-#[pyclass(frozen, skip_from_py_object, name = "ArchiveStats")]
+#[pyclass(frozen, name = "ArchiveStats")]
 #[derive(Clone)]
 pub struct PyArchiveStats {
     #[pyo3(get)]

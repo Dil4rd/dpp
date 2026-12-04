@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `LimitExceededError`; pass a higher limit, or `None` for trusted input.
   A Kernel Debug Kit's payload (4 GiB) needs `max_payload=6 << 30`.
 - Internal `dpp` pin follows its 0.7 bump.
+- Built with PyO3 0.30.
 
 ## [0.4.1] - 2026-10-06
 

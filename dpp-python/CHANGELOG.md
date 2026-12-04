@@ -11,13 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `LimitExceededError`, a `DppError` subclass for a read refused by a size
   limit rather than by a malformed image. Raised for the in-memory limits of
-  `xara`, `udif` and `apfs`.
+  `xara`, `udif`, `apfs` and `hfsplus`.
 
 ### Changed
 
 - Internal `dpp` pin follows its 0.7 bump.
-- HFS+ reads over the volume's in-memory limit (4 GiB by default) raise
-  `LimitExceededError`.
 
 ## [0.4.1] - 2026-10-06
 

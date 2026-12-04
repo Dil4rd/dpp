@@ -88,14 +88,14 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-dpp = "0.6"
+dpp = "0.7"
 ```
 
 For faster PBZX payload extraction with multi-threaded decompression:
 
 ```toml
 [dependencies]
-dpp = { version = "0.6", features = ["parallel"] }
+dpp = { version = "0.7", features = ["parallel"] }
 ```
 
 Open a DMG and list the root directory (auto-detects HFS+ or APFS):

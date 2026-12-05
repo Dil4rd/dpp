@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "dpp"
-version = "0.7.1"
+version = "0.7.2-dev"
 dependencies = [
  "apfs",
  "flate2",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "dpp-python"
-version = "0.5.1"
+version = "0.5.2-dev"
 dependencies = [
  "dpp",
  "pyo3",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "dpp-tool"
-version = "0.7.1"
+version = "0.7.2-dev"
 dependencies = [
  "apfs",
  "clap",

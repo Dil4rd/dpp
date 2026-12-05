@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- The `payload` commands read gzip-compressed and bare CPIO payloads, through
+  `dpp` 0.7.2. Extracting `SFProFontsPackage.pkg` from Apple's SF Pro image
+  failed before with `Invalid PBZX magic`.
+
 ## [0.7.1] - 2026-12-07
 
 ### Fixed

@@ -1358,9 +1358,9 @@ SOFTWARE.
 Used by:
 - [apfs 0.5.0](https://github.com/Dil4rd/dpp)
 - [cmpfs 0.1.1](https://github.com/Dil4rd/dpp)
-- [dpp 0.7.0](https://github.com/Dil4rd/dpp)
-- [dpp-python 0.5.0](https://crates.io/crates/dpp-python)
-- [hfsplus 0.5.0](https://github.com/Dil4rd/dpp)
+- [dpp 0.7.1-dev](https://github.com/Dil4rd/dpp)
+- [dpp-python 0.5.1-dev](https://crates.io/crates/dpp-python)
+- [hfsplus 0.5.1-dev](https://github.com/Dil4rd/dpp)
 - [pbzx 0.5.2](https://github.com/Dil4rd/dpp)
 - [udif 0.5.0](https://github.com/Dil4rd/dpp)
 - [xara 0.5.0](https://github.com/Dil4rd/dpp)

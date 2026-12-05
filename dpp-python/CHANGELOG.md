@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Payloads compressed with gzip, or stored as bare CPIO, now open, through
+  `dpp` 0.8.0. Only PBZX payloads did before.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

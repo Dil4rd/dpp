@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `open_payload` and `open_payload_streaming` read gzip-compressed and bare
+  CPIO payloads as well as PBZX. Older packages, Apple's SF Pro font installer
+  among them, ship gzip payloads, which failed with `Invalid PBZX magic`.
+  Gzip declares no usable uncompressed size, so the payload limit is enforced
+  while decoding; a refused payload reports `limit + 1` as its size.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added

@@ -1,7 +1,7 @@
 //! Opening a component payload (PBZX- or gzip-compressed CPIO) under a size
 //! limit.
 
-use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::{DppError, Result};
@@ -75,9 +75,12 @@ fn sniff<R: Read + Seek>(reader: &mut R) -> Result<Encoding> {
 }
 
 /// A reader yielding the CPIO archive of a gzip or bare-CPIO payload.
-fn cpio_stream<'a, R: Read + 'a>(encoding: Encoding, reader: R) -> Box<dyn Read + 'a> {
+///
+/// Takes a buffered reader so the gzip decoder reads from its buffer rather
+/// than adding one of its own.
+fn cpio_stream<'a, R: BufRead + 'a>(encoding: Encoding, reader: R) -> Box<dyn Read + 'a> {
     match encoding {
-        Encoding::Gzip => Box::new(flate2::read::MultiGzDecoder::new(reader)),
+        Encoding::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(reader)),
         Encoding::Cpio | Encoding::Pbzx => Box::new(reader),
     }
 }
@@ -122,7 +125,7 @@ pub fn open_payload<R: Read + Seek>(
 }
 
 /// Decode a PBZX, gzip or bare CPIO payload into memory under `limit`.
-fn payload_archive<R: Read + Seek>(mut reader: R, limit: Option<u64>) -> Result<pbzx::Archive> {
+fn payload_archive<R: BufRead + Seek>(mut reader: R, limit: Option<u64>) -> Result<pbzx::Archive> {
     match sniff(&mut reader)? {
         Encoding::Pbzx => pbzx_archive(reader, limit),
         encoding => {

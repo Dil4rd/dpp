@@ -116,6 +116,12 @@ fn copy_limited<R: Read, W: Write>(
 /// under the package's file limit, and the decompressed size under `limit`
 /// (normally [`crate::Limits::payload`]). For payloads too large to hold, use
 /// [`open_payload_streaming`].
+///
+/// How early a payload over `limit` is refused depends on its encoding. A PBZX
+/// payload declares its size, so it is refused from its chunk headers before
+/// any of it is decoded. A gzip payload declares no usable size: decoding stops
+/// once it passes `limit`, and the error reports `limit + 1`. A bare CPIO
+/// payload is refused by its length.
 pub fn open_payload<R: Read + Seek>(
     pkg: &mut xara::PkgReader<R>,
     component: &str,
@@ -188,7 +194,12 @@ fn payload_archive(data: Vec<u8>, limit: Option<u64>) -> Result<pbzx::Archive> {
 /// there, holding none of it in memory.
 ///
 /// `max_output` (normally [`crate::Limits::output`]) bounds what is written
-/// to disk; a payload declaring more is refused before decompression.
+/// to disk. A PBZX payload declaring more is refused from its chunk headers
+/// before anything is written. A gzip payload declares no usable size, so it is
+/// refused once decoding passes the limit, after up to `max_output` bytes have
+/// been written to a temporary file (removed on return); keep the limit low
+/// when reading untrusted packages. A bare CPIO payload is refused by its
+/// length.
 pub fn open_payload_streaming<R: Read + Seek>(
     pkg: &mut xara::PkgReader<R>,
     component: &str,

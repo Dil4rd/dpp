@@ -125,9 +125,10 @@ impl PyPkgReader {
 
     /// Extract the payload for a component, returning an Archive for reading files.
     ///
-    /// The payload is decompressed into memory, so one larger than the
-    /// pipeline's ``max_payload`` raises ``LimitExceededError`` before any of
-    /// it is decompressed.
+    /// The payload is decompressed into memory. One larger than the pipeline's
+    /// ``max_payload`` raises ``LimitExceededError``: for a PBZX payload
+    /// before any of it is decompressed, for a gzip payload once decoding
+    /// passes the limit.
     fn payload(&mut self, py: Python<'_>, component: &str) -> PyResult<PyArchive> {
         let component = component.to_string();
         let limit = self.payload_limit;

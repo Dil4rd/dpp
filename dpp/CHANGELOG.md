@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Gzip declares no usable uncompressed size, so the payload limit is enforced
   while decoding; a refused gzip payload reports `limit + 1` as its size. A
   bare CPIO payload is read as it is, in memory and when streaming, without
-  an extra copy.
+  an extra copy. Damaged gzip is reported as a PBZX `Decompression` error
+  (`DecompressionError` in Python), not as an I/O error.
 
 ## [0.7.1] - 2026-12-07
 

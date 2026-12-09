@@ -5,26 +5,41 @@ use udif::PartitionType;
 // Synthetic test fixture builder (no external files needed)
 // ---------------------------------------------------------------------------
 
-/// Build a complete DMG containing an HFSX partition with a hello.txt and
-/// a valid .pkg (XAR → PBZX → CPIO) file. Returns the raw DMG bytes.
-fn build_test_dmg() -> Vec<u8> {
-    // --- Layer 1: CPIO archive with a test file ---
+/// The CPIO archive every synthetic payload holds: `usr/hello.txt`.
+fn test_cpio() -> Vec<u8> {
     let mut cpio = pbzx::writer::CpioBuilder::new();
     cpio.add_directory("usr", 0o755);
     cpio.add_file("usr/hello.txt", b"Hello from CPIO!\n", 0o644);
-    let cpio_data = cpio.finish();
+    cpio.finish()
+}
 
-    // --- Layer 2: PBZX wrapping the CPIO ---
-    let pbzx_data = {
-        let mut writer = pbzx::PbzxWriter::new(Vec::new())
-            .chunk_size(64 * 1024)
-            .compression_level(0); // no compression for speed
-        writer.write_cpio(&cpio_data).unwrap();
-        writer.finish().unwrap()
-    };
+/// `cpio` wrapped in PBZX.
+fn pbzx_payload(cpio: &[u8]) -> Vec<u8> {
+    let mut writer = pbzx::PbzxWriter::new(Vec::new())
+        .chunk_size(64 * 1024)
+        .compression_level(0); // no compression for speed
+    writer.write_cpio(cpio).unwrap();
+    writer.finish().unwrap()
+}
 
-    // --- Layer 3: XAR/PKG archive containing the PBZX as "Payload" ---
-    let pkg_data = build_xar_pkg(&pbzx_data);
+/// `cpio` gzip-compressed, as older packages ship it.
+fn gzip_payload(cpio: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(cpio).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Build a complete DMG containing an HFSX partition with a hello.txt and
+/// a valid .pkg (XAR → PBZX → CPIO) file. Returns the raw DMG bytes.
+fn build_test_dmg() -> Vec<u8> {
+    build_test_dmg_with_payload(&pbzx_payload(&test_cpio()))
+}
+
+/// Like [`build_test_dmg`], with `payload` as the package's `Payload`.
+fn build_test_dmg_with_payload(payload: &[u8]) -> Vec<u8> {
+    // --- XAR/PKG archive containing the payload as "Payload" ---
+    let pkg_data = build_xar_pkg(payload);
 
     // --- Layer 4: HFS+ image with hello.txt + test.pkg ---
     let hfs_image = {
@@ -97,10 +112,13 @@ fn build_xar_pkg(payload: &[u8]) -> Vec<u8> {
 
 /// Write the test DMG to a temp file and return the handle (keeps file alive).
 fn write_test_dmg_to_file() -> tempfile::NamedTempFile {
+    write_dmg_to_file(&build_test_dmg())
+}
+
+fn write_dmg_to_file(data: &[u8]) -> tempfile::NamedTempFile {
     use std::io::Write;
-    let data = build_test_dmg();
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
-    tmp.write_all(&data).unwrap();
+    tmp.write_all(data).unwrap();
     tmp
 }
 
@@ -538,6 +556,76 @@ fn test_limits_payload_in_memory_and_streaming() {
     assert!(names.iter().any(|n| n.ends_with("hello.txt")), "{names:?}");
 }
 
+/// Every payload encoding reads the same, in memory and streamed, through a
+/// real package inside a DMG.
+#[test]
+fn test_payload_encodings_through_the_pipeline() {
+    let cpio = test_cpio();
+    let payloads = [
+        ("pbzx", pbzx_payload(&cpio)),
+        ("gzip", gzip_payload(&cpio)),
+        ("bare cpio", cpio.clone()),
+    ];
+    for (name, payload) in payloads {
+        let tmp = write_dmg_to_file(&build_test_dmg_with_payload(&payload));
+        let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+        let mut fs = pipeline.open_filesystem().unwrap();
+        let mut pkg = fs.open_pkg_streaming("/test.pkg").unwrap();
+
+        let archive = fs.open_payload(&mut pkg, "").unwrap();
+        assert_eq!(archive.cpio_data(), &cpio[..], "{name}: in memory");
+        assert_eq!(
+            archive.extract_file("usr/hello.txt").unwrap(),
+            b"Hello from CPIO!\n",
+            "{name}: in memory"
+        );
+
+        let mut streamed = fs.open_payload_streaming(&mut pkg, "").unwrap();
+        assert_eq!(
+            streamed.decompressed_size(),
+            cpio.len() as u64,
+            "{name}: streamed"
+        );
+        assert_eq!(
+            streamed.extract_file("usr/hello.txt").unwrap(),
+            b"Hello from CPIO!\n",
+            "{name}: streamed"
+        );
+    }
+}
+
+/// The payload and output limits hold for every encoding. Gzip declares no
+/// size, so it is refused part-way and reports `limit + 1`; the others report
+/// what they declare or measure.
+#[test]
+fn test_payload_limits_for_every_encoding() {
+    let cpio = test_cpio();
+    let size = cpio.len() as u64;
+    let limit = 16;
+    assert!(size > limit);
+    let expected = [
+        ("pbzx", pbzx_payload(&cpio), size),
+        ("gzip", gzip_payload(&cpio), limit + 1),
+        ("bare cpio", cpio.clone(), size),
+    ];
+    for (name, payload, reported) in expected {
+        let tmp = write_dmg_to_file(&build_test_dmg_with_payload(&payload));
+        let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+        let mut fs = pipeline.open_filesystem().unwrap();
+        let mut pkg = fs.open_pkg_streaming("/test.pkg").unwrap();
+
+        let Err(err) = dpp::open_payload(&mut pkg, "", Some(limit)) else {
+            panic!("{name}: a payload over the limit must be refused in memory");
+        };
+        assert_eq!(err.limit_exceeded(), Some((reported, limit)), "{name}");
+
+        let Err(err) = dpp::open_payload_streaming(&mut pkg, "", Some(limit)) else {
+            panic!("{name}: a payload over the output limit must be refused streaming");
+        };
+        assert_eq!(err.limit_exceeded(), Some((reported, limit)), "{name}");
+    }
+}
+
 #[test]
 fn test_open_pkg_with_mode_both_sources() {
     let tmp = write_test_dmg_to_file();
@@ -601,4 +689,77 @@ fn test_limits_kdk_payload() {
     let archive =
         dpp::pipeline::extract_pkg_payload_with_limits(path, pkg_path, &component, limits).unwrap();
     assert_eq!(archive.list().unwrap().len(), streamed_entries);
+}
+
+/// Requires ../tests/SF-Pro.dmg, Apple's SF Pro fonts image
+/// (https://devimages-cdn.apple.com/design/resources/download/SF-Pro.dmg).
+/// Its package carries a gzip-compressed CPIO payload, not PBZX, which failed
+/// with "Invalid PBZX magic" before gzip was supported.
+///
+/// The image tested was 220,271,104 bytes, sha256 0ad8ad17...ad6ed (Apple
+/// last modified it on 2026-12-03). Its payload decodes to 49 entries, 47 of
+/// them files, 324,991,020 bytes of file data in all, under `Library/Fonts`.
+/// The assertions are loose enough to survive Apple replacing the fonts.
+#[test]
+#[ignore]
+fn test_sf_pro_gzip_payload() {
+    let path = "../tests/SF-Pro.dmg";
+    let pkg_path = "/SFProFonts.pkg";
+    let component = "SFProFontsPackage.pkg";
+
+    let mut pipeline = dpp::DmgPipeline::open(path).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    let mut pkg = fs.open_pkg_streaming(pkg_path).unwrap();
+    assert!(pkg.components().iter().any(|c| c == component));
+
+    // The point of the fixture: a payload that is gzip, not PBZX. If Apple
+    // switches the format, this stops covering gzip and should be replaced.
+    assert_eq!(
+        &pkg.payload(component).unwrap()[..2],
+        &[0x1f, 0x8b],
+        "SF Pro's payload is no longer gzip"
+    );
+
+    let files_of = |entries: Vec<pbzx::FileEntry>| -> Vec<(String, u64)> {
+        entries
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| (e.path, e.size))
+            .collect()
+    };
+
+    // Streaming.
+    let mut streamed = fs.open_payload_streaming(&mut pkg, component).unwrap();
+    let cpio_size = streamed.decompressed_size();
+    let streamed_files = files_of(streamed.list().unwrap());
+    drop(streamed);
+    assert!(streamed_files.len() >= 40, "{}", streamed_files.len());
+    assert!(
+        streamed_files
+            .iter()
+            .all(|(path, _)| path.trim_start_matches("./").starts_with("Library/Fonts/")),
+        "{streamed_files:?}"
+    );
+
+    // In memory, under the default limit: the same entries.
+    let archive = fs.open_payload(&mut pkg, component).unwrap();
+    assert_eq!(archive.cpio_data().len() as u64, cpio_size);
+    assert_eq!(files_of(archive.list().unwrap()), streamed_files);
+    drop(archive);
+
+    // The limit is exact on real data: one byte under is refused, the exact
+    // size is accepted.
+    let open_with = |limit: u64| {
+        let limits = dpp::Limits::default().with_payload(Some(limit));
+        let mut pipeline = dpp::DmgPipeline::open_with_limits(path, limits).unwrap();
+        let mut fs = pipeline.open_filesystem().unwrap();
+        let mut pkg = fs.open_pkg_streaming(pkg_path).unwrap();
+        fs.open_payload(&mut pkg, component)
+            .map(|a| a.cpio_data().len())
+    };
+    let Err(err) = open_with(cpio_size - 1) else {
+        panic!("a limit one byte under the payload must refuse it");
+    };
+    assert_eq!(err.limit_exceeded(), Some((cpio_size, cpio_size - 1)));
+    assert_eq!(open_with(cpio_size).unwrap() as u64, cpio_size);
 }

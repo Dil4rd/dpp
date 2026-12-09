@@ -544,5 +544,66 @@ mod tests {
         );
     }
 
+    /// The limit counts every gzip member together, so splitting a payload
+    /// into small members does not get it past the cap.
+    #[test]
+    fn gzip_members_count_together_against_the_limit() {
+        let mut two_members = gzip_of(&[1u8; 1000]);
+        two_members.extend_from_slice(&gzip_of(&[2u8; 1000]));
+
+        let Err(err) = payload_archive(two_members.clone(), Some(1999)) else {
+            panic!("two 1000-byte members must not fit a 1999-byte limit");
+        };
+        assert_eq!(err.limit_exceeded(), Some((2000, 1999)));
+
+        let archive = payload_archive(two_members, Some(2000)).unwrap();
+        assert_eq!(archive.cpio_data().len(), 2000);
+    }
+
+    /// A stream that expands a thousandfold stops at the limit instead of
+    /// being inflated.
+    #[test]
+    fn gzip_bomb_stops_at_the_limit() {
+        let bomb = gzip_of(&vec![0u8; 16 << 20]);
+        assert!(bomb.len() < 64 * 1024, "the bomb should compress well");
+        let limit = 1 << 20;
+        let Err(err) = payload_archive(bomb.clone(), Some(limit)) else {
+            panic!("a 16 MiB payload must not fit a 1 MiB limit");
+        };
+        assert_eq!(err.limit_exceeded(), Some((limit + 1, limit)));
+
+        let Err(err) = streamed_payload(tempfile_with(&bomb), Some(limit)) else {
+            panic!("a 16 MiB payload must not fit a 1 MiB output limit");
+        };
+        assert_eq!(err.limit_exceeded(), Some((limit + 1, limit)));
+    }
+
+    /// Damaged gzip is an error, not a panic or a short archive.
+    #[test]
+    fn malformed_gzip_is_an_error() {
+        let gz = gzip_of(&sample_cpio(64 * 1024));
+        let truncated = gz[..gz.len() / 2].to_vec();
+        for bad in [truncated, vec![0x1f, 0x8b], vec![0x1f, 0x8b, 8, 0, 0, 0]] {
+            let Err(err) = payload_archive(bad.clone(), None) else {
+                panic!("malformed gzip must be refused in memory");
+            };
+            assert!(err.limit_exceeded().is_none(), "{err:?}");
+            assert!(streamed_payload(tempfile_with(&bad), None).is_err());
+        }
+    }
+
+    #[test]
+    fn gzip_payload_streams_exactly_at_the_output_limit() {
+        let cpio = sample_cpio(1000);
+        let limit = cpio.len() as u64;
+        let streamed = streamed_payload(tempfile_with(&gzip_of(&cpio)), Some(limit)).unwrap();
+        assert_eq!(streamed.decompressed_size(), limit);
+
+        let Err(err) = streamed_payload(tempfile_with(&gzip_of(&cpio)), Some(limit - 1)) else {
+            panic!("one byte over the output limit must be refused");
+        };
+        assert_eq!(err.limit_exceeded(), Some((limit, limit - 1)));
+    }
+
     const DEFAULT: u64 = crate::DEFAULT_MAX_PAYLOAD;
 }

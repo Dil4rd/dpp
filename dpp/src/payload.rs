@@ -121,17 +121,65 @@ pub fn open_payload<R: Read + Seek>(
     component: &str,
     limit: Option<u64>,
 ) -> Result<pbzx::Archive> {
-    payload_archive(Cursor::new(pkg.payload(component)?), limit)
+    payload_archive(pkg.payload(component)?, limit)
+}
+
+/// The most a deflate stream can expand, about 1032 to 1.
+const MAX_GZIP_RATIO: u64 = 1032;
+
+/// How much to reserve before decoding a gzip payload.
+///
+/// The trailer's `ISIZE` is the decoded length modulo 2^32, written by
+/// whoever made the file, so it is only a hint: it is held to what the
+/// compressed length could possibly expand to, and to `limit`. A wrong hint
+/// costs a reallocation, never more than the limit allows.
+fn gzip_capacity_hint(data: &[u8], limit: Option<u64>) -> u64 {
+    // A gzip member is at least a 10-byte header and an 8-byte trailer.
+    if data.len() < 18 {
+        return 0;
+    }
+    let Some(tail) = data.last_chunk::<4>() else {
+        return 0;
+    };
+    let declared = u64::from(u32::from_le_bytes(*tail));
+    let possible = (data.len() as u64).saturating_mul(MAX_GZIP_RATIO);
+    let hint = declared.min(possible);
+    limit.map_or(hint, |limit| hint.min(limit))
 }
 
 /// Decode a PBZX, gzip or bare CPIO payload into memory under `limit`.
-fn payload_archive<R: BufRead + Seek>(mut reader: R, limit: Option<u64>) -> Result<pbzx::Archive> {
-    match sniff(&mut reader)? {
-        Encoding::Pbzx => pbzx_archive(reader, limit),
-        encoding => {
+///
+/// Takes the payload by value so a bare CPIO one is adopted as it is, and a
+/// gzip one is dropped as soon as it has been decoded.
+fn payload_archive(data: Vec<u8>, limit: Option<u64>) -> Result<pbzx::Archive> {
+    match sniff(&mut Cursor::new(&data[..]))? {
+        Encoding::Pbzx => pbzx_archive(Cursor::new(data), limit),
+        Encoding::Cpio => {
+            let size = data.len() as u64;
+            if let Some(limit) = limit
+                && size > limit
+            {
+                return Err(DppError::LimitExceeded {
+                    what: "payload",
+                    size,
+                    limit,
+                });
+            }
+            Ok(pbzx::Archive::from_cpio_vec(data)?)
+        }
+        Encoding::Gzip => {
             let mut cpio = Vec::new();
-            copy_limited(cpio_stream(encoding, reader), &mut cpio, limit, "payload")?;
-            Ok(pbzx::Archive::from_cpio(&cpio)?)
+            // Only a hint: if the reservation fails the Vec grows as it fills.
+            let hint = usize::try_from(gzip_capacity_hint(&data, limit)).unwrap_or(0);
+            let _ = cpio.try_reserve_exact(hint);
+            copy_limited(
+                cpio_stream(Encoding::Gzip, &data[..]),
+                &mut cpio,
+                limit,
+                "payload",
+            )?;
+            drop(data);
+            Ok(pbzx::Archive::from_cpio_vec(cpio)?)
         }
     }
 }
@@ -157,12 +205,30 @@ pub fn open_payload_streaming<R: Read + Seek>(
 }
 
 /// Decode a PBZX, gzip or bare CPIO payload into a temporary file under
-/// `max_output`.
-fn streamed_payload<R: BufRead + Seek>(
-    mut compressed: R,
+/// `max_output`. A bare CPIO payload is already plain CPIO, so its file is
+/// read as it is instead of being copied to a second one.
+fn streamed_payload(
+    mut compressed: BufReader<std::fs::File>,
     max_output: Option<u64>,
 ) -> Result<StreamedPayload> {
     let encoding = sniff(&mut compressed)?;
+    if encoding == Encoding::Cpio {
+        let size = compressed.seek(SeekFrom::End(0))?;
+        if let Some(limit) = max_output
+            && size > limit
+        {
+            return Err(DppError::LimitExceeded {
+                what: "payload output",
+                size,
+                limit,
+            });
+        }
+        compressed.seek(SeekFrom::Start(0))?;
+        return Ok(StreamedPayload {
+            cpio: pbzx::CpioReader::new(compressed),
+            size,
+        });
+    }
     if encoding == Encoding::Pbzx {
         check_declared_size(&mut compressed, max_output, "payload output")?;
     }
@@ -318,7 +384,7 @@ mod tests {
     #[test]
     fn gzip_payload_decodes() {
         let cpio = sample_cpio(4096);
-        let archive = payload_archive(Cursor::new(gzip_of(&cpio)), Some(1 << 20)).unwrap();
+        let archive = payload_archive(gzip_of(&cpio), Some(1 << 20)).unwrap();
         assert_eq!(archive.cpio_data(), &cpio[..]);
         assert_eq!(archive.extract_file("blob").unwrap(), vec![7u8; 4096]);
     }
@@ -326,14 +392,14 @@ mod tests {
     #[test]
     fn bare_cpio_payload_decodes() {
         let cpio = sample_cpio(4096);
-        let archive = payload_archive(Cursor::new(cpio.clone()), None).unwrap();
+        let archive = payload_archive(cpio.clone(), None).unwrap();
         assert_eq!(archive.cpio_data(), &cpio[..]);
     }
 
     #[test]
     fn pbzx_payload_still_decodes() {
         let cpio = sample_cpio(4096);
-        let archive = payload_archive(Cursor::new(pbzx_of(&cpio)), None).unwrap();
+        let archive = payload_archive(pbzx_of(&cpio), None).unwrap();
         assert_eq!(archive.cpio_data(), &cpio[..]);
     }
 
@@ -341,7 +407,7 @@ mod tests {
     #[test]
     fn gzip_payload_over_the_limit_is_refused() {
         let cpio = sample_cpio(64 * 1024);
-        let Err(err) = payload_archive(Cursor::new(gzip_of(&cpio)), Some(1024)) else {
+        let Err(err) = payload_archive(gzip_of(&cpio), Some(1024)) else {
             panic!("a gzip payload over the limit must be refused");
         };
         assert_eq!(err.limit_exceeded(), Some((1025, 1024)));
@@ -351,12 +417,21 @@ mod tests {
     fn gzip_payload_exactly_at_the_limit_decodes() {
         let cpio = sample_cpio(1000);
         let limit = cpio.len() as u64;
-        assert!(payload_archive(Cursor::new(gzip_of(&cpio)), Some(limit)).is_ok());
+        assert!(payload_archive(gzip_of(&cpio), Some(limit)).is_ok());
+    }
+
+    /// A temporary file holding `bytes`, rewound, as `open_payload_streaming`
+    /// hands to `streamed_payload`.
+    fn tempfile_with(bytes: &[u8]) -> BufReader<std::fs::File> {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        BufReader::new(file)
     }
 
     /// Stream `payload` to a temporary file and check it holds `cpio`.
     fn assert_streams(payload: Vec<u8>, cpio: &[u8]) {
-        let mut streamed = streamed_payload(Cursor::new(payload), Some(1 << 20)).unwrap();
+        let mut streamed = streamed_payload(tempfile_with(&payload), Some(1 << 20)).unwrap();
         assert_eq!(streamed.decompressed_size(), cpio.len() as u64);
         assert_eq!(streamed.extract_file("blob").unwrap(), vec![7u8; 4096]);
     }
@@ -382,7 +457,7 @@ mod tests {
     #[test]
     fn gzip_payload_over_the_output_limit_is_refused_while_streaming() {
         let cpio = sample_cpio(64 * 1024);
-        let Err(err) = streamed_payload(Cursor::new(gzip_of(&cpio)), Some(1024)) else {
+        let Err(err) = streamed_payload(tempfile_with(&gzip_of(&cpio)), Some(1024)) else {
             panic!("a gzip payload over the output limit must be refused");
         };
         assert_eq!(err.limit_exceeded(), Some((1025, 1024)));
@@ -391,13 +466,70 @@ mod tests {
     #[test]
     fn pbzx_payload_over_the_output_limit_is_refused_while_streaming() {
         let cpio = sample_cpio(64 * 1024);
-        let Err(err) = streamed_payload(Cursor::new(pbzx_of(&cpio)), Some(1024)) else {
+        let Err(err) = streamed_payload(tempfile_with(&pbzx_of(&cpio)), Some(1024)) else {
             panic!("a PBZX payload over the output limit must be refused");
         };
         assert_eq!(
             err.limit_exceeded(),
             Some((cpio.len() as u64, 1024)),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn gzip_capacity_hint_follows_the_trailer_within_bounds() {
+        let cpio = sample_cpio(64 * 1024);
+        let gz = gzip_of(&cpio);
+        // An honest trailer is used as it is.
+        assert_eq!(gzip_capacity_hint(&gz, None), cpio.len() as u64);
+        // The limit caps it.
+        assert_eq!(gzip_capacity_hint(&gz, Some(1000)), 1000);
+        // A trailer claiming 4 GiB of output for a tiny file is held to what
+        // the compressed length could expand to.
+        let mut lying = gzip_of(b"tiny");
+        let at = lying.len() - 4;
+        lying[at..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            gzip_capacity_hint(&lying, None),
+            lying.len() as u64 * MAX_GZIP_RATIO
+        );
+        // Too short to be a gzip member: no hint.
+        assert_eq!(gzip_capacity_hint(&[0x1f, 0x8b, 8], None), 0);
+        assert_eq!(gzip_capacity_hint(&[], None), 0);
+    }
+
+    /// A bare CPIO payload is adopted, not copied.
+    #[test]
+    fn bare_cpio_payload_is_not_copied() {
+        let cpio = sample_cpio(4096);
+        let ptr = cpio.as_ptr();
+        let archive = payload_archive(cpio, None).unwrap();
+        assert_eq!(archive.cpio_data().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn bare_cpio_payload_over_the_limit_reports_its_size() {
+        let cpio = sample_cpio(64 * 1024);
+        let size = cpio.len() as u64;
+        let Err(err) = payload_archive(cpio, Some(1024)) else {
+            panic!("a bare CPIO payload over the limit must be refused");
+        };
+        assert_eq!(err.limit_exceeded(), Some((size, 1024)));
+    }
+
+    #[test]
+    fn bare_cpio_payload_streams_under_the_output_limit() {
+        let cpio = sample_cpio(4096);
+        let mut streamed = streamed_payload(tempfile_with(&cpio), Some(cpio.len() as u64)).unwrap();
+        assert_eq!(streamed.decompressed_size(), cpio.len() as u64);
+        assert_eq!(streamed.extract_file("blob").unwrap(), vec![7u8; 4096]);
+
+        let Err(err) = streamed_payload(tempfile_with(&cpio), Some(cpio.len() as u64 - 1)) else {
+            panic!("a bare CPIO payload one byte over the output limit must be refused");
+        };
+        assert_eq!(
+            err.limit_exceeded(),
+            Some((cpio.len() as u64, cpio.len() as u64 - 1))
         );
     }
 

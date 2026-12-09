@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `Archive::from_cpio_vec` builds an archive from a `Vec` of CPIO data without
+  the copy `from_cpio` makes, for a caller that already owns the buffer.
+
 ## [0.5.2] - 2026-12-04
 
 ### Fixed

@@ -183,6 +183,14 @@ impl Archive {
         })
     }
 
+    /// Create an Archive from raw CPIO data, taking ownership of the buffer.
+    ///
+    /// The same as [`Archive::from_cpio`] without the copy, for a caller that
+    /// already holds the decompressed bytes in a `Vec`.
+    pub fn from_cpio_vec(data: Vec<u8>) -> Result<Self> {
+        Ok(Self { cpio_data: data })
+    }
+
     /// Create an Archive from a reader containing PBZX data.
     ///
     /// When the `parallel` feature is enabled, XZ chunks are decompressed
@@ -339,6 +347,20 @@ pub fn stats<P: AsRef<Path>>(path: P) -> Result<ArchiveStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `from_cpio_vec` adopts the buffer: the same allocation backs the
+    /// archive, where `from_cpio` copies it.
+    #[test]
+    fn from_cpio_vec_keeps_the_buffer() {
+        let data = vec![7u8; 1024];
+        let copied = Archive::from_cpio(&data).unwrap();
+        assert_ne!(copied.cpio_data().as_ptr(), data.as_ptr());
+
+        let ptr = data.as_ptr();
+        let adopted = Archive::from_cpio_vec(data).unwrap();
+        assert_eq!(adopted.cpio_data().as_ptr(), ptr);
+        assert_eq!(adopted.cpio_data(), copied.cpio_data());
+    }
 
     /// A length far larger than the input must fail promptly, not try to
     /// allocate that many bytes up front. If the bound were missing this test

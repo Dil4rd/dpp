@@ -74,13 +74,57 @@ fn sniff<R: Read + Seek>(reader: &mut R) -> Result<Encoding> {
     })
 }
 
+/// An error from decoding gzip, as opposed to one from writing the output.
+///
+/// `io::copy` returns both kinds as `io::Error`; the decoder's is wrapped in
+/// this so [`classify`] can tell damaged input from a failing disk.
+#[derive(Debug)]
+struct CorruptGzip(String);
+
+impl std::fmt::Display for CorruptGzip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CorruptGzip {}
+
+/// A gzip decoder whose "the data is damaged" errors are marked as such.
+struct GzipReader<R>(flate2::bufread::MultiGzDecoder<R>);
+
+impl<R: BufRead> Read for GzipReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+        self.0.read(buf).map_err(|e| match e.kind() {
+            InvalidInput | InvalidData | UnexpectedEof => {
+                std::io::Error::new(e.kind(), CorruptGzip(e.to_string()))
+            }
+            _ => e,
+        })
+    }
+}
+
+/// An error from copying a payload: damaged gzip is a decompression error,
+/// like the PBZX path's, and anything else stays an I/O error.
+fn classify(err: std::io::Error) -> DppError {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<CorruptGzip>())
+    {
+        Some(CorruptGzip(message)) => DppError::Pbzx(pbzx::PbzxError::Decompression(format!(
+            "corrupt gzip payload: {message}"
+        ))),
+        None => DppError::Io(err),
+    }
+}
+
 /// A reader yielding the CPIO archive of a gzip or bare-CPIO payload.
 ///
 /// Takes a buffered reader so the gzip decoder reads from its buffer rather
 /// than adding one of its own.
 fn cpio_stream<'a, R: BufRead + 'a>(encoding: Encoding, reader: R) -> Box<dyn Read + 'a> {
     match encoding {
-        Encoding::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(reader)),
+        Encoding::Gzip => Box::new(GzipReader(flate2::bufread::MultiGzDecoder::new(reader))),
         Encoding::Cpio | Encoding::Pbzx => Box::new(reader),
     }
 }
@@ -97,9 +141,9 @@ fn copy_limited<R: Read, W: Write>(
     what: &'static str,
 ) -> Result<u64> {
     let Some(limit) = limit else {
-        return Ok(std::io::copy(&mut reader, writer)?);
+        return std::io::copy(&mut reader, writer).map_err(classify);
     };
-    let n = std::io::copy(&mut reader.take(limit.saturating_add(1)), writer)?;
+    let n = std::io::copy(&mut reader.take(limit.saturating_add(1)), writer).map_err(classify)?;
     if n > limit {
         return Err(DppError::LimitExceeded {
             what,
@@ -578,18 +622,41 @@ mod tests {
         assert_eq!(err.limit_exceeded(), Some((limit + 1, limit)));
     }
 
-    /// Damaged gzip is an error, not a panic or a short archive.
+    /// Damaged gzip is a decompression error, as for PBZX, not a panic, a
+    /// short archive or an I/O error.
     #[test]
-    fn malformed_gzip_is_an_error() {
+    fn malformed_gzip_is_a_decompression_error() {
         let gz = gzip_of(&sample_cpio(64 * 1024));
         let truncated = gz[..gz.len() / 2].to_vec();
-        for bad in [truncated, vec![0x1f, 0x8b], vec![0x1f, 0x8b, 8, 0, 0, 0]] {
+        let mut bad_method = vec![0x1f, 0x8b, 9, 0, 0, 0, 0, 0, 0, 0];
+        bad_method.extend_from_slice(&[0u8; 16]);
+        for bad in [
+            truncated,
+            vec![0x1f, 0x8b],
+            vec![0x1f, 0x8b, 8, 0, 0, 0],
+            bad_method,
+        ] {
+            let decompression =
+                |err: &DppError| matches!(err, DppError::Pbzx(pbzx::PbzxError::Decompression(_)));
             let Err(err) = payload_archive(bad.clone(), None) else {
                 panic!("malformed gzip must be refused in memory");
             };
-            assert!(err.limit_exceeded().is_none(), "{err:?}");
-            assert!(streamed_payload(tempfile_with(&bad), None).is_err());
+            assert!(decompression(&err), "{err:?}");
+            let Err(err) = streamed_payload(tempfile_with(&bad), None) else {
+                panic!("malformed gzip must be refused streaming");
+            };
+            assert!(decompression(&err), "{err:?}");
         }
+    }
+
+    /// Only decoder errors are reclassified: a failing write stays an I/O
+    /// error, as does anything else the reader reports.
+    #[test]
+    fn other_io_errors_stay_io_errors() {
+        let disk = std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full");
+        assert!(matches!(classify(disk), DppError::Io(_)));
+        let invalid_data = std::io::Error::new(std::io::ErrorKind::InvalidData, "not gzip's");
+        assert!(matches!(classify(invalid_data), DppError::Io(_)));
     }
 
     #[test]

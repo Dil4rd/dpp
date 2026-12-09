@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   CPIO payloads as well as PBZX. Older packages, Apple's SF Pro font installer
   among them, ship gzip payloads, which failed with `Invalid PBZX magic`.
   Gzip declares no usable uncompressed size, so the payload limit is enforced
-  while decoding; a refused payload reports `limit + 1` as its size.
+  while decoding; a refused gzip payload reports `limit + 1` as its size. A
+  bare CPIO payload is read as it is, in memory and when streaming, without
+  an extra copy.
 
 ## [0.7.1] - 2026-12-07
 

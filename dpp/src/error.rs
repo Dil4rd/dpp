@@ -44,6 +44,9 @@ pub enum DppError {
     LimitExceeded {
         /// What was refused, e.g. `"payload"`.
         what: &'static str,
+        /// What was found. A PBZX payload declares its size, so this is the
+        /// declared total. A gzip payload declares none, so decoding stops one
+        /// byte past the limit and this is `limit + 1`.
         size: u64,
         limit: u64,
     },

@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `payload` commands read gzip-compressed and bare CPIO payloads, through
   `dpp` 0.7.2. Extracting `SFProFontsPackage.pkg` from Apple's SF Pro image
   failed before with `Invalid PBZX magic`.
+- `bench` times gzip and bare CPIO payloads too, reporting read and decode
+  together. It skipped the payload stage for anything but PBZX.
 
 ## [0.7.1] - 2026-12-07
 

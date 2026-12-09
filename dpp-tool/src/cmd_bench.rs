@@ -98,6 +98,7 @@ pub(crate) fn run(
             // Stage 4: PKG discovery
             let mut pkg_time = None;
             let mut pbzx_total_time = None;
+            let mut payload_label = "PBZX payload";
             let pkg_files: Vec<_> = entries
                 .iter()
                 .filter(|e| e.entry.kind == dpp::FsEntryKind::File && e.path.ends_with(".pkg"))
@@ -126,7 +127,7 @@ pub(crate) fn run(
                 // Stage 5: PBZX payload
                 let components = pkg.components();
                 if !components.is_empty() {
-                    section("Stage 5: PBZX Payload (XZ decompress + CPIO parse)");
+                    section("Stage 5: Payload (decompress + CPIO parse)");
                     let comp = &components[0];
                     let payload_path = if comp.is_empty() {
                         "Payload".to_string()
@@ -175,6 +176,24 @@ pub(crate) fn run(
                         }
 
                         pbzx_total_time = Some(payload_time + pbzx_time);
+                    } else if !payload.is_empty() {
+                        // gzip or bare CPIO: dpp reads these through
+                        // open_payload, which reads the payload again, so this
+                        // times the read and the decode together.
+                        let t = Instant::now();
+                        let decoded = fs
+                            .open_payload(&mut pkg_mut, comp)
+                            .and_then(|archive| Ok(archive.list()?));
+                        match decoded {
+                            Ok(entries) => {
+                                let decode_time = t.elapsed();
+                                kv("Read + decode time", &format_duration(decode_time));
+                                kv("CPIO entries", &format_commas(entries.len() as u64));
+                                payload_label = "Payload (gzip/CPIO)";
+                                pbzx_total_time = Some(decode_time);
+                            }
+                            Err(e) => warn_msg(&format!("payload not decoded: {e}")),
+                        }
                     }
                 }
             }
@@ -191,7 +210,7 @@ pub(crate) fn run(
                 stages.push(("PKG open", t));
             }
             if let Some(t) = pbzx_total_time {
-                stages.push(("PBZX payload", t));
+                stages.push((payload_label, t));
             }
             let total: Duration = stages.iter().map(|(_, t)| *t).sum();
             println!();

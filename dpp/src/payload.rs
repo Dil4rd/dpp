@@ -153,7 +153,15 @@ pub fn open_payload_streaming<R: Read + Seek>(
         writer.flush()?;
     }
     compressed.seek(SeekFrom::Start(0))?;
-    let mut compressed = BufReader::new(compressed);
+    streamed_payload(BufReader::new(compressed), max_output)
+}
+
+/// Decode a PBZX, gzip or bare CPIO payload into a temporary file under
+/// `max_output`.
+fn streamed_payload<R: BufRead + Seek>(
+    mut compressed: R,
+    max_output: Option<u64>,
+) -> Result<StreamedPayload> {
     let encoding = sniff(&mut compressed)?;
     if encoding == Encoding::Pbzx {
         check_declared_size(&mut compressed, max_output, "payload output")?;
@@ -344,6 +352,53 @@ mod tests {
         let cpio = sample_cpio(1000);
         let limit = cpio.len() as u64;
         assert!(payload_archive(Cursor::new(gzip_of(&cpio)), Some(limit)).is_ok());
+    }
+
+    /// Stream `payload` to a temporary file and check it holds `cpio`.
+    fn assert_streams(payload: Vec<u8>, cpio: &[u8]) {
+        let mut streamed = streamed_payload(Cursor::new(payload), Some(1 << 20)).unwrap();
+        assert_eq!(streamed.decompressed_size(), cpio.len() as u64);
+        assert_eq!(streamed.extract_file("blob").unwrap(), vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn gzip_payload_streams() {
+        let cpio = sample_cpio(4096);
+        assert_streams(gzip_of(&cpio), &cpio);
+    }
+
+    #[test]
+    fn bare_cpio_payload_streams() {
+        let cpio = sample_cpio(4096);
+        assert_streams(cpio.clone(), &cpio);
+    }
+
+    #[test]
+    fn pbzx_payload_streams() {
+        let cpio = sample_cpio(4096);
+        assert_streams(pbzx_of(&cpio), &cpio);
+    }
+
+    #[test]
+    fn gzip_payload_over_the_output_limit_is_refused_while_streaming() {
+        let cpio = sample_cpio(64 * 1024);
+        let Err(err) = streamed_payload(Cursor::new(gzip_of(&cpio)), Some(1024)) else {
+            panic!("a gzip payload over the output limit must be refused");
+        };
+        assert_eq!(err.limit_exceeded(), Some((1025, 1024)));
+    }
+
+    #[test]
+    fn pbzx_payload_over_the_output_limit_is_refused_while_streaming() {
+        let cpio = sample_cpio(64 * 1024);
+        let Err(err) = streamed_payload(Cursor::new(pbzx_of(&cpio)), Some(1024)) else {
+            panic!("a PBZX payload over the output limit must be refused");
+        };
+        assert_eq!(
+            err.limit_exceeded(),
+            Some((cpio.len() as u64, 1024)),
+            "{err:?}"
+        );
     }
 
     const DEFAULT: u64 = crate::DEFAULT_MAX_PAYLOAD;

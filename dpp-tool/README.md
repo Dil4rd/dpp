@@ -11,7 +11,7 @@
 Navigate the full stack from DMG container down to individual files — no macOS required:
 
 ```
-DMG (UDIF) → HFS+ or APFS filesystem → PKG installer (XAR) → Payload (PBZX/CPIO) → files
+DMG (UDIF) → HFS+ or APFS filesystem → PKG installer (XAR) → Payload (PBZX, gzip or bare CPIO) → files
 ```
 
 <img src="../demo/demo.gif" alt="dpp-tool demo" width="800">
@@ -160,7 +160,7 @@ dpp-tool pkg ls Kernel_Debug_Kit.dmg /KernelDebugKit.pkg
 dpp-tool pkg info Kernel_Debug_Kit.dmg /KernelDebugKit.pkg
 ```
 
-### Payload (PBZX/CPIO)
+### Payload (PBZX, gzip or bare CPIO)
 
 ```bash
 # List files inside a payload

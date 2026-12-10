@@ -41,7 +41,7 @@ Without dpp, extracting files from a macOS `.dmg` in Python requires shelling ou
 | **Open DMG** | Parse UDIF disk images with LZFSE/XZ/Zlib/Bzip2 compression |
 | **Browse HFS+/APFS** | Auto-detect and navigate filesystems inside the DMG |
 | **Extract PKG** | Open `.pkg` installers found on the volume |
-| **Unpack PBZX** | Decompress XZ payloads and parse CPIO archives |
+| **Unpack payloads** | Decompress PBZX (XZ) and gzip payloads, read bare CPIO, and parse CPIO archives |
 | **Create DMG** | Build DMG files with selectable compression |
 | **Create CPIO/PBZX** | Build CPIO archives and PBZX payloads |
 | **Context managers** | All reader/writer classes support `with` statements |
@@ -336,7 +336,7 @@ with dpp.ApfsVolume.open("apfs_partition.img") as vol:
 
 ### Payload Classes
 
-**`Archive`** — PBZX/CPIO payload reader. Context manager.
+**`Archive`** — payload reader. Context manager. `Pkg.payload()` opens PBZX, gzip and bare CPIO payloads; `Archive.open()` reads a PBZX file.
 
 | Property/Method | Description |
 |----------------|-------------|

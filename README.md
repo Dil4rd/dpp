@@ -7,7 +7,7 @@
 Open macOS `.dmg` disk images on any OS — no macOS required. Navigate the full stack from DMG container down to individual files:
 
 ```
-DMG (UDIF) → HFS+ or APFS filesystem → PKG installer (XAR) → Payload (PBZX/CPIO) → files
+DMG (UDIF) → HFS+ or APFS filesystem → PKG installer (XAR) → Payload (PBZX, gzip or bare CPIO) → files
 ```
 
 <img src="demo/demo.gif" alt="dpp-tool demo" width="800">

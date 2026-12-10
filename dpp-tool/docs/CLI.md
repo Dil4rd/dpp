@@ -105,6 +105,8 @@ dpp-tool pkg cat <dmg> <pkg> <file>  # XAR entry to stdout (Distribution, etc.)
 
 ### payload — PKG Component Payloads
 
+Payloads can be PBZX, gzip-compressed CPIO or bare CPIO. The format is detected from the first bytes.
+
 ```bash
 dpp-tool payload info <dmg> <pkg> <comp>          # Payload stats
 dpp-tool payload ls <dmg> <pkg> <comp> [path]     # List payload files

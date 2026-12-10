@@ -52,7 +52,7 @@ let files = dpp::extract_pkg_payload("image.dmg", "/path/to.pkg", "component")?;
 | **Browse APFS** | Navigate APFS filesystems inside the DMG |
 | **Auto-detect FS** | `open_filesystem()` detects HFS+ or APFS automatically |
 | **Extract PKG** | Open `.pkg` installers found on the volume |
-| **Unpack PBZX** | Decompress XZ payloads and parse CPIO archives |
+| **Unpack payloads** | Decompress PBZX (XZ) and gzip payloads, read bare CPIO, and parse CPIO archives |
 | **Find packages** | Auto-discover all `.pkg` files in a DMG |
 | **Low memory** | Stream through temp files instead of buffering in RAM |
 
@@ -166,9 +166,9 @@ for component in pkg.components() {
     println!("Component: {}", component);
 }
 
-// Extract payload (PBZX archive)
-let payload = pkg.payload("com.apple.pkg.KDK")?;
-let archive = pbzx::Archive::from_reader(std::io::Cursor::new(payload))?;
+// Open the payload as an archive. PBZX, gzip-compressed CPIO and bare CPIO
+// all work; the format is detected from the first bytes.
+let archive = dpp::open_payload(&mut pkg, "com.apple.pkg.KDK", dpp::Limits::default().payload)?;
 
 // List files in the payload
 for entry in archive.list()? {

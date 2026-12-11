@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `ApfsVolume::volumes` lists every volume in a container as `VolumeEntry`
+  (slot index, OID, and name, raw role and encryption flag from its
+  checksum-verified superblock). A damaged volume is reported in its own entry
+  instead of failing the listing.
+- `ApfsVolume::open_volume` mounts the volume in a given slot, with the same
+  checksums, decompression and in-memory limit as `open`, which now shares its
+  open sequence.
+- `superblock::APFS_VOL_ROLE_*` and `superblock::APFS_FS_UNENCRYPTED`.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

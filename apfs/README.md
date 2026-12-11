@@ -59,7 +59,7 @@ Parse APFS volumes from raw disk images on any platform — no kernel drivers or
 | Feature | Support | Notes |
 |---------|:-------:|-------|
 | Read-only volumes | ✓ | Full directory listing, file reading, metadata |
-| Multiple volumes | First only | Reads the first non-empty volume in the container |
+| Multiple volumes | ✓ | `ApfsVolume::volumes` lists them, `open_volume` mounts any one; `open` mounts the first |
 | Extended attributes | ✓ | Embedded and data-stream values, including resource forks |
 | decmpfs compression | ✓ | Decompressed transparently by `read_file` |
 | Encryption | ❌ | Encrypted volumes not supported |
@@ -87,6 +87,23 @@ println!("{}: {} files, {} dirs", info.name, info.num_files, info.num_directorie
 for entry in vol.list_directory("/")? {
     println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name);
 }
+```
+
+### Every Volume in a Container
+
+`open` mounts the first volume. To reach the others, list them and open one by
+its slot index. A volume whose superblock is damaged is listed with its error
+instead of failing the listing.
+
+```rust
+let mut reader = BufReader::new(File::open("container.raw")?);
+for entry in ApfsVolume::volumes(&mut reader)? {
+    match &entry.details {
+        Ok(d) => println!("#{} {} role={:#x} encrypted={}", entry.index, d.name, d.role, d.encrypted),
+        Err(e) => println!("#{} unreadable: {e}", entry.index),
+    }
+}
+let mut vol = ApfsVolume::open_volume(&mut reader, 1)?;
 ```
 
 ### Read a File
@@ -167,7 +184,6 @@ Container (NXSB)
 - **No encryption** — cannot read FileVault or per-file encrypted volumes
 - **No compression** — transparent compression (lzvn, lzfse, zlib) not decompressed
 - **No snapshots** — snapshot browsing not implemented
-- **Single volume** — reads only the first volume in a multi-volume container
 - **No extended attributes** — xattr values not exposed through the public API
 
 ## License

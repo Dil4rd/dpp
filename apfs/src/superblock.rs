@@ -142,6 +142,65 @@ impl NxSuperblock {
     }
 }
 
+/// `apfs_fs_flags` bit set when a volume is not encrypted
+/// (`APFS_FS_UNENCRYPTED`).
+pub const APFS_FS_UNENCRYPTED: u64 = 0x1;
+
+/// Byte offset of `apfs_role` (a little-endian u16) in a volume superblock.
+const APFS_ROLE_OFFSET: usize = 0x3C4;
+
+// Volume roles (`apfs_role`), as in the Apple File System Reference and
+// linux-apfs-rw `apfs_raw.h`. A volume with no role, which includes any
+// formatted before roles existed, reads as `APFS_VOL_ROLE_NONE`.
+const APFS_VOLUME_ENUM_SHIFT: u16 = 6;
+/// No role.
+pub const APFS_VOL_ROLE_NONE: u16 = 0x0000;
+/// The root of the operating system.
+pub const APFS_VOL_ROLE_SYSTEM: u16 = 0x0001;
+/// Users' home directories.
+pub const APFS_VOL_ROLE_USER: u16 = 0x0002;
+/// A recovery system.
+pub const APFS_VOL_ROLE_RECOVERY: u16 = 0x0004;
+/// Swap space for virtual memory.
+pub const APFS_VOL_ROLE_VM: u16 = 0x0008;
+/// Files needed to boot from an encrypted volume.
+pub const APFS_VOL_ROLE_PREBOOT: u16 = 0x0010;
+/// Used by the OS installer.
+pub const APFS_VOL_ROLE_INSTALLER: u16 = 0x0020;
+/// Mutable data: the Data half of a system/data volume group.
+pub const APFS_VOL_ROLE_DATA: u16 = 1 << APFS_VOLUME_ENUM_SHIFT;
+/// Used by the radio firmware.
+pub const APFS_VOL_ROLE_BASEBAND: u16 = 2 << APFS_VOLUME_ENUM_SHIFT;
+/// Used by the software update mechanism.
+pub const APFS_VOL_ROLE_UPDATE: u16 = 3 << APFS_VOLUME_ENUM_SHIFT;
+/// Manages OS access to secure user data.
+pub const APFS_VOL_ROLE_XART: u16 = 4 << APFS_VOLUME_ENUM_SHIFT;
+/// Used for firmware data.
+pub const APFS_VOL_ROLE_HARDWARE: u16 = 5 << APFS_VOLUME_ENUM_SHIFT;
+/// Used by Time Machine.
+pub const APFS_VOL_ROLE_BACKUP: u16 = 6 << APFS_VOLUME_ENUM_SHIFT;
+/// Used for enterprise-managed data.
+pub const APFS_VOL_ROLE_ENTERPRISE: u16 = 9 << APFS_VOLUME_ENUM_SHIFT;
+/// Used for the pre-login environment.
+pub const APFS_VOL_ROLE_PRELOGIN: u16 = 11 << APFS_VOLUME_ENUM_SHIFT;
+
+/// The raw `apfs_role` of a volume superblock block, as stored.
+///
+/// Read separately from [`ApfsSuperblock::parse`] because that struct's fields
+/// are public, so adding one would break callers that construct it.
+pub(crate) fn volume_role(block: &[u8]) -> Result<u16> {
+    let bytes: [u8; 2] = block
+        .get(APFS_ROLE_OFFSET..APFS_ROLE_OFFSET + 2)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| {
+            ApfsError::CorruptedData(format!(
+                "volume superblock too short for apfs_role: {} bytes",
+                block.len()
+            ))
+        })?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
 /// Volume superblock (APSB) — one per filesystem within a container.
 #[derive(Debug, Clone)]
 pub struct ApfsSuperblock {

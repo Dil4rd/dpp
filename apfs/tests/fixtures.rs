@@ -366,3 +366,45 @@ fn test_walk_entries_agree_with_stat() {
     // The symlink-size path is only exercised if the fixture has symlinks.
     assert!(symlinks > 0, "fixture should contain symlinks");
 }
+
+/// Every volume in appfs.raw is listed with its superblock read and
+/// checksum-verified, and each one opens. The image is a single-volume
+/// container (one non-zero `fs_oids` slot, `max_file_systems` 2), so the
+/// multi-volume paths are covered only by the synthetic tests in
+/// `containers.rs`.
+/// Requires ../tests/appfs.raw fixture. Run with `cargo test -- --ignored`.
+#[test]
+#[ignore]
+fn test_enumerate_volumes() {
+    let mut reader = open_appfs();
+    let entries = ApfsVolume::volumes(&mut reader).unwrap();
+    let listed: Vec<_> = entries
+        .iter()
+        .map(|e| (e.index, e.oid, e.details.as_ref().unwrap().clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        [(
+            0,
+            0x402,
+            VolumeDetails {
+                name: "Upscayl 2.15.0-universal".into(),
+                role: superblock::APFS_VOL_ROLE_NONE,
+                encrypted: false,
+            }
+        )]
+    );
+
+    let first = ApfsVolume::open(&mut reader).unwrap();
+    assert_eq!(
+        entries[0].details.as_ref().unwrap().name,
+        first.volume_info().name,
+        "open mounts the first listed volume"
+    );
+
+    for entry in &entries {
+        let details = entry.details.as_ref().unwrap();
+        let vol = ApfsVolume::open_volume(&mut reader, entry.index).unwrap();
+        assert_eq!(vol.volume_info().name, details.name);
+    }
+}

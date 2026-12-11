@@ -90,6 +90,100 @@ pub struct VolumeInfo {
     pub num_symlinks: u64,
 }
 
+/// One volume of a container, as listed by [`ApfsVolume::volumes`].
+///
+/// Listing reads each volume's superblock only, so an entry is cheap and says
+/// nothing about whether the volume's catalog is readable: open it with
+/// [`ApfsVolume::open_volume`] for that.
+#[derive(Debug)]
+pub struct VolumeEntry {
+    /// Slot of the volume in the container superblock's `nx_fs_oid` array.
+    /// Pass it to [`ApfsVolume::open_volume`]. Empty slots are not listed, so
+    /// indices can have gaps.
+    pub index: usize,
+    /// Virtual object ID of the volume superblock.
+    pub oid: u64,
+    /// What the volume superblock says, or why it could not be read. A volume
+    /// that fails its checksum, does not resolve through the container object
+    /// map or does not parse is reported here rather than failing the listing.
+    pub details: Result<VolumeDetails>,
+}
+
+/// Identifying fields of a volume superblock, as listed by
+/// [`ApfsVolume::volumes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeDetails {
+    /// Volume name. Decoded as [`VolumeInfo::name`] is.
+    pub name: String,
+    /// Raw `apfs_role`, as stored; compare against the `APFS_VOL_ROLE_*`
+    /// constants in [`superblock`]. Kept raw so an unknown role is not
+    /// coerced into a known one.
+    pub role: u16,
+    /// `true` unless the superblock sets `APFS_FS_UNENCRYPTED`. This reader
+    /// cannot decrypt, so opening an encrypted volume fails or reads garbage
+    /// once it reaches the catalog.
+    pub encrypted: bool,
+}
+
+/// The container-level state every volume open starts from.
+struct Container {
+    block_size: u32,
+    omap_root: u64,
+    fs_oids: Vec<u64>,
+}
+
+impl Container {
+    /// Read the latest container superblock and its object map.
+    fn read<R: Read + Seek>(reader: &mut R) -> Result<Self> {
+        let nxsb = superblock::read_nxsb(reader)?;
+        let nxsb = superblock::find_latest_nxsb(reader, &nxsb)?;
+        let block_size = nxsb.block_size;
+        let omap_root = omap::read_omap_tree_root(reader, nxsb.omap_oid, block_size)?;
+        // `fs_oids` holds at most NX_MAX_FILE_SYSTEMS entries, however large
+        // `max_file_systems` claims to be. PROVISIONAL(anomaly-channel): a
+        // larger claim is clamped in `NxSuperblock::parse` without a report,
+        // and slots past a smaller claim are never read. Both are invisible to
+        // a caller listing volumes until there is somewhere to report to.
+        Ok(Container {
+            block_size,
+            omap_root,
+            fs_oids: nxsb.fs_oids,
+        })
+    }
+
+    /// The volume OID in slot `index`, or `NoVolume` for an empty or
+    /// out-of-range slot.
+    fn oid_at(&self, index: usize) -> Result<u64> {
+        self.fs_oids
+            .get(index)
+            .copied()
+            .filter(|&oid| oid != 0)
+            .ok_or(ApfsError::NoVolume)
+    }
+
+    /// Resolve a volume OID and read its superblock, checksum verified.
+    /// Returns the raw block alongside, for fields the struct does not carry.
+    fn volume_superblock<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        oid: u64,
+    ) -> Result<(superblock::ApfsSuperblock, Vec<u8>)> {
+        let block = omap::omap_lookup(reader, self.omap_root, self.block_size, oid)?;
+        let (_, data) = object::read_object(reader, block, self.block_size)?;
+        let sb = superblock::ApfsSuperblock::parse(&data)?;
+        Ok((sb, data))
+    }
+
+    fn volume_details<R: Read + Seek>(&self, reader: &mut R, oid: u64) -> Result<VolumeDetails> {
+        let (sb, data) = self.volume_superblock(reader, oid)?;
+        Ok(VolumeDetails {
+            name: sb.volume_name,
+            role: superblock::volume_role(&data)?,
+            encrypted: sb.fs_flags & superblock::APFS_FS_UNENCRYPTED == 0,
+        })
+    }
+}
+
 /// Pair each attribute name with its kind.
 ///
 /// The file counts as compressed when the header attribute is present, which is
@@ -267,45 +361,93 @@ where
 impl<R: Read + Seek> ApfsVolume<R> {
     /// Open an APFS container and mount the first volume.
     ///
-    /// 1. Read block 0 → parse NX superblock, validate NXSB magic + Fletcher-64
-    /// 2. Scan checkpoint descriptor area for latest valid NX superblock
-    /// 3. Read container OMAP at omap_oid physical block
-    /// 4. Find first non-zero OID in fs_oids array
-    /// 5. Resolve volume OID → physical block via container OMAP
-    /// 6. Parse volume superblock (APSB magic)
-    /// 7. Read volume OMAP at vol.omap_oid physical block
-    /// 8. Resolve vol.root_tree_oid → physical block via volume OMAP → catalog B-tree root
-    /// 9. Store all state
+    /// The first volume is the first non-empty slot that
+    /// [`Self::volumes`] would list; this is
+    /// [`Self::open_volume`] with that slot's index. Fails with
+    /// [`ApfsError::NoVolume`] when every slot is empty.
     pub fn open(mut reader: R) -> Result<Self> {
-        // Step 1-2: Read and validate container superblock
-        let nxsb = superblock::read_nxsb(&mut reader)?;
-        let nxsb = superblock::find_latest_nxsb(&mut reader, &nxsb)?;
-        let block_size = nxsb.block_size;
-
-        // Step 3: Read container OMAP
-        let container_omap_root =
-            omap::read_omap_tree_root(&mut reader, nxsb.omap_oid, block_size)?;
-
-        // Step 4: Find first non-zero volume OID
-        let vol_oid = nxsb
+        let container = Container::read(&mut reader)?;
+        let index = container
             .fs_oids
             .iter()
-            .find(|&&o| o != 0)
-            .copied()
+            .position(|&oid| oid != 0)
             .ok_or(ApfsError::NoVolume)?;
+        Self::mount(reader, &container, index)
+    }
 
-        // Step 5: Resolve volume OID via container OMAP
-        let vol_block = omap::omap_lookup(&mut reader, container_omap_root, block_size, vol_oid)?;
+    /// List the volumes in an APFS container.
+    ///
+    /// Each non-empty slot of the container superblock's volume array becomes
+    /// one [`VolumeEntry`], in slot order. Only the container superblock and
+    /// object map must be readable for the call to succeed: a volume whose
+    /// superblock is damaged is listed with the error in
+    /// [`VolumeEntry::details`], so it cannot hide the volumes after it.
+    ///
+    /// Takes the reader by reference so the same reader can then be passed to
+    /// [`Self::open_volume`] (as `&mut reader`, or by value).
+    ///
+    /// ```no_run
+    /// use apfs::ApfsVolume;
+    /// use std::fs::File;
+    /// use std::io::BufReader;
+    ///
+    /// let mut reader = BufReader::new(File::open("container.raw")?);
+    /// for entry in ApfsVolume::volumes(&mut reader)? {
+    ///     let Ok(details) = &entry.details else { continue };
+    ///     if details.encrypted {
+    ///         continue;
+    ///     }
+    ///     let mut vol = ApfsVolume::open_volume(&mut reader, entry.index)?;
+    ///     if vol.exists("/.VolumeIcon.icns")? {
+    ///         let icon = vol.read_file("/.VolumeIcon.icns")?;
+    ///         println!("{}: {} byte icon", details.name, icon.len());
+    ///     }
+    /// }
+    /// # Ok::<(), apfs::ApfsError>(())
+    /// ```
+    pub fn volumes(reader: &mut R) -> Result<Vec<VolumeEntry>> {
+        let container = Container::read(reader)?;
+        let entries = container
+            .fs_oids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &oid)| oid != 0)
+            .map(|(index, &oid)| VolumeEntry {
+                index,
+                oid,
+                details: container.volume_details(reader, oid),
+            })
+            .collect();
+        Ok(entries)
+    }
 
-        // Step 6: Parse volume superblock
-        let (_, vol_data) = object::read_object(&mut reader, vol_block, block_size)?;
-        let vol_sb = superblock::ApfsSuperblock::parse(&vol_data)?;
+    /// Open an APFS container and mount the volume in slot `index`, as listed
+    /// by [`Self::volumes`].
+    ///
+    /// The result behaves exactly as one from [`Self::open`]: the volume
+    /// superblock's checksum is verified, compressed files are decompressed and
+    /// the in-memory limit starts at [`DEFAULT_MAX_IN_MEMORY`]. Fails with
+    /// [`ApfsError::NoVolume`] when the slot is empty or past the end.
+    pub fn open_volume(mut reader: R, index: usize) -> Result<Self> {
+        let container = Container::read(&mut reader)?;
+        Self::mount(reader, &container, index)
+    }
 
-        // Step 7: Read volume OMAP
+    /// The one volume open sequence, shared by [`Self::open`] and
+    /// [`Self::open_volume`].
+    ///
+    /// 1. Take the volume OID from slot `index` of the container's `fs_oids`
+    /// 2. Resolve it through the container OMAP, read the volume superblock
+    ///    with its Fletcher-64 checksum verified, and parse it (APSB magic)
+    /// 3. Read the volume OMAP at vol.omap_oid
+    /// 4. Resolve vol.root_tree_oid through the volume OMAP → catalog root
+    fn mount(mut reader: R, container: &Container, index: usize) -> Result<Self> {
+        let block_size = container.block_size;
+        let vol_oid = container.oid_at(index)?;
+        let (vol_sb, _) = container.volume_superblock(&mut reader, vol_oid)?;
+
         let vol_omap_root_block =
             omap::read_omap_tree_root(&mut reader, vol_sb.omap_oid, block_size)?;
-
-        // Step 8: Resolve catalog root tree OID via volume OMAP
         let catalog_root_block = omap::omap_lookup(
             &mut reader,
             vol_omap_root_block,
@@ -313,9 +455,8 @@ impl<R: Read + Seek> ApfsVolume<R> {
             vol_sb.root_tree_oid,
         )?;
 
-        // Step 9: Store state
         let info = VolumeInfo {
-            name: vol_sb.volume_name.clone(),
+            name: vol_sb.volume_name,
             block_size,
             num_files: vol_sb.num_files,
             num_directories: vol_sb.num_directories,

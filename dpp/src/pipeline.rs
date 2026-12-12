@@ -362,6 +362,11 @@ impl HfsHandle {
             HfsHandleInner::Memory(vol) => vol.volume_header(),
         }
     }
+
+    /// The volume name; see [`hfsplus::HfsVolume::volume_name`].
+    pub fn volume_name(&mut self) -> Result<String> {
+        Ok(dispatch!(self, volume_name)?)
+    }
 }
 
 // ── APFS Handle ─────────────────────────────────────────────────────────

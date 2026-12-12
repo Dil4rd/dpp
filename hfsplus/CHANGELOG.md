@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `HfsVolume::volume_name` and `catalog::volume_name`: the name in the root
+  folder's thread record, decoded strictly (invalid UTF-16 is an error)
+- `catalog::name_to_path_component` and `catalog::path_component_to_name`
+  convert between on-disk names and path components (`/` <-> `:`)
+- `testutil::HfsPlusImageBuilder::volume_name`, `volume_name_utf16` and
+  `add_file_utf16`
+
+### Changed
+
+- **Breaking:** paths follow the macOS convention for names containing `/`.
+  `walk` gives the file `a/b` as `/a:b`, not `/a/b`, which named nothing.
+  `resolve_path` and every path-taking method read a `:` in a component as
+  `/`, falling back to a literal `:`. Listings keep names as stored, and
+  `catalog::lookup_catalog` takes a stored name with no path at all
+
 ## [0.5.1] - 2026-12-07
 
 ### Added

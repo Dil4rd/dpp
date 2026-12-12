@@ -40,7 +40,8 @@ pub enum EntryKind {
 /// A directory entry returned by list_directory
 #[derive(Debug, Clone)]
 pub struct DirEntry {
-    /// File or folder name
+    /// File or folder name, as stored on disk. It may contain `/`; use
+    /// [`catalog::name_to_path_component`] to join it into a path.
     pub name: String,
     /// Catalog Node ID
     pub cnid: u32,
@@ -95,6 +96,11 @@ pub struct XattrEntry {
 /// Entry from walk() — includes full path
 #[derive(Debug, Clone)]
 pub struct WalkEntry {
+    /// Absolute path, each component as [`catalog::name_to_path_component`]
+    /// presents it: a `/` in a name appears as `:`, as on macOS. The path
+    /// resolves back to this entry through [`HfsVolume::stat`] and the other
+    /// path-taking methods, except for the cases [`catalog::resolve_path`]
+    /// lists and names that are not valid UTF-16 (decoded lossily).
     pub path: String,
     pub entry: DirEntry,
 }
@@ -185,7 +191,21 @@ impl<R: Read + Seek> HfsVolume<R> {
         &self.header
     }
 
-    /// List entries in a directory by path
+    /// The volume name, from the root folder's thread record; see
+    /// [`catalog::volume_name`].
+    ///
+    /// Returned as stored: a `/` in it is not swapped for `:`. Fails with
+    /// [`HfsPlusError::CorruptedData`] when the name is not valid UTF-16 or the
+    /// root folder's thread and folder records disagree.
+    pub fn volume_name(&mut self) -> Result<String> {
+        catalog::volume_name(&mut self.reader, &self.header, &self.catalog_btree_header)
+    }
+
+    /// List entries in a directory by path.
+    ///
+    /// Paths here and in every other path-taking method follow macOS's
+    /// convention: a `:` in a component stands for a `/` in the on-disk
+    /// name. See [`catalog::resolve_path`].
     pub fn list_directory(&mut self, path: &str) -> Result<Vec<DirEntry>> {
         let cnid = self.resolve_path_to_cnid(path)?;
         let mut entries = catalog::list_directory(
@@ -522,6 +542,7 @@ impl<R: Read + Seek> HfsVolume<R> {
 
     /// Walk every entry under the root, depth first: each folder's entries in
     /// catalog order, each subfolder's contents straight after the subfolder.
+    /// Paths swap `/` in names for `:`; see [`WalkEntry::path`].
     ///
     /// Fails with [`HfsPlusError::CorruptedData`] on a folder that appears
     /// twice in the tree (a cycle) or nests deeper than [`MAX_WALK_DEPTH`].
@@ -540,7 +561,10 @@ impl<R: Read + Seek> HfsVolume<R> {
                 stack.pop();
                 continue;
             };
-            let path = format!("{parent_path}/{}", entry.name);
+            let path = format!(
+                "{parent_path}/{}",
+                catalog::name_to_path_component(&entry.name)
+            );
             let folder = (entry.kind == EntryKind::Directory).then_some(entry.cnid);
             entries.push(WalkEntry {
                 path: path.clone(),

@@ -190,10 +190,12 @@ fn print_tree(
         );
 
         if entry.kind == dpp::FsEntryKind::Directory && !entry.name.starts_with('.') {
+            // Only an HFS+ name can hold '/'; an APFS one passes unchanged.
+            let component = dpp::hfsplus::catalog::name_to_path_component(&entry.name);
             let child_path = if path == "/" {
-                format!("/{}", entry.name)
+                format!("/{component}")
             } else {
-                format!("{}/{}", path, entry.name)
+                format!("{path}/{component}")
             };
             print_tree(fs, &child_path, &child_prefix, depth + 1, max_depth)?;
         }

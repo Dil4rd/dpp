@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `HfsHandle::volume_name`
+
+### Changed
+
+- **Breaking:** `hfsplus` 0.6. HFS+ walk paths write a `/` in a name as `:`,
+  as macOS does, so extraction writes the file `a/b` as `a:b`. It used to
+  create a directory `a`, then fail to read the file
+
 ## [0.7.2] - 2026-12-10
 
 ### Added

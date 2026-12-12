@@ -647,6 +647,37 @@ fn walk_still_visits_nested_folders_in_order() {
 }
 
 #[test]
+fn nested_folder_with_slash_round_trips() {
+    // Folder "x/y" (16) holds folder "in" (17). Its path is "/x:y", and
+    // listing and stat by that path reach it rather than looking for "x".
+    let mut records = root_records(1);
+    records.extend([
+        build_catalog_entry(
+            CNID_ROOT_FOLDER,
+            "x/y",
+            &build_folder_record(16, 1, 0o040755),
+        ),
+        build_catalog_entry(16, "in", &build_folder_record(17, 0, 0o040755)),
+    ]);
+    let image = with_catalog_records(&records);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let walked = vol.walk().unwrap();
+    let paths: Vec<&str> = walked.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["/x:y", "/x:y/in"]);
+    for entry in &walked {
+        assert_eq!(vol.stat(&entry.path).unwrap().cnid, entry.entry.cnid);
+    }
+    let names: Vec<String> = vol
+        .list_directory("/x:y")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["in"]);
+}
+
+#[test]
 fn leaf_scan_rejects_a_self_linked_attributes_leaf() {
     use crate::HfsPlusError;
     // The only attributes leaf links forward to itself. The scan collected
@@ -999,4 +1030,162 @@ fn read_buffers_never_take_the_block_size() {
     assert_eq!(MAX_READ_BUFFER, 64 << 10);
     assert_eq!(read_buffer_len(1 << 31), MAX_READ_BUFFER);
     assert_eq!(read_buffer_len(4096), 4096);
+}
+
+#[test]
+fn volume_name_is_the_root_thread_name() {
+    let mut vol = HfsVolume::open(Cursor::new(make_test_image())).unwrap();
+    assert_eq!(vol.volume_name().unwrap(), "TestVolume");
+
+    // Stored as is: a '/' in a volume name is not swapped for ':'.
+    let mut builder = HfsPlusImageBuilder::new();
+    builder.volume_name("Disk 1/2").add_file("f", b"x", 0o644);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+    assert_eq!(vol.volume_name().unwrap(), "Disk 1/2");
+    let low_level =
+        crate::catalog::volume_name(&mut vol.reader, &vol.header, &vol.catalog_btree_header)
+            .unwrap();
+    assert_eq!(low_level, "Disk 1/2");
+}
+
+#[test]
+fn undecodable_volume_name_is_an_error() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder.volume_name_utf16(&[0x0056, 0xD800]);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+    assert!(matches!(
+        vol.volume_name(),
+        Err(crate::HfsPlusError::CorruptedData(_))
+    ));
+}
+
+/// Root holding a name with '/', one with a literal ':', and a plain one.
+fn slash_colon_image() -> Vec<u8> {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file("a/b", b"slash", 0o644)
+        .add_file("c:d", b"colon", 0o644)
+        .add_file("plain", b"plain", 0o644);
+    builder.build()
+}
+
+#[test]
+fn names_with_slash_are_presented_with_colon() {
+    let mut vol = HfsVolume::open(Cursor::new(slash_colon_image())).unwrap();
+
+    // Listings report the on-disk name.
+    let names: Vec<String> = vol
+        .list_directory("/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a/b", "c:d", "plain"]);
+
+    // Paths swap '/' for ':', as macOS does.
+    let paths: Vec<String> = vol.walk().unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, ["/a:b", "/c:d", "/plain"]);
+
+    assert_eq!(vol.read_file("/a:b").unwrap(), b"slash");
+    // The '/' in the name is not a separator.
+    assert!(matches!(
+        vol.read_file("/a/b"),
+        Err(crate::HfsPlusError::FileNotFound(_))
+    ));
+    // A literal ':' on disk is still found by its own path.
+    assert_eq!(vol.read_file("/c:d").unwrap(), b"colon");
+}
+
+#[test]
+fn walk_paths_round_trip() {
+    let mut vol = HfsVolume::open(Cursor::new(slash_colon_image())).unwrap();
+    for entry in vol.walk().unwrap() {
+        let stat = vol.stat(&entry.path).unwrap();
+        assert_eq!(stat.cnid, entry.entry.cnid, "{}", entry.path);
+        assert!(vol.exists(&entry.path).unwrap());
+        let data = vol.read_file(&entry.path).unwrap();
+        assert_eq!(data.len() as u64, entry.entry.size, "{}", entry.path);
+        let (_, name) = crate::catalog::resolve_path(
+            &mut vol.reader,
+            &vol.header,
+            &vol.catalog_btree_header,
+            &entry.path,
+        )
+        .unwrap();
+        assert_eq!(name, entry.entry.name);
+    }
+}
+
+#[test]
+fn colon_path_prefers_the_slash_name() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file("x/y", b"slash", 0o644)
+        .add_file("x:y", b"colon", 0o644);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+    // macOS's reading of "/x:y" is the on-disk "x/y".
+    assert_eq!(vol.read_file("/x:y").unwrap(), b"slash");
+    // The other is reachable by (parent, name), with no path at all.
+    let record = crate::catalog::lookup_catalog(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        crate::catalog::CNID_ROOT_FOLDER,
+        "x:y",
+    )
+    .unwrap();
+    let Some(crate::catalog::CatalogRecord::File(file)) = record else {
+        panic!("x:y not found by its raw name");
+    };
+    assert_eq!(file.data_fork.logical_size, 5);
+}
+
+#[test]
+fn lookup_by_parent_and_raw_name() {
+    let mut vol = HfsVolume::open(Cursor::new(slash_colon_image())).unwrap();
+    let records = crate::catalog::list_directory_records(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        crate::catalog::CNID_ROOT_FOLDER,
+    )
+    .unwrap();
+    assert_eq!(records.len(), 3);
+    for listed in records {
+        let crate::catalog::CatalogRecord::File(listed_file) = listed.record else {
+            panic!("{} is not a file", listed.name);
+        };
+        let found = crate::catalog::lookup_catalog(
+            &mut vol.reader,
+            &vol.header,
+            &vol.catalog_btree_header,
+            crate::catalog::CNID_ROOT_FOLDER,
+            &listed.name,
+        )
+        .unwrap();
+        let Some(crate::catalog::CatalogRecord::File(found)) = found else {
+            panic!("{} not found by its raw name", listed.name);
+        };
+        assert_eq!(found.file_id, listed_file.file_id);
+    }
+}
+
+#[test]
+fn undecodable_name_lists_lossily_and_does_not_resolve() {
+    // "a" plus an unpaired high surrogate. Listings decode names lossily
+    // (a known gap, TODO.md Tier 2); the path built from the lossy name
+    // must resolve to nothing rather than to some other file.
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file_utf16(&[0x0061, 0xD800], b"bad", 0o644)
+        .add_file("ok", b"ok", 0o644);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+    let entries = vol.walk().unwrap();
+    assert_eq!(entries[0].entry.name, "a\u{FFFD}");
+    assert_eq!(entries[0].path, "/a\u{FFFD}");
+    assert!(matches!(
+        vol.read_file(&entries[0].path),
+        Err(crate::HfsPlusError::FileNotFound(_))
+    ));
+    assert_eq!(vol.read_file("/ok").unwrap(), b"ok");
 }

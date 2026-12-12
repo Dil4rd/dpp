@@ -171,6 +171,7 @@ fn test_walk_entries_agree_with_stat() {
     let mut symlinks = 0usize;
     for entry in &entries {
         let stat = vol.stat(&entry.path).unwrap();
+        assert_eq!(entry.entry.cnid, stat.cnid, "cnid of {}", entry.path);
         assert_eq!(entry.entry.size, stat.size, "size of {}", entry.path);
         assert_eq!(entry.entry.kind, stat.kind, "kind of {}", entry.path);
         if entry.entry.kind == EntryKind::Symlink {
@@ -179,4 +180,24 @@ fn test_walk_entries_agree_with_stat() {
     }
     // The stat-kind fix is only exercised if the fixture has symlinks.
     assert!(symlinks > 0, "fixture should contain symlinks");
+}
+
+/// Requires ../tests/hfsp.raw fixture. Run with `cargo test -- --ignored`.
+///
+/// The volume name comes from the root folder's thread record, and must be
+/// the name of the root folder's own record under the root parent (CNID 1).
+#[test]
+#[ignore]
+fn test_volume_name_matches_root_folder_record() {
+    let (mut reader, vol, catalog_header) = open_hfsp();
+    let name = volume_name(&mut reader, &vol, &catalog_header).unwrap();
+    let under_root_parent =
+        list_directory_records(&mut reader, &vol, &catalog_header, CNID_ROOT_PARENT).unwrap();
+    assert_eq!(under_root_parent.len(), 1);
+    assert_eq!(under_root_parent[0].name, name);
+    assert_eq!(name, "Google Chrome");
+
+    let file = std::fs::File::open("../tests/hfsp.raw").unwrap();
+    let mut hfs = HfsVolume::open(std::io::BufReader::new(file)).unwrap();
+    assert_eq!(hfs.volume_name().unwrap(), name);
 }

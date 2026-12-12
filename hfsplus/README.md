@@ -52,7 +52,8 @@ Rust. No FFI, no system libs.
 | **Extended attributes** | Read one by name or list them all from the Attributes B-tree |
 | **decmpfs** | Transparently compressed files read as their contents, not as nothing |
 | **Recursive walk** | Walk entire filesystem tree with full paths |
-| **Path resolution** | Navigate by Unix-style paths (`/Library/Extensions/foo.kext`) |
+| **Path resolution** | Navigate by Unix-style paths (`/Library/Extensions/foo.kext`); a `/` in a name is `:` in a path, as on macOS |
+| **Volume name** | `volume_name()` reads it from the root folder thread record |
 
 ### Format Support
 

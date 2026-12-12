@@ -242,6 +242,53 @@ fn test_pipeline_filesystem_auto_detect() {
     assert!(!fs.exists("/missing").unwrap());
 }
 
+/// HFS+ names may contain '/'. Extraction must write such a file as one
+/// file, not as a directory plus a file, and a name like "../x" must stay
+/// inside the destination.
+#[test]
+fn test_extract_names_containing_slash() {
+    let hfs_image = {
+        let mut builder = hfsplus::testutil::HfsPlusImageBuilder::new();
+        builder
+            .add_file("a/b", b"slash\n", 0o644)
+            .add_file("../evil", b"evil\n", 0o644);
+        builder.build()
+    };
+    let mut dmg_bytes = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut dmg_bytes);
+        let mut writer = udif::DmgWriter::new(cursor)
+            .compression(udif::CompressionMethod::Raw)
+            .skip_checksums(true);
+        writer.add_partition("Apple_HFSX", &hfs_image).unwrap();
+        writer.finish().unwrap();
+    }
+    let tmp = write_dmg_to_file(&dmg_bytes);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    let paths: Vec<String> = fs.walk().unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, ["/..:evil", "/a:b"]);
+
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("dest");
+    let stats = fs.extract_all(&dest).unwrap();
+    assert_eq!(stats.files, 2);
+    assert!(
+        !dest.join("a").exists(),
+        "'a/b' must not create a directory 'a'"
+    );
+    assert_eq!(std::fs::read(dest.join("a:b")).unwrap(), b"slash\n");
+    assert_eq!(std::fs::read(dest.join("..:evil")).unwrap(), b"evil\n");
+    assert!(!out.path().join("evil").exists());
+    let mut written: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    written.sort();
+    assert_eq!(written, ["..:evil", "a:b"]);
+}
+
 // ---------------------------------------------------------------------------
 // Existing fixture-based tests (require external files, run with --ignored)
 // ---------------------------------------------------------------------------

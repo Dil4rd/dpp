@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `hfs info` shows the volume name
+
+### Fixed
+
+- HFS+ names containing `/` appear with `:` in paths, through `dpp` 0.8, so
+  `tree`, `find`, `cat` and `extract` reach them. `extract` created a stray
+  directory for such a name, then failed
+
 ## [0.7.2] - 2026-12-10
 
 ### Added

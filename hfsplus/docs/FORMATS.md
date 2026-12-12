@@ -143,6 +143,30 @@ The catalog B-tree maps (parent CNID, name) → record.
 | 15 | Repair catalog | Repair data |
 | 16 | Bogus folder | First user CNID |
 
+### Volume name
+
+The volume header holds no name. The root folder's thread record, keyed by
+(2, empty name), names its parent (1) and the volume name, and the root
+folder's own record is keyed by (1, volume name). xnu reads it this way at
+mount: `hfs_mounthfsplus` calls `cat_idlookup(hfsmp, kHFSRootFolderID, ...)`
+and copies the resulting name into `vcbVN` (`core/hfs_vfsutils.c`).
+`cat_idlookup` reads the thread record, then looks up the folder record it
+names (`core/hfs_catalog.c`).
+
+### Names containing `/`
+
+A catalog name may contain `/`; classic Mac OS used `:` as its separator. On
+macOS the POSIX layer swaps the two: HFS passes `altslash` `':'` to xnu's
+`utf8_encodestr` and `utf8_decodestr` (`bsd/vfs/vfs_utfconv.c`), which turn an
+on-disk `/` into `:` in a path and a `:` in a path back into `/`. An on-disk
+`:` is left alone, so macOS shows it but cannot look it up; macOS never writes
+one. The Sleuth Kit (`HFS_U16U8_FLAG_REPLACE_SLASH`) and libfshfs present
+names the same way.
+
+`walk` paths and path lookups follow this convention. A path component with a
+`:` that matches no on-disk `/` name is tried verbatim, so a literal `:` is
+still reachable. Listings report names as stored.
+
 ## Attributes B-tree
 
 Extended attributes live in their own B-tree, in the fork the volume header

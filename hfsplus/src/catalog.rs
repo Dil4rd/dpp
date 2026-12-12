@@ -174,6 +174,17 @@ fn parse_fork_data(cursor: &mut Cursor<&[u8]>) -> Result<ForkData> {
     })
 }
 
+/// The parent CNID and raw UTF-16 name of a thread record, read from just
+/// after its `recordType`.
+fn parse_thread_body(cursor: &mut Cursor<&[u8]>) -> Result<(u32, Vec<u16>)> {
+    let _reserved = cursor.read_u16::<BigEndian>()?;
+    let parent_id = cursor.read_u32::<BigEndian>()?;
+    let name_length = cursor.read_u16::<BigEndian>()? as usize;
+    let mut name_buf = vec![0u8; name_length * 2];
+    cursor.read_exact(&mut name_buf)?;
+    Ok((parent_id, unicode::utf16be_to_u16(&name_buf)))
+}
+
 /// Parse a catalog record from raw data (after the key)
 fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
     if data.len() < 2 {
@@ -246,12 +257,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             }))
         }
         RECORD_TYPE_FOLDER_THREAD | RECORD_TYPE_FILE_THREAD => {
-            let _reserved = cursor.read_u16::<BigEndian>()?;
-            let parent_id = cursor.read_u32::<BigEndian>()?;
-            let name_length = cursor.read_u16::<BigEndian>()? as usize;
-            let mut name_buf = vec![0u8; name_length * 2];
-            cursor.read_exact(&mut name_buf)?;
-            let name_u16 = unicode::utf16be_to_u16(&name_buf);
+            let (parent_id, name_u16) = parse_thread_body(&mut cursor)?;
             let node_name = unicode::utf16_to_string(&name_u16);
 
             let record = CatalogThread {
@@ -300,7 +306,13 @@ fn make_catalog_comparator(
     }
 }
 
-/// Look up a catalog record by (parent_id, name)
+/// Look up a catalog record by (parent_id, name).
+///
+/// `name` is the on-disk catalog name, as [`DirRecord::name`] and
+/// [`DirEntry::name`] report it, not a path component: a name containing
+/// `/` is passed as is, and `:` is not translated. No path string is
+/// involved, so this reaches entries whose names a path expresses only
+/// ambiguously. See [`resolve_path`] for paths.
 pub fn lookup_catalog<R: Read + Seek>(
     reader: &mut R,
     vol: &VolumeHeader,
@@ -529,8 +541,124 @@ fn find_leaf_for_parent<R: Read + Seek>(
     }
 }
 
+/// The on-disk name `name` as a POSIX path component: each `/` becomes `:`.
+///
+/// HFS+ names may contain `/` (classic Mac OS used `:` as its separator), so
+/// a name joined into a `/`-separated path verbatim would read as several
+/// components. macOS presents such names by swapping the two characters, and
+/// so do [`crate::HfsVolume::walk`] and [`resolve_path`]. HFS calls xnu's
+/// `utf8_encodestr` with `altslash` `':'` (`core/hfs_catalog.c` in
+/// apple-oss-distributions/hfs), which does (`bsd/vfs/vfs_utfconv.c`):
+///
+/// ```c
+/// if (ucs_ch == '/') {
+///     if (altslash) {
+///         ucs_ch = altslash;
+/// ```
+///
+/// The Sleuth Kit (`HFS_U16U8_FLAG_REPLACE_SLASH`, `tsk/fs/hfs_dent.cpp`)
+/// and libfshfs (`libfshfs_name.c`: *"':' is stored as '/'"*) present names
+/// the same way.
+///
+/// A `:` already on disk is left alone, as xnu leaves it. macOS never writes
+/// one, since it stores a POSIX `:` as `/`; see [`resolve_path`] for how such
+/// a name is still found.
+pub fn name_to_path_component(name: &str) -> String {
+    name.replace('/', ":")
+}
+
+/// A POSIX path component as the on-disk name macOS would store: each `:`
+/// becomes `/`. The inverse of [`name_to_path_component`], from xnu's
+/// `utf8_decodestr` (`bsd/vfs/vfs_utfconv.c`):
+///
+/// ```c
+/// if (ucs_ch == altslash) {
+///     ucs_ch = '/';
+/// ```
+pub fn path_component_to_name(component: &str) -> String {
+    component.replace(':', "/")
+}
+
+/// The volume name: the name in the root folder's thread record.
+///
+/// HFS+ keeps no name in the volume header. The thread record keyed by
+/// (`kHFSRootFolderID`, empty name) holds the root folder's parent and name,
+/// and that name is the volume's. TN1150 ("Catalog File Data") says a thread
+/// record maps a CNID *"to the actual parent directory ID and name"*. xnu
+/// reads the volume name that way at mount, in `hfs_mounthfsplus`
+/// (`core/hfs_vfsutils.c` in apple-oss-distributions/hfs):
+///
+/// ```c
+/// retval = cat_idlookup(hfsmp, kHFSRootFolderID, 0, 0, &cndesc, &cnattr, NULL);
+/// ...
+/// bcopy(cndesc.cd_nameptr, vcb->vcbVN, min(255, cndesc.cd_namelen));
+/// ```
+///
+/// `cat_idlookup` reads the thread record, then the folder record it names,
+/// and fails if that record is missing. This does the same.
+///
+/// The name is returned as stored, without the `/` to `:` swap of
+/// [`name_to_path_component`]. Unlike directory listings, which decode names
+/// lossily, it is decoded strictly: a name that is not valid UTF-16 fails with
+/// [`HfsPlusError::CorruptedData`] rather than coming back altered.
+pub fn volume_name<R: Read + Seek>(
+    reader: &mut R,
+    vol: &VolumeHeader,
+    btree_header: &BTreeHeaderRecord,
+) -> Result<String> {
+    let comparator = make_catalog_comparator(CNID_ROOT_FOLDER, &[], vol.is_hfsx);
+    let Some((node, record_idx)) = btree::search_btree(reader, btree_header, &comparator)? else {
+        return Err(HfsPlusError::CorruptedData(
+            "the root folder has no thread record".into(),
+        ));
+    };
+    let record_data = node.record_data(record_idx)?;
+    let (_, record_offset) = parse_catalog_key(record_data)?;
+    let data = record_data
+        .get(record_offset..)
+        .ok_or_else(|| HfsPlusError::InvalidBTree("record data missing after key".into()))?;
+    let record_type = data
+        .get(0..2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .ok_or_else(|| HfsPlusError::InvalidBTree("catalog record too short".into()))?;
+    if record_type != RECORD_TYPE_FOLDER_THREAD {
+        return Err(HfsPlusError::CorruptedData(format!(
+            "the root folder's thread is record type 0x{record_type:04X}, not a folder thread"
+        )));
+    }
+    let mut cursor = Cursor::new(data);
+    cursor.set_position(2);
+    let (parent_id, name_u16) = parse_thread_body(&mut cursor)?;
+    if parent_id != CNID_ROOT_PARENT {
+        return Err(HfsPlusError::CorruptedData(format!(
+            "the root folder's thread names parent {parent_id}, not {CNID_ROOT_PARENT}"
+        )));
+    }
+    let name = String::from_utf16(&name_u16).map_err(|_| {
+        HfsPlusError::CorruptedData(format!(
+            "the volume name is not valid UTF-16: {name_u16:04X?}"
+        ))
+    })?;
+    match lookup_catalog(reader, vol, btree_header, CNID_ROOT_PARENT, &name)? {
+        Some(CatalogRecord::Folder(f)) if f.folder_id == CNID_ROOT_FOLDER => Ok(name),
+        _ => Err(HfsPlusError::CorruptedData(format!(
+            "the root folder's thread names {name:?}, which is not the root folder"
+        ))),
+    }
+}
+
 /// Resolve a path like "/Library/Extensions/foo.kext" to its catalog record.
-/// Returns (CatalogRecord, name_of_final_component).
+/// Returns (CatalogRecord, name_of_final_component), the name as stored on
+/// disk.
+///
+/// Components follow macOS's POSIX convention, the one
+/// [`crate::HfsVolume::walk`] produces: a `:` in a component stands for a
+/// `/` in the on-disk name (see [`path_component_to_name`]), so the file
+/// named `a/b` is the path `/a:b`. A component with a `:` that matches no
+/// such name is then tried verbatim, which reaches an on-disk name holding a
+/// literal `:` (xnu cannot open those; macOS never writes them). If a folder
+/// holds both `a/b` and `a:b`, `/a:b` is `a/b`; reach the other with
+/// [`lookup_catalog`].
 pub fn resolve_path<R: Read + Seek>(
     reader: &mut R,
     vol: &VolumeHeader,
@@ -557,10 +685,16 @@ pub fn resolve_path<R: Read + Seek>(
     let mut current_parent = CNID_ROOT_FOLDER;
 
     for (i, component) in components.iter().enumerate() {
-        match lookup_catalog(reader, vol, btree_header, current_parent, component)? {
+        let mut name = path_component_to_name(component);
+        let mut found = lookup_catalog(reader, vol, btree_header, current_parent, &name)?;
+        if found.is_none() && component.contains(':') {
+            name = component.to_string();
+            found = lookup_catalog(reader, vol, btree_header, current_parent, &name)?;
+        }
+        match found {
             Some(record) => {
                 if i == components.len() - 1 {
-                    return Ok((record, component.to_string()));
+                    return Ok((record, name));
                 }
                 match &record {
                     CatalogRecord::Folder(f) => {
@@ -570,7 +704,7 @@ pub fn resolve_path<R: Read + Seek>(
                         if i < components.len() - 1 {
                             return Err(HfsPlusError::NotADirectory(components[..=i].join("/")));
                         }
-                        return Ok((record, component.to_string()));
+                        return Ok((record, name));
                     }
                     _ => {
                         return Err(HfsPlusError::CorruptedData(
@@ -612,6 +746,15 @@ fn lookup_root_folder<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_components_swap_slash_and_colon() {
+        assert_eq!(name_to_path_component("a/b"), "a:b");
+        assert_eq!(path_component_to_name("a:b"), "a/b");
+        assert_eq!(name_to_path_component("plain"), "plain");
+        // A literal ':' on disk is presented as is, as xnu does.
+        assert_eq!(name_to_path_component("c:d"), "c:d");
+    }
 
     #[test]
     fn undecodable_key_is_an_error_not_a_miss() {

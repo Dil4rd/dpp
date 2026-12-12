@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `HfsVolume.walk` writes a `/` in an HFS+ name as `:`, as macOS does, and
+  paths read `:` as `/`, through `dpp` 0.8. Such files can now be read by the
+  path `walk` reports
+
 ## [0.5.2] - 2026-12-10
 
 ### Added

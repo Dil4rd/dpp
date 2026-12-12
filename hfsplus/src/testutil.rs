@@ -57,7 +57,8 @@ const NODE_KIND_HEADER: u8 = 0x01;
 const NODE_KIND_LEAF: u8 = 0xFF;
 
 struct FileEntry {
-    name: String,
+    /// UTF-16 code units, as stored: need not be valid UTF-16.
+    name: Vec<u16>,
     content: Vec<u8>,
     mode: u16,
     cnid: u32,
@@ -81,7 +82,7 @@ struct FileEntry {
 /// - Block 5: Attributes B-tree leaf node (all attribute records)
 /// - Block 6+: File data blocks, then resource fork blocks
 pub struct HfsPlusImageBuilder {
-    volume_name: String,
+    volume_name: Vec<u16>,
     files: Vec<FileEntry>,
     next_cnid: u32,
     block_size: usize,
@@ -97,7 +98,7 @@ impl HfsPlusImageBuilder {
     /// Create a new builder with volume name "TestVolume".
     pub fn new() -> Self {
         Self {
-            volume_name: "TestVolume".to_string(),
+            volume_name: "TestVolume".encode_utf16().collect(),
             files: Vec::new(),
             next_cnid: CNID_FIRST_USER,
             block_size: BLOCK_SIZE,
@@ -114,13 +115,35 @@ impl HfsPlusImageBuilder {
         self
     }
 
+    /// Name the volume `name` instead of "TestVolume". It is stored in the
+    /// root folder's record and thread record.
+    pub fn volume_name(&mut self, name: &str) -> &mut Self {
+        self.volume_name_utf16(&name.encode_utf16().collect::<Vec<_>>())
+    }
+
+    /// Like [`Self::volume_name`], with the name as raw UTF-16 code units,
+    /// which need not be valid UTF-16.
+    pub fn volume_name_utf16(&mut self, name: &[u16]) -> &mut Self {
+        self.volume_name = name.to_vec();
+        self
+    }
+
     /// Add a file to the root directory. `mode` is the Unix permission bits
     /// (e.g., 0o644). The S_IFREG bit is added automatically.
+    ///
+    /// `name` is the on-disk catalog name, written verbatim: it may contain
+    /// `/` or `:`.
     pub fn add_file(&mut self, name: &str, content: &[u8], mode: u16) -> &mut Self {
+        self.add_file_utf16(&name.encode_utf16().collect::<Vec<_>>(), content, mode)
+    }
+
+    /// Like [`Self::add_file`], with the name as raw UTF-16 code units,
+    /// which need not be valid UTF-16 (an unpaired surrogate, say).
+    pub fn add_file_utf16(&mut self, name: &[u16], content: &[u8], mode: u16) -> &mut Self {
         let cnid = self.next_cnid;
         self.next_cnid += 1;
         self.files.push(FileEntry {
-            name: name.to_string(),
+            name: name.to_vec(),
             content: content.to_vec(),
             mode,
             cnid,
@@ -293,17 +316,17 @@ impl HfsPlusImageBuilder {
         let mut records: Vec<Vec<u8>> = Vec::new();
 
         // 1. Root folder record: key=(1, volume_name)
-        records.push(build_catalog_entry(
+        records.push(build_catalog_entry_utf16(
             CNID_ROOT_PARENT,
             &self.volume_name,
             &build_folder_record(CNID_ROOT_FOLDER, self.files.len() as u32, 0o040755),
         ));
 
         // 2. Root folder thread: key=(2, "")
-        records.push(build_catalog_entry(
+        records.push(build_catalog_entry_utf16(
             CNID_ROOT_FOLDER,
-            "",
-            &build_thread_record(
+            &[],
+            &build_thread_record_utf16(
                 RECORD_TYPE_FOLDER_THREAD,
                 CNID_ROOT_PARENT,
                 &self.volume_name,
@@ -317,7 +340,7 @@ impl HfsPlusImageBuilder {
         for &(orig_idx, file) in &sorted {
             let (start_block, block_count) = file_blocks[orig_idx];
             let (rsrc_start, rsrc_count) = rsrc_blocks[orig_idx];
-            records.push(build_catalog_entry(
+            records.push(build_catalog_entry_utf16(
                 CNID_ROOT_FOLDER,
                 &file.name,
                 &build_file_record(
@@ -335,10 +358,10 @@ impl HfsPlusImageBuilder {
 
         // 4. File thread records: key=(cnid, "") in CNID order
         for file in &self.files {
-            records.push(build_catalog_entry(
+            records.push(build_catalog_entry_utf16(
                 file.cnid,
-                "",
-                &build_thread_record(RECORD_TYPE_FILE_THREAD, CNID_ROOT_FOLDER, &file.name),
+                &[],
+                &build_thread_record_utf16(RECORD_TYPE_FILE_THREAD, CNID_ROOT_FOLDER, &file.name),
             ));
         }
 
@@ -483,8 +506,17 @@ fn write_leaf_node(image: &mut [u8], offset: usize, records: &[Vec<u8>]) {
 // Catalog record builders
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn build_catalog_entry(parent_id: u32, name: &str, record_data: &[u8]) -> Vec<u8> {
-    let name_bytes = encode_utf16be(name);
+    build_catalog_entry_utf16(
+        parent_id,
+        &name.encode_utf16().collect::<Vec<_>>(),
+        record_data,
+    )
+}
+
+fn build_catalog_entry_utf16(parent_id: u32, name: &[u16], record_data: &[u8]) -> Vec<u8> {
+    let name_bytes = encode_u16be(name);
     let name_len = name_bytes.len() / 2;
     let key_length = 4 + 2 + name_bytes.len(); // parent_id + name_length + name
 
@@ -587,8 +619,17 @@ fn build_inline_attribute(file_id: u32, name: &str, value: &[u8]) -> Vec<u8> {
     buf
 }
 
+#[cfg(test)]
 fn build_thread_record(record_type: u16, parent_id: u32, name: &str) -> Vec<u8> {
-    let name_bytes = encode_utf16be(name);
+    build_thread_record_utf16(
+        record_type,
+        parent_id,
+        &name.encode_utf16().collect::<Vec<_>>(),
+    )
+}
+
+fn build_thread_record_utf16(record_type: u16, parent_id: u32, name: &[u16]) -> Vec<u8> {
+    let name_bytes = encode_u16be(name);
     let name_len = name_bytes.len() / 2;
 
     let mut buf = Vec::new();
@@ -634,6 +675,10 @@ fn push_fork_data(
 
 fn encode_utf16be(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(|cp| cp.to_be_bytes()).collect()
+}
+
+fn encode_u16be(units: &[u16]) -> Vec<u8> {
+    units.iter().flat_map(|cp| cp.to_be_bytes()).collect()
 }
 
 fn push_u16(buf: &mut Vec<u8>, val: u16) {

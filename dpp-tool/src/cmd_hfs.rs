@@ -27,13 +27,18 @@ pub(crate) fn run(
 fn info(dmg_path: &Path, mode: dpp::ExtractMode) -> Result<(), Box<dyn std::error::Error>> {
     let dmg_str = dmg_path.display();
     let mut pipeline = open_pipeline(dmg_path)?;
-    let hfs = open_hfs(&mut pipeline, mode)?;
+    let mut hfs = open_hfs(&mut pipeline, mode)?;
+    // A damaged root thread should not hide the rest of the header.
+    let name = hfs
+        .volume_name()
+        .unwrap_or_else(|e| format!("(unreadable: {e})"));
     let vh = hfs.volume_header();
 
     let (d, r) = (dim(), reset());
     header(&format!("HFS+ Volume: {dmg_str}"));
 
     section("Volume Header");
+    kv("Name", &name);
     let sig = if vh.is_hfsx {
         format!("HFSX {d}(case-sensitive){r}")
     } else {
@@ -170,10 +175,11 @@ fn print_tree(
         );
 
         if entry.kind == hfsplus::EntryKind::Directory && !entry.name.starts_with('.') {
+            let component = hfsplus::catalog::name_to_path_component(&entry.name);
             let child_path = if path == "/" {
-                format!("/{}", entry.name)
+                format!("/{component}")
             } else {
-                format!("{}/{}", path, entry.name)
+                format!("{path}/{component}")
             };
             print_tree(hfs, &child_path, &child_prefix, depth + 1, max_depth)?;
         }

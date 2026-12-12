@@ -16,7 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ApfsVolume::open_volume` mounts the volume in a given slot, with the same
   checksums, decompression and in-memory limit as `open`, which now shares its
   open sequence.
-- `superblock::APFS_VOL_ROLE_*` and `superblock::APFS_FS_UNENCRYPTED`.
+- `VolumeDetails` also reports `sealed`, `uuid` and `volume_group_id`.
+- `superblock::APFS_VOL_ROLE_*`, `APFS_FS_UNENCRYPTED` and
+  `APFS_INCOMPAT_SEALED_VOLUME`; `object::OBJECT_TYPE_FEXT_TREE`.
+
+### Fixed
+
+- Sealed volumes (the macOS System volume): file extents are read from the
+  fext tree, not the catalog. `read_file` used to return an empty file,
+  `open_file` zeros, and resource-fork-compressed files `CorruptedData`.
+- `read_file` and data-stream xattr reads fail with `CorruptedData` when the
+  extents end before the declared size, instead of returning a short buffer.
+  `read_file_to` still streams what exists and returns the shorter count;
+  `open_file` now fails with `UnexpectedEof` past the last extent rather than
+  inventing a zero-filled tail.
+- An extent at physical block 0 is a hole and reads as zeros, instead of
+  returning block 0 of the container.
 
 ## [0.5.0] - 2026-12-04
 

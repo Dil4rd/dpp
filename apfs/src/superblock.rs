@@ -106,6 +106,13 @@ impl NxSuperblock {
         let _test_type = cursor.read_u32::<LittleEndian>()?; // nx_test_type
         let max_file_systems = cursor.read_u32::<LittleEndian>()?;
 
+        // The on-disk `nx_fs_oid` array is fixed at NX_MAX_FILE_SYSTEMS
+        // slots, so a larger claim cannot hide a volume: the bytes after the
+        // array are `nx_counters`, not more slots.
+        // PROVISIONAL(anomaly-channel): a claim above the spec maximum is
+        // clamped without a report, so the caller never learns the superblock
+        // is out of spec. Blast radius is this one field; report it once there
+        // is somewhere to report to.
         let fs_count = std::cmp::min(max_file_systems as usize, NX_MAX_FILE_SYSTEMS);
         let mut fs_oids = Vec::with_capacity(fs_count);
         for _ in 0..fs_count {
@@ -146,8 +153,42 @@ impl NxSuperblock {
 /// (`APFS_FS_UNENCRYPTED`).
 pub const APFS_FS_UNENCRYPTED: u64 = 0x1;
 
+/// `apfs_incompatible_features` bit of a sealed volume
+/// (`APFS_INCOMPAT_SEALED_VOLUME`). Its file extents live in the physical
+/// fext tree at `apfs_fext_tree_oid`, not in the catalog.
+pub const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x20;
+
 /// Byte offset of `apfs_role` (a little-endian u16) in a volume superblock.
 const APFS_ROLE_OFFSET: usize = 0x3C4;
+/// Byte offset of `apfs_volume_group_id` (16 bytes).
+const APFS_VOLUME_GROUP_ID_OFFSET: usize = 0x3F0;
+/// Byte offset of `apfs_fext_tree_oid` (u64).
+const APFS_FEXT_TREE_OID_OFFSET: usize = 0x408;
+
+/// `N` bytes of a volume superblock at `offset`.
+fn field<const N: usize>(block: &[u8], offset: usize, name: &str) -> Result<[u8; N]> {
+    block
+        .get(offset..offset + N)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| {
+            ApfsError::CorruptedData(format!(
+                "volume superblock too short for {name}: {} bytes",
+                block.len()
+            ))
+        })
+}
+
+/// The raw `apfs_volume_group_id` of a volume superblock block. All zeros for
+/// a volume in no group.
+pub(crate) fn volume_group_id(block: &[u8]) -> Result<[u8; 16]> {
+    field(block, APFS_VOLUME_GROUP_ID_OFFSET, "apfs_volume_group_id")
+}
+
+/// The `apfs_fext_tree_oid` of a volume superblock block: the physical block
+/// of the fext tree root. Meaningful only for a sealed volume.
+pub(crate) fn fext_tree(block: &[u8]) -> Result<u64> {
+    field(block, APFS_FEXT_TREE_OID_OFFSET, "apfs_fext_tree_oid").map(u64::from_le_bytes)
+}
 
 // Volume roles (`apfs_role`), as in the Apple File System Reference and
 // linux-apfs-rw `apfs_raw.h`. A volume with no role, which includes any
@@ -189,16 +230,7 @@ pub const APFS_VOL_ROLE_PRELOGIN: u16 = 11 << APFS_VOLUME_ENUM_SHIFT;
 /// Read separately from [`ApfsSuperblock::parse`] because that struct's fields
 /// are public, so adding one would break callers that construct it.
 pub(crate) fn volume_role(block: &[u8]) -> Result<u16> {
-    let bytes: [u8; 2] = block
-        .get(APFS_ROLE_OFFSET..APFS_ROLE_OFFSET + 2)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| {
-            ApfsError::CorruptedData(format!(
-                "volume superblock too short for apfs_role: {} bytes",
-                block.len()
-            ))
-        })?;
-    Ok(u16::from_le_bytes(bytes))
+    field(block, APFS_ROLE_OFFSET, "apfs_role").map(u16::from_le_bytes)
 }
 
 /// Volume superblock (APSB) — one per filesystem within a container.

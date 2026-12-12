@@ -380,18 +380,27 @@ fn test_enumerate_volumes() {
     let entries = ApfsVolume::volumes(&mut reader).unwrap();
     let listed: Vec<_> = entries
         .iter()
-        .map(|e| (e.index, e.oid, e.details.as_ref().unwrap().clone()))
+        .map(|e| {
+            let d = e.details.as_ref().unwrap();
+            (
+                e.index,
+                e.oid,
+                d.name.as_str(),
+                d.role,
+                d.encrypted,
+                d.sealed,
+            )
+        })
         .collect();
     assert_eq!(
         listed,
         [(
             0,
             0x402,
-            VolumeDetails {
-                name: "Upscayl 2.15.0-universal".into(),
-                role: superblock::APFS_VOL_ROLE_NONE,
-                encrypted: false,
-            }
+            "Upscayl 2.15.0-universal",
+            APFS_VOL_ROLE_NONE,
+            false,
+            false
         )]
     );
 

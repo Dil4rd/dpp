@@ -168,3 +168,47 @@ fn test_fork_reader_seek_arithmetic_does_not_wrap() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(fork.seek(SeekFrom::End(-1)).unwrap(), u64::MAX - 1);
 }
+
+fn extent(logical_addr: u64, length: u64, phys_block_num: u64) -> FileExtentRecord {
+    FileExtentRecord {
+        logical_addr,
+        value: FileExtentVal {
+            flags_and_length: length,
+            phys_block_num,
+            crypto_id: 0,
+        },
+    }
+}
+
+/// Physical block 0 marks an explicit hole. It used to be read literally,
+/// returning the container superblock's bytes as file content.
+#[test]
+fn an_extent_at_physical_block_zero_is_a_hole() {
+    let mut disk = vec![b'S'; 4096];
+    disk.extend([b'D'; 4096]);
+    let extents = vec![extent(0, 4096, 0), extent(4096, 4096, 1)];
+    let mut expected = vec![0u8; 4096];
+    expected.extend([b'D'; 4096]);
+
+    let mut reader = std::io::Cursor::new(disk);
+    let mut out = Vec::new();
+    read_file_data(&mut reader, 4096, &extents, 8192, &mut out).unwrap();
+    assert_eq!(out, expected);
+
+    let mut fork = ApfsForkReader::new(&mut reader, 4096, extents, 8192);
+    let mut out = Vec::new();
+    fork.read_to_end(&mut out).unwrap();
+    assert_eq!(out, expected);
+}
+
+/// Past the last extent nothing shows the file extends that far, so the
+/// fork reader fails there instead of zero-filling a tail.
+#[test]
+fn the_fork_reader_fails_past_the_last_extent() {
+    let mut reader = std::io::Cursor::new(vec![b'D'; 8192]);
+    let mut fork = ApfsForkReader::new(&mut reader, 4096, vec![extent(0, 4096, 1)], 8192);
+    let mut out = Vec::new();
+    let err = fork.read_to_end(&mut out).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(out, vec![b'D'; 4096]);
+}

@@ -383,8 +383,7 @@ fn read_child<R: Read + Seek>(
     params: &BTreeParams,
 ) -> Result<(u64, BTreeNode)> {
     let child_block = resolve_child_oid(reader, child_oid, params.block_size, params.omap_root)?;
-    let (_, child_data) = object::read_object(reader, child_block, params.block_size)?;
-    let child = BTreeNode::parse(&child_data)?;
+    let child = read_node(reader, child_block, params)?;
     check_node_level(&child)?;
     if child.node_header.btn_level + 1 != parent.node_header.btn_level {
         return Err(ApfsError::InvalidBTree(format!(
@@ -402,6 +401,59 @@ struct BTreeParams {
     fixed_key_size: u32,
     fixed_val_size: u32,
     omap_root: Option<u64>,
+    /// When set, every node must be a physical B-tree node object of this
+    /// subtype; see [`read_node`].
+    subtype: Option<u32>,
+}
+
+/// Read a node block, verify its checksum and parse it.
+///
+/// With `params.subtype` set, the object header must also say this is a
+/// physical B-tree node (`OBJECT_TYPE_BTREE` or `OBJECT_TYPE_BTREE_NODE`) of
+/// that subtype. A physical tree's child pointers are raw block numbers, so
+/// without this check a stray pointer at any checksummed object (a volume
+/// superblock, an OMAP node) would be parsed as part of the tree.
+fn read_node<R: Read + Seek>(
+    reader: &mut R,
+    block: u64,
+    params: &BTreeParams,
+) -> Result<BTreeNode> {
+    let (header, data) = object::read_object(reader, block, params.block_size)?;
+    if let Some(subtype) = params.subtype {
+        let ty = header.object_type();
+        if !header.is_physical()
+            || !(ty == object::OBJECT_TYPE_BTREE || ty == object::OBJECT_TYPE_BTREE_NODE)
+            || header.subtype != subtype
+        {
+            return Err(ApfsError::InvalidBTree(format!(
+                "block {block} is not a physical B-tree node of subtype {subtype:#x} \
+                 (type {:#x}, subtype {:#x})",
+                header.type_and_flags, header.subtype
+            )));
+        }
+    }
+    BTreeNode::parse(&data)
+}
+
+/// Read and check a tree's root node, and settle the fixed key and value
+/// sizes: the root's BTreeInfo wins over the caller's defaults when it records
+/// them.
+fn read_root<R: Read + Seek>(
+    reader: &mut R,
+    root_block: u64,
+    mut params: BTreeParams,
+) -> Result<(BTreeNode, BTreeParams)> {
+    let node = read_node(reader, root_block, &params)?;
+    if let Some(ref info) = node.info {
+        if info.bt_fixed.bt_key_size > 0 {
+            params.fixed_key_size = info.bt_fixed.bt_key_size;
+        }
+        if info.bt_fixed.bt_val_size > 0 {
+            params.fixed_val_size = info.bt_fixed.bt_val_size;
+        }
+    }
+    check_node_level(&node)?;
+    Ok((node, params))
 }
 
 /// Resolve a child OID to a physical block number.
@@ -451,34 +503,14 @@ pub fn btree_lookup<R: Read + Seek, F>(
 where
     F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
 {
-    let (_, block_data) = object::read_object(reader, root_block, block_size)?;
-    let node = BTreeNode::parse(&block_data)?;
-
-    // Get fixed sizes from BTreeInfo if available (root node)
-    let (fks, fvs) = if let Some(ref info) = node.info {
-        (
-            if info.bt_fixed.bt_key_size > 0 {
-                info.bt_fixed.bt_key_size
-            } else {
-                fixed_key_size
-            },
-            if info.bt_fixed.bt_val_size > 0 {
-                info.bt_fixed.bt_val_size
-            } else {
-                fixed_val_size
-            },
-        )
-    } else {
-        (fixed_key_size, fixed_val_size)
-    };
-
     let params = BTreeParams {
         block_size,
-        fixed_key_size: fks,
-        fixed_val_size: fvs,
+        fixed_key_size,
+        fixed_val_size,
         omap_root,
+        subtype: None,
     };
-    check_node_level(&node)?;
+    let (node, params) = read_root(reader, root_block, params)?;
     btree_lookup_node(reader, &node, &params, compare_fn)
 }
 
@@ -592,33 +624,50 @@ pub fn btree_scan<R: Read + Seek, F>(
 where
     F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
 {
-    let (_, block_data) = object::read_object(reader, root_block, block_size)?;
-    let node = BTreeNode::parse(&block_data)?;
-
-    let (fks, fvs) = if let Some(ref info) = node.info {
-        (
-            if info.bt_fixed.bt_key_size > 0 {
-                info.bt_fixed.bt_key_size
-            } else {
-                fixed_key_size
-            },
-            if info.bt_fixed.bt_val_size > 0 {
-                info.bt_fixed.bt_val_size
-            } else {
-                fixed_val_size
-            },
-        )
-    } else {
-        (fixed_key_size, fixed_val_size)
-    };
-
     let params = BTreeParams {
         block_size,
-        fixed_key_size: fks,
-        fixed_val_size: fvs,
+        fixed_key_size,
+        fixed_val_size,
         omap_root,
+        subtype: None,
     };
-    check_node_level(&node)?;
+    scan_tree(reader, root_block, params, compare_fn)
+}
+
+/// [`btree_scan`] over a physical tree whose every node must be a B-tree node
+/// object of `subtype`. Same comparator contract.
+pub fn btree_scan_physical<R: Read + Seek, F>(
+    reader: &mut R,
+    root_block: u64,
+    block_size: u32,
+    fixed_key_size: u32,
+    fixed_val_size: u32,
+    compare_fn: &F,
+    subtype: u32,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>>
+where
+    F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+{
+    let params = BTreeParams {
+        block_size,
+        fixed_key_size,
+        fixed_val_size,
+        omap_root: None,
+        subtype: Some(subtype),
+    };
+    scan_tree(reader, root_block, params, compare_fn)
+}
+
+fn scan_tree<R: Read + Seek, F>(
+    reader: &mut R,
+    root_block: u64,
+    params: BTreeParams,
+    compare_fn: &F,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>>
+where
+    F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+{
+    let (node, params) = read_root(reader, root_block, params)?;
     let mut results = Vec::new();
     let mut visited = HashSet::from([root_block]);
     btree_scan_node(

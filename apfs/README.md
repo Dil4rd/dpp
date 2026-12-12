@@ -60,6 +60,7 @@ Parse APFS volumes from raw disk images on any platform — no kernel drivers or
 |---------|:-------:|-------|
 | Read-only volumes | ✓ | Full directory listing, file reading, metadata |
 | Multiple volumes | ✓ | `ApfsVolume::volumes` lists them, `open_volume` mounts any one; `open` mounts the first |
+| Sealed volumes | ✓ | File extents read from the fext tree; seal hashes not verified |
 | Extended attributes | ✓ | Embedded and data-stream values, including resource forks |
 | decmpfs compression | ✓ | Decompressed transparently by `read_file` |
 | Encryption | ❌ | Encrypted volumes not supported |
@@ -182,9 +183,9 @@ Container (NXSB)
 
 - **Read-only** — no write support
 - **No encryption** — cannot read FileVault or per-file encrypted volumes
-- **No compression** — transparent compression (lzvn, lzfse, zlib) not decompressed
 - **No snapshots** — snapshot browsing not implemented
-- **No extended attributes** — xattr values not exposed through the public API
+- **Sealed volumes read, not verified** — a sealed system volume's files are
+  read through its fext tree, but the seal's integrity hashes are not checked
 
 ## License
 

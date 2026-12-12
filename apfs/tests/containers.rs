@@ -4,18 +4,25 @@
 //! object map, and per volume a superblock, a volume object map and an empty
 //! catalog root. That is everything [`ApfsVolume::volumes`] and
 //! [`ApfsVolume::open_volume`] read.
+//!
+//! The sealed-volume tests further down build one volume by hand, with a
+//! catalog holding real records and a physical fext tree.
 
 use apfs::fletcher::fletcher64;
 use apfs::superblock::{
-    APFS_FS_UNENCRYPTED, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM, APSB_MAGIC, NX_MAGIC,
+    APFS_FS_UNENCRYPTED, APFS_INCOMPAT_SEALED_VOLUME, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM,
+    APSB_MAGIC, NX_MAGIC,
 };
-use apfs::{ApfsError, ApfsVolume, VolumeDetails};
-use std::io::Cursor;
+use apfs::{ApfsError, ApfsVolume};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 const BS: usize = 4096;
 const OBJ_VIRTUAL: u32 = 0x8000_0000;
 const TYPE_NX_SUPERBLOCK: u32 = 0x01;
 const TYPE_BTREE: u32 = 0x02;
+const TYPE_BTREE_NODE: u32 = 0x03;
+const TYPE_FEXT_TREE: u32 = 0x1F;
+const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
 const TYPE_OMAP: u32 = 0x0B;
 const TYPE_FS: u32 = 0x0D;
 const BTNODE_ROOT_LEAF: u16 = 0x0003;
@@ -101,16 +108,29 @@ struct Vol {
     name: &'static str,
     role: u16,
     fs_flags: u64,
+    incompat: u64,
+    uuid: [u8; 16],
+    group: [u8; 16],
+    /// Physical root of the fext tree; written only when non-zero.
+    fext_root: u64,
 }
 
 fn apsb(oid: u64, vol: &Vol, omap_block: u64) -> Vec<u8> {
     let mut block = object(oid, OBJ_VIRTUAL | TYPE_FS);
     put(&mut block, 0x20, &APSB_MAGIC.to_le_bytes());
     put(&mut block, 0x80, &omap_block.to_le_bytes());
+    put(&mut block, 0x38, &vol.incompat.to_le_bytes());
+    put(&mut block, 0x74, &(OBJ_VIRTUAL | TYPE_BTREE).to_le_bytes()); // root_tree_type
     put(&mut block, 0x88, &CATALOG_OID.to_le_bytes());
+    put(&mut block, 0xF0, &vol.uuid);
     put(&mut block, 0x108, &vol.fs_flags.to_le_bytes());
     put(&mut block, 0x2C0, vol.name.as_bytes());
     put(&mut block, 0x3C4, &vol.role.to_le_bytes());
+    put(&mut block, 0x3F0, &vol.group);
+    if vol.fext_root != 0 {
+        put(&mut block, 0x408, &vol.fext_root.to_le_bytes());
+        put(&mut block, 0x410, &TYPE_BTREE.to_le_bytes()); // physical
+    }
     seal(&mut block);
     block
 }
@@ -159,6 +179,10 @@ fn system() -> Vol {
         name: "Macintosh HD",
         role: APFS_VOL_ROLE_SYSTEM,
         fs_flags: APFS_FS_UNENCRYPTED,
+        incompat: 0,
+        uuid: [0x11; 16],
+        group: [0x99; 16],
+        fext_root: 0,
     }
 }
 
@@ -167,6 +191,10 @@ fn data() -> Vol {
         name: "Macintosh HD - Data",
         role: APFS_VOL_ROLE_DATA,
         fs_flags: 0,
+        incompat: 0,
+        uuid: [0x22; 16],
+        group: [0x99; 16],
+        fext_root: 0,
     }
 }
 
@@ -186,7 +214,11 @@ fn lists_every_volume_with_its_slot() {
 
     let listed: Vec<_> = entries
         .iter()
-        .map(|e| (e.index, e.oid, e.details.as_ref().unwrap().clone()))
+        .map(|e| {
+            let d = e.details.as_ref().unwrap();
+            let fields = (d.role, d.encrypted, d.sealed, d.uuid, d.volume_group_id);
+            (e.index, e.oid, d.name.as_str(), fields)
+        })
         .collect();
     assert_eq!(
         listed,
@@ -194,20 +226,14 @@ fn lists_every_volume_with_its_slot() {
             (
                 0,
                 vol_oid(0),
-                VolumeDetails {
-                    name: "Macintosh HD".into(),
-                    role: APFS_VOL_ROLE_SYSTEM,
-                    encrypted: false,
-                }
+                "Macintosh HD",
+                (APFS_VOL_ROLE_SYSTEM, false, false, [0x11; 16], [0x99; 16])
             ),
             (
                 2,
                 vol_oid(2),
-                VolumeDetails {
-                    name: "Macintosh HD - Data".into(),
-                    role: APFS_VOL_ROLE_DATA,
-                    encrypted: true,
-                }
+                "Macintosh HD - Data",
+                (APFS_VOL_ROLE_DATA, true, false, [0x22; 16], [0x99; 16])
             ),
         ]
     );
@@ -331,4 +357,303 @@ fn a_huge_max_file_systems_lists_only_real_slots() {
     seal(&mut blocks[0]);
     let entries = ApfsVolume::volumes(&mut disk(&blocks)).unwrap();
     assert_eq!(entries.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Sealed volumes: file extents in a physical fext tree, not the catalog.
+// ---------------------------------------------------------------------------
+
+/// Little-endian concatenation of u64 words.
+fn words(values: &[u64]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A physical fixed-size-KV node of the fext tree: 16-byte keys, 16-byte
+/// leaf values or 8-byte child block numbers. The root gets a BTreeInfo.
+fn fext_node(root: bool, level: u16, entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let ty = if root { TYPE_BTREE } else { TYPE_BTREE_NODE };
+    let mut block = object(0, ty);
+    put(&mut block, 28, &TYPE_FEXT_TREE.to_le_bytes());
+    let n = entries.len();
+    let mut flags = BTNODE_FIXED_KV_SIZE;
+    if root {
+        flags |= 0x0001;
+    }
+    if level == 0 {
+        flags |= 0x0002;
+    }
+    let nh = 32;
+    put(&mut block, nh, &flags.to_le_bytes());
+    put(&mut block, nh + 2, &level.to_le_bytes());
+    put(&mut block, nh + 4, &(n as u32).to_le_bytes());
+    put(&mut block, nh + 10, &((4 * n) as u16).to_le_bytes());
+    let toc = nh + 24;
+    let key_area = toc + 4 * n;
+    let val_end = if root { BS - 40 } else { BS };
+    for (i, (key, val)) in entries.iter().enumerate() {
+        let val_off = (i + 1) * val.len();
+        put(&mut block, toc + 4 * i, &((16 * i) as u16).to_le_bytes());
+        put(&mut block, toc + 4 * i + 2, &(val_off as u16).to_le_bytes());
+        put(&mut block, key_area + 16 * i, key);
+        put(&mut block, val_end - val_off, val);
+    }
+    if root {
+        put(&mut block, val_end, &0u32.to_le_bytes());
+        put(&mut block, val_end + 4, &(BS as u32).to_le_bytes());
+        put(&mut block, val_end + 8, &16u32.to_le_bytes());
+        put(&mut block, val_end + 12, &16u32.to_le_bytes());
+    }
+    seal(&mut block);
+    block
+}
+
+/// A fext leaf record: `(private_id, logical_addr) -> (length, phys_block)`.
+fn fext(private_id: u64, logical: u64, len: u64, phys: u64) -> (Vec<u8>, Vec<u8>) {
+    (words(&[private_id, logical]), words(&[len, phys]))
+}
+
+fn cat_key(oid: u64, j_type: u64) -> Vec<u8> {
+    (oid | (j_type << 60)).to_le_bytes().to_vec()
+}
+
+fn drec(parent: u64, name: &str, file_id: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut key = cat_key(parent, 9);
+    key.extend(((name.len() + 1) as u32).to_le_bytes());
+    key.extend(name.as_bytes());
+    key.push(0);
+    let mut val = words(&[file_id, 0]);
+    val.extend(8u16.to_le_bytes()); // DT_REG
+    (key, val)
+}
+
+/// A regular-file inode whose data stream is `private_id`, `size` bytes.
+fn inode(oid: u64, private_id: u64, size: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut val = vec![0u8; 92];
+    put(&mut val, 0, &2u64.to_le_bytes());
+    put(&mut val, 8, &private_id.to_le_bytes());
+    put(&mut val, 56, &1u32.to_le_bytes()); // nlink
+    put(&mut val, 80, &0o100644u16.to_le_bytes());
+    // xf_blob: one INO_EXT_TYPE_DSTREAM field of 40 bytes.
+    val.extend(1u16.to_le_bytes());
+    val.extend(40u16.to_le_bytes());
+    val.extend([8u8, 0]);
+    val.extend(40u16.to_le_bytes());
+    val.extend(words(&[size, size, 0, 0, 0]));
+    (cat_key(oid, 3), val)
+}
+
+/// A data-stream xattr on `oid` whose stream is `obj_id`, `size` bytes.
+fn xattr_stream(oid: u64, name: &str, obj_id: u64, size: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut key = cat_key(oid, 4);
+    key.extend(((name.len() + 1) as u16).to_le_bytes());
+    key.extend(name.as_bytes());
+    key.push(0);
+    let mut val = 1u16.to_le_bytes().to_vec(); // XATTR_DATA_STREAM
+    val.extend(48u16.to_le_bytes());
+    val.extend(words(&[obj_id, size, size, 0, 0, 0]));
+    (key, val)
+}
+
+/// A catalog file extent record (`j_file_extent_key_t`/`_val_t`).
+fn cat_extent(private_id: u64, logical: u64, len: u64, phys: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut key = cat_key(private_id, 8);
+    key.extend(logical.to_le_bytes());
+    (key, words(&[len, phys, 0]))
+}
+
+const RSRC: &str = "com.apple.ResourceFork";
+const F_SIZE: u64 = 10_000;
+const FEXT_ROOT: usize = 7;
+const FEXT_LEAF: usize = 8;
+
+/// One sealed volume.
+///
+/// `/f` (inode 16, stream 16) is 10 000 bytes over three fext extents: 4 KiB
+/// of `A`, an explicit 4 KiB hole (physical block 0), then `B`. It also has a
+/// 4 KiB resource fork (stream 18) of `R`. `/short` (inode 17, stream 17)
+/// claims 8 KiB but its only extent holds 4 KiB.
+///
+/// The catalog also holds a decoy extent for stream 16 pointing at `X`, which
+/// is what an unsealed read would find.
+///
+/// Blocks: 0 NXSB, 1-2 container OMAP, 3 APSB, 4-5 volume OMAP, 6 catalog,
+/// 7 fext root, 8-9 fext leaves, 10-12 data `A`, `B`, `R`, 13-15 `X`.
+fn sealed_container() -> Vec<Vec<u8>> {
+    let vol = Vol {
+        incompat: APFS_INCOMPAT_SEALED_VOLUME,
+        fext_root: FEXT_ROOT as u64,
+        ..system()
+    };
+    let catalog = root_leaf(&[
+        drec(2, "f", 16),
+        drec(2, "short", 17),
+        inode(16, 16, F_SIZE),
+        xattr_stream(16, RSRC, 18, 4096),
+        cat_extent(16, 0, 12288, 13),
+        inode(17, 17, 8192),
+    ]);
+    let leaf_a = fext_node(
+        false,
+        0,
+        &[
+            fext(16, 0, 4096, 10),
+            fext(16, 4096, 4096, 0),
+            fext(16, 8192, 4096, 11),
+        ],
+    );
+    let leaf_b = fext_node(false, 0, &[fext(17, 0, 4096, 10), fext(18, 0, 4096, 12)]);
+    let root = fext_node(
+        true,
+        1,
+        &[
+            (words(&[16, 0]), words(&[FEXT_LEAF as u64])),
+            (words(&[17, 0]), words(&[FEXT_LEAF as u64 + 1])),
+        ],
+    );
+
+    let mut nxsb = object(1, TYPE_NX_SUPERBLOCK);
+    put(&mut nxsb, 0x20, &NX_MAGIC.to_le_bytes());
+    put(&mut nxsb, 0x24, &(BS as u32).to_le_bytes());
+    put(&mut nxsb, 0x28, &16u64.to_le_bytes());
+    put(&mut nxsb, 0xA0, &1u64.to_le_bytes());
+    put(&mut nxsb, 0xB4, &1u32.to_le_bytes());
+    put(&mut nxsb, 0xB8, &vol_oid(0).to_le_bytes());
+    seal(&mut nxsb);
+
+    vec![
+        nxsb,
+        omap(2),
+        omap_tree(&[(vol_oid(0), 3)]),
+        apsb(vol_oid(0), &vol, 4),
+        omap(5),
+        omap_tree(&[(CATALOG_OID, 6)]),
+        catalog,
+        root,
+        leaf_a,
+        leaf_b,
+        vec![b'A'; BS],
+        vec![b'B'; BS],
+        vec![b'R'; BS],
+        vec![b'X'; 3 * BS],
+    ]
+}
+
+fn expected_f() -> Vec<u8> {
+    let mut f = vec![b'A'; 4096];
+    f.extend([0u8; 4096]);
+    f.extend(vec![b'B'; F_SIZE as usize - 8192]);
+    f
+}
+
+fn open_sealed(blocks: &[Vec<u8>]) -> ApfsVolume<Cursor<Vec<u8>>> {
+    ApfsVolume::open(disk(blocks)).unwrap()
+}
+
+#[test]
+fn a_sealed_volume_is_listed_as_sealed() {
+    let entries = ApfsVolume::volumes(&mut disk(&sealed_container())).unwrap();
+    assert!(entries[0].details.as_ref().unwrap().sealed);
+}
+
+#[test]
+fn sealed_read_file_uses_the_fext_tree() {
+    let mut vol = open_sealed(&sealed_container());
+    assert_eq!(vol.read_file("/f").unwrap(), expected_f());
+}
+
+#[test]
+fn sealed_read_file_to_uses_the_fext_tree() {
+    let mut vol = open_sealed(&sealed_container());
+    let mut out = Vec::new();
+    assert_eq!(vol.read_file_to("/f", &mut out).unwrap(), F_SIZE);
+    assert_eq!(out, expected_f());
+}
+
+#[test]
+fn sealed_open_file_uses_the_fext_tree() {
+    let mut vol = open_sealed(&sealed_container());
+    let mut fork = vol.open_file("/f").unwrap();
+    let mut out = Vec::new();
+    fork.read_to_end(&mut out).unwrap();
+    assert_eq!(out, expected_f());
+
+    // Inside the explicit hole.
+    fork.seek(SeekFrom::Start(5000)).unwrap();
+    let mut buf = [0xFFu8; 8];
+    fork.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, [0; 8]);
+}
+
+/// Resource forks, and so decmpfs resource-fork payloads, are data streams
+/// whose extents are in the fext tree too.
+#[test]
+fn sealed_data_stream_xattr_uses_the_fext_tree() {
+    let mut vol = open_sealed(&sealed_container());
+    assert_eq!(vol.get_xattr("/f", RSRC).unwrap(), Some(vec![b'R'; 4096]));
+}
+
+/// The same image with the sealed flag cleared reads the catalog's extents
+/// instead, which is how the fext tree was missed before.
+#[test]
+fn an_unsealed_volume_reads_catalog_extents() {
+    let mut blocks = sealed_container();
+    blocks[3][0x38] = 0;
+    seal(&mut blocks[3]);
+    let mut vol = open_sealed(&blocks);
+    assert_eq!(vol.read_file("/f").unwrap(), vec![b'X'; F_SIZE as usize]);
+}
+
+#[test]
+fn a_corrupt_fext_node_fails_its_checksum() {
+    let mut blocks = sealed_container();
+    blocks[FEXT_LEAF][100] ^= 0xFF;
+    let mut vol = open_sealed(&blocks);
+
+    let err = vol.read_file("/f").err();
+    assert!(matches!(err, Some(ApfsError::InvalidChecksum)), "{err:?}");
+    let err = vol.open_file("/f").err();
+    assert!(matches!(err, Some(ApfsError::InvalidChecksum)), "{err:?}");
+}
+
+/// A child pointer at a checksummed object of another kind is refused rather
+/// than parsed as part of the tree.
+#[test]
+fn a_fext_node_of_the_wrong_subtype_is_refused() {
+    let mut blocks = sealed_container();
+    blocks[FEXT_LEAF][28..32].copy_from_slice(&0x0Bu32.to_le_bytes()); // OMAP
+    seal(&mut blocks[FEXT_LEAF]);
+    let mut vol = open_sealed(&blocks);
+    let err = vol.read_file("/f").err();
+    assert!(matches!(err, Some(ApfsError::InvalidBTree(_))), "{err:?}");
+}
+
+/// `read_file` cannot return part of a file as the file. `read_file_to`
+/// streams what exists and returns the short count; `open_file` reads up to
+/// the last extent, then fails. This asymmetry is intended.
+#[test]
+fn a_file_shorter_than_its_extents_is_an_error_for_read_file_only() {
+    let mut vol = open_sealed(&sealed_container());
+
+    let err = vol.read_file("/short").err();
+    assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
+
+    let mut out = Vec::new();
+    assert_eq!(vol.read_file_to("/short", &mut out).unwrap(), 4096);
+    assert_eq!(out, vec![b'A'; 4096]);
+
+    let mut fork = vol.open_file("/short").unwrap();
+    let mut out = Vec::new();
+    let err = fork.read_to_end(&mut out).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(out, vec![b'A'; 4096]);
+}
+
+/// Block 0 is the container superblock, never a fext tree root.
+#[test]
+fn a_sealed_volume_without_a_fext_tree_is_corrupt() {
+    let mut blocks = sealed_container();
+    blocks[3][0x408..0x410].fill(0);
+    seal(&mut blocks[3]);
+    let err = ApfsVolume::open(disk(&blocks)).err();
+    assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
 }

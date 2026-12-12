@@ -12,6 +12,7 @@ pub const OBJECT_TYPE_SPACEMAN: u32 = 0x05;
 pub const OBJECT_TYPE_OMAP: u32 = 0x0B;
 pub const OBJECT_TYPE_CHECKPOINT_MAP: u32 = 0x0C;
 pub const OBJECT_TYPE_FS: u32 = 0x0D;
+pub const OBJECT_TYPE_FEXT_TREE: u32 = 0x1F;
 
 // Object flag masks (upper 16 bits of type_and_flags)
 pub const OBJ_PHYSICAL: u32 = 0x00000000;

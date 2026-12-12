@@ -1,7 +1,75 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use crate::catalog::FileExtentRecord;
+use crate::btree;
+use crate::catalog::{FileExtentRecord, FileExtentVal};
 use crate::error::{ApfsError, Result};
+use crate::object;
+
+/// `fext_tree_key_t` and `fext_tree_val_t` are both 16 bytes: `(private_id,
+/// logical_addr)` and `(len_and_flags, phys_block_num)`, all little-endian u64.
+const FEXT_KEY_SIZE: usize = 16;
+const FEXT_VAL_SIZE: usize = 16;
+
+/// The file extents of `private_id` from a sealed volume's fext tree.
+///
+/// Sealed volumes keep file extents out of the catalog, in a physical B-tree
+/// at `apfs_fext_tree_oid` keyed by `(private_id, logical_addr)` and read
+/// without the object map (linux-apfs-rw `apfs_extent_read`, which branches on
+/// `apfs_is_sealed`). The records carry no crypto id; sealed volumes are not
+/// per-extent encrypted, so it reads as 0, as linux-apfs-rw sets it.
+pub(crate) fn lookup_fext_extents<R: Read + Seek>(
+    reader: &mut R,
+    fext_root: u64,
+    block_size: u32,
+    private_id: u64,
+) -> Result<Vec<FileExtentRecord>> {
+    let compare_fn = |key: &[u8]| -> Result<std::cmp::Ordering> {
+        let id = key
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| {
+                ApfsError::CorruptedData(format!("fext key too short: {} bytes", key.len()))
+            })?;
+        Ok(id.cmp(&private_id))
+    };
+    let entries = btree::btree_scan_physical(
+        reader,
+        fext_root,
+        block_size,
+        FEXT_KEY_SIZE as u32,
+        FEXT_VAL_SIZE as u32,
+        &compare_fn,
+        object::OBJECT_TYPE_FEXT_TREE,
+    )?;
+
+    entries
+        .iter()
+        .map(|(key, val)| {
+            // linux-apfs-rw rejects any other length as corrupt too.
+            if key.len() != FEXT_KEY_SIZE || val.len() != FEXT_VAL_SIZE {
+                return Err(ApfsError::CorruptedData(format!(
+                    "fext record for {private_id} has a {}-byte key and {}-byte value",
+                    key.len(),
+                    val.len()
+                )));
+            }
+            let u64_at = |b: &[u8], at: usize| {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(&b[at..at + 8]);
+                u64::from_le_bytes(word)
+            };
+            Ok(FileExtentRecord {
+                logical_addr: u64_at(key, 8),
+                value: FileExtentVal {
+                    flags_and_length: u64_at(val, 0),
+                    phys_block_num: u64_at(val, 8),
+                    crypto_id: 0,
+                },
+            })
+        })
+        .collect()
+}
 
 /// Write `count` zero bytes to `writer`, reusing `scratch` as the source.
 fn write_hole<W: Write>(writer: &mut W, mut count: u64, scratch: &[u8]) -> Result<()> {
@@ -20,7 +88,12 @@ fn write_hole<W: Write>(writer: &mut W, mut count: u64, scratch: &[u8]) -> Resul
 /// than at the running sum of the lengths before it, so a sparse file's
 /// extents land where they belong. A gap between two extents is a hole, and a
 /// hole reads as zeros: an extent exists beyond it, so the file genuinely
-/// extends across the gap and simply has no backing store there.
+/// extends across the gap and simply has no backing store there. An extent
+/// whose physical block is 0 is an explicit hole and reads as zeros too
+/// (linux-apfs-rw `apfs_ext_is_hole`: `return extent->phys_block_num == 0;`).
+///
+/// Returns fewer than `logical_size` bytes when no extent covers the end of
+/// the file; see the note at the end of the function.
 pub fn read_file_data<R: Read + Seek, W: Write>(
     reader: &mut R,
     block_size: u32,
@@ -71,6 +144,14 @@ pub fn read_file_data<R: Read + Seek, W: Write>(
             continue;
         }
 
+        // An explicit hole: zeros, not block 0 of the container.
+        if record.value.phys_block_num == 0 {
+            let len = (extent_length - skip).min(logical_size - bytes_written);
+            write_hole(writer, len, &zeros)?;
+            bytes_written += len;
+            continue;
+        }
+
         let phys_start = record
             .value
             .phys_block_num
@@ -116,8 +197,9 @@ pub fn read_file_data<R: Read + Seek, W: Write>(
 pub struct ApfsForkReader<'a, R: Read + Seek> {
     reader: &'a mut R,
     logical_size: u64,
-    /// (logical_start, physical_start, length_bytes)
-    extent_map: Vec<(u64, u64, u64)>,
+    /// (logical_start, physical_start, length_bytes); `None` for an explicit
+    /// hole (physical block 0).
+    extent_map: Vec<(u64, Option<u64>, u64)>,
     position: u64,
 }
 
@@ -136,8 +218,12 @@ impl<'a, R: Read + Seek> ApfsForkReader<'a, R> {
             if length == 0 {
                 continue;
             }
+            if record.value.phys_block_num == 0 {
+                extent_map.push((record.logical_addr, None, length));
+                continue;
+            }
             let physical_start = match record.value.phys_block_num.checked_mul(block_size) {
-                Some(start) => start,
+                Some(start) => Some(start),
                 // A block number that cannot be addressed cannot be read from
                 // either. Drop the extent rather than seeking somewhere else.
                 // PROVISIONAL(anomaly-channel): dropped silently, turning the
@@ -167,32 +253,48 @@ impl<'a, R: Read + Seek> ApfsForkReader<'a, R> {
             // still bounds the arithmetic below correctly.
             let log_end = log_start.saturating_add(length);
             if logical_offset >= log_start && logical_offset < log_end {
-                return Mapping::Data {
-                    physical: phys_start.saturating_add(logical_offset - log_start),
-                    available: log_end - logical_offset,
+                let available = log_end - logical_offset;
+                return match phys_start {
+                    Some(phys_start) => Mapping::Data {
+                        physical: phys_start.saturating_add(logical_offset - log_start),
+                        available,
+                    },
+                    None => Mapping::Hole { available },
                 };
             }
         }
 
-        // Not backed by any extent: a hole running to the next extent, or to
-        // the end of the file if none follows.
-        let next_start = self
+        // Not backed by any extent: a hole running to the next extent. With
+        // no extent after it, nothing shows the file extends this far, so it
+        // is a missing tail rather than a hole; see `Mapping::Missing`.
+        match self
             .extent_map
             .iter()
             .map(|&(log_start, _, _)| log_start)
             .filter(|&log_start| log_start > logical_offset)
             .min()
-            .unwrap_or(self.logical_size);
-        Mapping::Hole {
-            available: next_start.saturating_sub(logical_offset),
+        {
+            Some(next_start) => Mapping::Hole {
+                available: next_start - logical_offset,
+            },
+            None => Mapping::Missing,
         }
     }
 }
 
 /// What backs a given logical offset in a fork.
 enum Mapping {
-    Data { physical: u64, available: u64 },
-    Hole { available: u64 },
+    Data {
+        physical: u64,
+        available: u64,
+    },
+    Hole {
+        available: u64,
+    },
+    /// Past the last extent but inside the logical size. A read here fails
+    /// with `UnexpectedEof`, as `read_file` fails on the same shortfall:
+    /// zero-filling would fabricate a tail indistinguishable from data.
+    Missing,
 }
 
 impl<R: Read + Seek> Read for ApfsForkReader<'_, R> {
@@ -228,6 +330,17 @@ impl<R: Read + Seek> Read for ApfsForkReader<'_, R> {
                     let chunk_size = wanted.min(available) as usize;
                     buf[total_read..total_read + chunk_size].fill(0);
                     chunk_size
+                }
+                // Return what was read so far; the next read reports the gap.
+                Mapping::Missing if total_read > 0 => break,
+                Mapping::Missing => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "no extent covers offset {logical_pos} of a {}-byte fork",
+                            self.logical_size
+                        ),
+                    ));
                 }
             };
 

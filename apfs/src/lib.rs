@@ -96,6 +96,7 @@ pub struct VolumeInfo {
 /// nothing about whether the volume's catalog is readable: open it with
 /// [`ApfsVolume::open_volume`] for that.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct VolumeEntry {
     /// Slot of the volume in the container superblock's `nx_fs_oid` array.
     /// Pass it to [`ApfsVolume::open_volume`]. Empty slots are not listed, so
@@ -112,6 +113,7 @@ pub struct VolumeEntry {
 /// Identifying fields of a volume superblock, as listed by
 /// [`ApfsVolume::volumes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VolumeDetails {
     /// Volume name. Decoded as [`VolumeInfo::name`] is.
     pub name: String,
@@ -123,6 +125,16 @@ pub struct VolumeDetails {
     /// cannot decrypt, so opening an encrypted volume fails or reads garbage
     /// once it reaches the catalog.
     pub encrypted: bool,
+    /// The superblock sets `APFS_INCOMPAT_SEALED_VOLUME`: a signed system
+    /// volume, whose file extents live in a separate fext tree. Read like any
+    /// other volume.
+    pub sealed: bool,
+    /// The volume's own UUID (`apfs_vol_uuid`).
+    pub uuid: [u8; 16],
+    /// Raw `apfs_volume_group_id`: shared by the System and Data volumes of
+    /// one installation, and the name of that installation's folder in the
+    /// Preboot volume. All zeros for a volume in no group.
+    pub volume_group_id: [u8; 16],
 }
 
 /// The container-level state every volume open starts from.
@@ -139,11 +151,8 @@ impl Container {
         let nxsb = superblock::find_latest_nxsb(reader, &nxsb)?;
         let block_size = nxsb.block_size;
         let omap_root = omap::read_omap_tree_root(reader, nxsb.omap_oid, block_size)?;
-        // `fs_oids` holds at most NX_MAX_FILE_SYSTEMS entries, however large
-        // `max_file_systems` claims to be. PROVISIONAL(anomaly-channel): a
-        // larger claim is clamped in `NxSuperblock::parse` without a report,
-        // and slots past a smaller claim are never read. Both are invisible to
-        // a caller listing volumes until there is somewhere to report to.
+        // At most NX_MAX_FILE_SYSTEMS slots; see the clamp in
+        // `NxSuperblock::parse`.
         Ok(Container {
             block_size,
             omap_root,
@@ -177,9 +186,12 @@ impl Container {
     fn volume_details<R: Read + Seek>(&self, reader: &mut R, oid: u64) -> Result<VolumeDetails> {
         let (sb, data) = self.volume_superblock(reader, oid)?;
         Ok(VolumeDetails {
-            name: sb.volume_name,
             role: superblock::volume_role(&data)?,
             encrypted: sb.fs_flags & superblock::APFS_FS_UNENCRYPTED == 0,
+            sealed: sb.incompatible_features & superblock::APFS_INCOMPAT_SEALED_VOLUME != 0,
+            uuid: sb.uuid,
+            volume_group_id: superblock::volume_group_id(&data)?,
+            name: sb.volume_name,
         })
     }
 }
@@ -204,9 +216,13 @@ fn classify(names: Vec<String>) -> Vec<XattrEntry> {
 /// High-level read-only APFS volume reader
 pub struct ApfsVolume<R: Read + Seek> {
     reader: R,
-    block_size: u32,
     vol_omap_root_block: u64,
     catalog_root_block: u64,
+    /// Physical root of the fext tree on a sealed volume, which holds its file
+    /// extents in place of the catalog; `None` on an unsealed one.
+    /// Block 0 is the container superblock, so a root there is refused at
+    /// open and the niche keeps the field the size of a `u64`.
+    fext_root: Option<std::num::NonZeroU64>,
     info: VolumeInfo,
     /// Largest file [`Self::read_file`] will buffer in memory, and largest
     /// extended attribute any read loads; `None` is unbounded.
@@ -268,7 +284,12 @@ fn read_xattr_stream<R: Read + Seek>(
     // from the extents.
     let cap = usize::try_from(size).unwrap_or(0).min(1 << 20);
     let mut data = Vec::with_capacity(cap);
-    extents::read_file_data(reader, block_size, extents, size, &mut data)?;
+    let read = extents::read_file_data(reader, block_size, extents, size, &mut data)?;
+    if read < size {
+        return Err(ApfsError::CorruptedData(format!(
+            "xattr data stream declares {size} bytes but its extents yield {read}"
+        )));
+    }
     Ok(data)
 }
 
@@ -444,7 +465,28 @@ impl<R: Read + Seek> ApfsVolume<R> {
     fn mount(mut reader: R, container: &Container, index: usize) -> Result<Self> {
         let block_size = container.block_size;
         let vol_oid = container.oid_at(index)?;
-        let (vol_sb, _) = container.volume_superblock(&mut reader, vol_oid)?;
+        let (vol_sb, vol_data) = container.volume_superblock(&mut reader, vol_oid)?;
+
+        // The catalog is always resolved through the volume OMAP, as
+        // linux-apfs-rw does (`apfs_read_node(..., APFS_OBJ_VIRTUAL, ...)`).
+        // `root_tree_type` is not consulted: tests/appfs.raw, written by
+        // macOS, stores 0x2 there (no OBJ_VIRTUAL bit) for a catalog that
+        // resolves only through the OMAP, so the field cannot be trusted to
+        // refuse anything.
+        //
+        // A sealed volume's file extents are in the fext tree instead of the
+        // catalog. Its `apfs_fext_tree_type` is likewise not consulted
+        // (linux-apfs-rw ignores it too); every node read from the tree is
+        // checked to be a physical B-tree node of subtype FEXT_TREE instead.
+        let fext_root =
+            if vol_sb.incompatible_features & superblock::APFS_INCOMPAT_SEALED_VOLUME != 0 {
+                let root = superblock::fext_tree(&vol_data)?;
+                Some(std::num::NonZeroU64::new(root).ok_or_else(|| {
+                    ApfsError::CorruptedData("sealed volume has no fext tree".into())
+                })?)
+            } else {
+                None
+            };
 
         let vol_omap_root_block =
             omap::read_omap_tree_root(&mut reader, vol_sb.omap_oid, block_size)?;
@@ -465,12 +507,32 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
         Ok(ApfsVolume {
             reader,
-            block_size,
             vol_omap_root_block,
             catalog_root_block,
+            fext_root,
             info,
             max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
         })
+    }
+
+    /// The extents of the data stream `private_id`: from the fext tree on a
+    /// sealed volume, from the catalog otherwise.
+    fn file_extents(&mut self, private_id: u64) -> Result<Vec<catalog::FileExtentRecord>> {
+        match self.fext_root {
+            Some(root) => extents::lookup_fext_extents(
+                &mut self.reader,
+                root.get(),
+                self.info.block_size,
+                private_id,
+            ),
+            None => catalog::lookup_extents(
+                &mut self.reader,
+                self.catalog_root_block,
+                self.vol_omap_root_block,
+                self.info.block_size,
+                private_id,
+            ),
+        }
     }
 
     /// Set the largest file [`Self::read_file`] will buffer in memory, and the
@@ -495,7 +557,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
                 &mut self.reader,
                 self.catalog_root_block,
                 self.vol_omap_root_block,
-                self.block_size,
+                self.info.block_size,
                 path,
             )?;
             if inode.kind() != catalog::INODE_DIR_TYPE {
@@ -514,7 +576,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             parent,
         )?;
         self.resolve_entry_sizes(&mut entries)?;
@@ -551,16 +613,21 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// [`ApfsError::OutputTooLarge`] before its contents are read. Resolving
     /// the size reads the file's decmpfs attribute, which the same limit
     /// bounds. The streaming readers do not limit file contents.
+    ///
+    /// Fails with [`ApfsError::CorruptedData`] when the file's extents end
+    /// before its size: a `Vec` cannot say "complete except for a missing
+    /// tail", so a short buffer is never returned as the file. Holes inside
+    /// the size read as zeros.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let (oid, inode) = catalog::resolve_path(
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
         let mut buf = Vec::new();
-        self.read_inode(oid, &inode, &mut buf, self.max_in_memory)?;
+        self.read_inode(oid, &inode, &mut buf, self.max_in_memory, true)?;
         Ok(buf)
     }
 
@@ -572,7 +639,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             oid,
             catalog::SYMLINK_XATTR_NAME,
         )?
@@ -593,7 +660,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
         self.read_xattr(oid, name)
@@ -610,14 +677,14 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
         let names = catalog::list_xattr_names(
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             oid,
         )?;
         Ok(classify(names))
@@ -628,7 +695,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             oid,
             name,
         )?;
@@ -637,16 +704,10 @@ impl<R: Read + Seek> ApfsVolume<R> {
             None => Ok(None),
             Some(catalog::XattrValue::Embedded(data)) => Ok(Some(data)),
             Some(catalog::XattrValue::DataStream { obj_id, size }) => {
-                let extents = catalog::lookup_extents(
-                    &mut self.reader,
-                    self.catalog_root_block,
-                    self.vol_omap_root_block,
-                    self.block_size,
-                    obj_id,
-                )?;
+                let extents = self.file_extents(obj_id)?;
                 read_xattr_stream(
                     &mut self.reader,
-                    self.block_size,
+                    self.info.block_size,
                     &extents,
                     size,
                     self.max_in_memory,
@@ -702,15 +763,20 @@ impl<R: Read + Seek> ApfsVolume<R> {
     ///
     /// Transparently compressed files are decompressed; see [`Self::stat`] to
     /// detect one first.
+    ///
+    /// Returns the bytes written. Unlike [`Self::read_file`], a file whose
+    /// extents end before its size is not an error: the bytes that exist are
+    /// streamed and the shorter count is returned, so compare it with
+    /// [`FileStat::size`] to detect the shortfall.
     pub fn read_file_to<W: Write>(&mut self, path: &str, writer: &mut W) -> Result<u64> {
         let (oid, inode) = catalog::resolve_path(
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
-        self.read_inode(oid, &inode, writer, None)
+        self.read_inode(oid, &inode, writer, None, false)
     }
 
     /// Write a resolved inode's contents to `writer`.
@@ -719,12 +785,16 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// target or the inode, and with a `limit` is checked before the contents
     /// are read. The bytes actually written are held to the same limit, so a
     /// read producing more than the size it claimed cannot slip past it.
+    ///
+    /// With `complete`, extents that end before the inode's size are
+    /// [`ApfsError::CorruptedData`]; without it the short count is returned.
     fn read_inode<W: Write>(
         &mut self,
         oid: u64,
         inode: &catalog::InodeVal,
         writer: &mut W,
         limit: Option<u64>,
+        complete: bool,
     ) -> Result<u64> {
         let is_symlink = inode.kind() == catalog::INODE_SYMLINK_TYPE;
         let compressed = if is_symlink {
@@ -764,23 +834,26 @@ impl<R: Read + Seek> ApfsVolume<R> {
             out.write_all(&target).map_err(ApfsError::from)
         } else {
             // File extents are keyed by private_id, not the inode OID
-            catalog::lookup_extents(
-                &mut self.reader,
-                self.catalog_root_block,
-                self.vol_omap_root_block,
-                self.block_size,
-                inode.private_id,
-            )
-            .and_then(|file_extents| {
-                extents::read_file_data(
-                    &mut self.reader,
-                    self.block_size,
-                    &file_extents,
-                    inode.size(),
-                    &mut out,
-                )
-                .map(|_| ())
-            })
+            let size = inode.size();
+            self.file_extents(inode.private_id)
+                .and_then(|file_extents| {
+                    extents::read_file_data(
+                        &mut self.reader,
+                        self.info.block_size,
+                        &file_extents,
+                        size,
+                        &mut out,
+                    )
+                })
+                .and_then(|read| {
+                    if complete && read < size {
+                        Err(ApfsError::CorruptedData(format!(
+                            "inode {oid} is {size} bytes but its extents yield {read}"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
         };
         match (result, out.refused) {
             (Ok(()), _) => Ok(out.written),
@@ -797,12 +870,16 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// Fails on a transparently compressed file: its data fork is empty, so a
     /// reader over the extents would report a successful read of nothing. Use
     /// [`Self::read_file`] for those.
+    ///
+    /// A read past the last extent but inside the file's size fails with
+    /// `UnexpectedEof`, as [`Self::read_file`] fails on the same file; holes
+    /// between extents read as zeros.
     pub fn open_file(&mut self, path: &str) -> Result<extents::ApfsForkReader<'_, R>> {
         let (oid, _) = catalog::resolve_path(
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
         if let Some(header) = self.compression(oid)? {
@@ -817,22 +894,16 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
 
         // File extents are keyed by private_id, not the inode OID
-        let file_extents = catalog::lookup_extents(
-            &mut self.reader,
-            self.catalog_root_block,
-            self.vol_omap_root_block,
-            self.block_size,
-            inode.private_id,
-        )?;
+        let file_extents = self.file_extents(inode.private_id)?;
 
         Ok(extents::ApfsForkReader::new(
             &mut self.reader,
-            self.block_size,
+            self.info.block_size,
             file_extents,
             inode.size(),
         ))
@@ -844,7 +915,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         )?;
 
@@ -888,7 +959,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
                 &mut self.reader,
                 self.catalog_root_block,
                 self.vol_omap_root_block,
-                self.block_size,
+                self.info.block_size,
                 oid,
             )?;
             self.resolve_entry_sizes(&mut dir_entries)?;
@@ -902,7 +973,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             self.catalog_root_block,
             self.vol_omap_root_block,
-            self.block_size,
+            self.info.block_size,
             path,
         ) {
             Ok(_) => Ok(true),

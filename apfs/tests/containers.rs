@@ -17,7 +17,9 @@ use apfs::{ApfsError, ApfsVolume};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 const BS: usize = 4096;
-const OBJ_VIRTUAL: u32 = 0x8000_0000;
+// Storage bits as on disk: virtual is 0, physical 0x4000_0000.
+const OBJ_VIRTUAL: u32 = 0;
+const OBJ_PHYSICAL: u32 = 0x4000_0000;
 const TYPE_NX_SUPERBLOCK: u32 = 0x01;
 const TYPE_BTREE: u32 = 0x02;
 const TYPE_BTREE_NODE: u32 = 0x03;
@@ -129,7 +131,11 @@ fn apsb(oid: u64, vol: &Vol, omap_block: u64) -> Vec<u8> {
     put(&mut block, 0x3F0, &vol.group);
     if vol.fext_root != 0 {
         put(&mut block, 0x408, &vol.fext_root.to_le_bytes());
-        put(&mut block, 0x410, &TYPE_BTREE.to_le_bytes()); // physical
+        put(
+            &mut block,
+            0x410,
+            &(OBJ_PHYSICAL | TYPE_BTREE).to_le_bytes(),
+        );
     }
     seal(&mut block);
     block
@@ -371,8 +377,9 @@ fn words(values: &[u64]) -> Vec<u8> {
 /// A physical fixed-size-KV node of the fext tree: 16-byte keys, 16-byte
 /// leaf values or 8-byte child block numbers. The root gets a BTreeInfo.
 fn fext_node(root: bool, level: u16, entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    // As a Mac writes them: 0x40000002 for the root, 0x40000003 below it.
     let ty = if root { TYPE_BTREE } else { TYPE_BTREE_NODE };
-    let mut block = object(0, ty);
+    let mut block = object(0, OBJ_PHYSICAL | ty);
     put(&mut block, 28, &TYPE_FEXT_TREE.to_le_bytes());
     let n = entries.len();
     let mut flags = BTNODE_FIXED_KV_SIZE;
@@ -656,4 +663,27 @@ fn a_sealed_volume_without_a_fext_tree_is_corrupt() {
     seal(&mut blocks[3]);
     let err = ApfsVolume::open(disk(&blocks)).err();
     assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
+}
+
+/// A fext node without the physical storage bit (here: virtual) is refused,
+/// so the check really reads the bit a Mac sets.
+#[test]
+fn a_virtual_fext_node_is_refused() {
+    let mut blocks = sealed_container();
+    blocks[FEXT_LEAF][24..28].copy_from_slice(&(OBJ_VIRTUAL | TYPE_BTREE_NODE).to_le_bytes());
+    seal(&mut blocks[FEXT_LEAF]);
+    let mut vol = open_sealed(&blocks);
+    let err = vol.read_file("/f").err();
+    assert!(matches!(err, Some(ApfsError::InvalidBTree(_))), "{err:?}");
+}
+
+/// The catalog is resolved through the volume OMAP, which is wrong for a
+/// physical tree, so one is refused rather than misread.
+#[test]
+fn a_physical_catalog_tree_is_unsupported() {
+    let mut blocks = sealed_container();
+    blocks[3][0x74..0x78].copy_from_slice(&(OBJ_PHYSICAL | TYPE_BTREE).to_le_bytes());
+    seal(&mut blocks[3]);
+    let err = ApfsVolume::open(disk(&blocks)).err();
+    assert!(matches!(err, Some(ApfsError::Unsupported(_))), "{err:?}");
 }

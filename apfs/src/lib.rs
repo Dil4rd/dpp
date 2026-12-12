@@ -467,13 +467,16 @@ impl<R: Read + Seek> ApfsVolume<R> {
         let vol_oid = container.oid_at(index)?;
         let (vol_sb, vol_data) = container.volume_superblock(&mut reader, vol_oid)?;
 
-        // The catalog is always resolved through the volume OMAP, as
-        // linux-apfs-rw does (`apfs_read_node(..., APFS_OBJ_VIRTUAL, ...)`).
-        // `root_tree_type` is not consulted: tests/appfs.raw, written by
-        // macOS, stores 0x2 there (no OBJ_VIRTUAL bit) for a catalog that
-        // resolves only through the OMAP, so the field cannot be trusted to
-        // refuse anything.
-        //
+        // The catalog is resolved through the volume OMAP below, which is only
+        // right for a virtual tree; linux-apfs-rw reads it the same way
+        // (`apfs_read_node(..., APFS_OBJ_VIRTUAL, ...)`).
+        if vol_sb.root_tree_type & object::OBJ_STORAGE_TYPE_MASK != object::OBJ_VIRTUAL {
+            return Err(ApfsError::Unsupported(format!(
+                "catalog tree type {:#x} is not virtual",
+                vol_sb.root_tree_type
+            )));
+        }
+
         // A sealed volume's file extents are in the fext tree instead of the
         // catalog. Its `apfs_fext_tree_type` is likewise not consulted
         // (linux-apfs-rw ignores it too); every node read from the tree is

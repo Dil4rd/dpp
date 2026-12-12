@@ -14,10 +14,14 @@ pub const OBJECT_TYPE_CHECKPOINT_MAP: u32 = 0x0C;
 pub const OBJECT_TYPE_FS: u32 = 0x0D;
 pub const OBJECT_TYPE_FEXT_TREE: u32 = 0x1F;
 
-// Object flag masks (upper 16 bits of type_and_flags)
-pub const OBJ_PHYSICAL: u32 = 0x00000000;
-pub const OBJ_VIRTUAL: u32 = 0x80000000;
-pub const OBJ_EPHEMERAL: u32 = 0x40000000;
+// Storage type flags (top two bits of type_and_flags), as in the Apple File
+// System Reference and linux-apfs-rw `apfs_raw.h`: `APFS_OBJ_VIRTUAL
+// 0x00000000`, `APFS_OBJ_EPHEMERAL 0x80000000`, `APFS_OBJ_PHYSICAL
+// 0x40000000`. tests/appfs.raw agrees: its volume OMAP is 0x4000000b and the
+// catalog's root_tree_type is 0x2.
+pub const OBJ_VIRTUAL: u32 = 0x00000000;
+pub const OBJ_EPHEMERAL: u32 = 0x80000000;
+pub const OBJ_PHYSICAL: u32 = 0x40000000;
 pub const OBJ_STORAGE_TYPE_MASK: u32 = 0xC0000000;
 pub const OBJECT_TYPE_MASK: u32 = 0x0000FFFF;
 
@@ -122,6 +126,25 @@ pub fn read_block<R: Read + Seek>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn header(type_and_flags: u32) -> ObjectHeader {
+        let mut block = [0u8; ObjectHeader::SIZE];
+        block[24..28].copy_from_slice(&type_and_flags.to_le_bytes());
+        ObjectHeader::parse(&block).unwrap()
+    }
+
+    /// Values from tests/appfs.raw: the volume OMAP object (0x4000000b) is
+    /// physical, and a catalog tree type of 0x2 is virtual.
+    #[test]
+    fn storage_type_matches_what_macos_writes() {
+        let omap = header(0x4000_000b);
+        assert!(omap.is_physical());
+        assert_eq!(omap.object_type(), OBJECT_TYPE_OMAP);
+        let catalog = header(0x0000_0002);
+        assert_eq!(catalog.storage_type(), OBJ_VIRTUAL);
+        assert!(!catalog.is_physical());
+        assert_eq!(header(0x8000_0002).storage_type(), OBJ_EPHEMERAL);
+    }
 
     /// A block number that overflows the byte offset must fail, not panic in
     /// debug or seek to a wrapped offset in release.

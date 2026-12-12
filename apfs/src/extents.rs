@@ -145,6 +145,10 @@ pub fn read_file_data<R: Read + Seek, W: Write>(
         }
 
         // An explicit hole: zeros, not block 0 of the container.
+        // DELIBERATE(hole): a pointer zeroed by corruption is
+        // indistinguishable from a real hole, and both read as zeros. Block 0
+        // is the container superblock, never file data, so no reading of it
+        // is more faithful (linux-apfs-rw `apfs_ext_is_hole` agrees).
         if record.value.phys_block_num == 0 {
             let len = (extent_length - skip).min(logical_size - bytes_written);
             write_hole(writer, len, &zeros)?;

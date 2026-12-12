@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `read_file_to` still streams what exists and returns the shorter count;
   `open_file` now fails with `UnexpectedEof` past the last extent rather than
   inventing a zero-filled tail.
+- `object::OBJ_VIRTUAL`, `OBJ_EPHEMERAL` and `OBJ_PHYSICAL` had the wrong
+  values; they now match the spec (0, 0x80000000, 0x40000000), so
+  `ObjectHeader::is_physical` and `storage_type` classify real objects
+  correctly. A catalog tree that is not virtual is now `Unsupported`.
 - An extent at physical block 0 is a hole and reads as zeros, instead of
   returning block 0 of the container.
 

@@ -320,8 +320,25 @@ pub fn lookup_catalog<R: Read + Seek>(
     parent_id: u32,
     name: &str,
 ) -> Result<Option<CatalogRecord>> {
-    let name_u16 = unicode::string_to_utf16(name);
-    let comparator = make_catalog_comparator(parent_id, &name_u16, vol.is_hfsx);
+    lookup_catalog_utf16(
+        reader,
+        vol,
+        btree_header,
+        parent_id,
+        &unicode::string_to_utf16(name),
+    )
+}
+
+/// [`lookup_catalog`] with the name as raw UTF-16, so a name that is not valid
+/// UTF-16 can still be found.
+fn lookup_catalog_utf16<R: Read + Seek>(
+    reader: &mut R,
+    vol: &VolumeHeader,
+    btree_header: &BTreeHeaderRecord,
+    parent_id: u32,
+    name_u16: &[u16],
+) -> Result<Option<CatalogRecord>> {
+    let comparator = make_catalog_comparator(parent_id, name_u16, vol.is_hfsx);
 
     match btree::search_btree(reader, btree_header, &comparator)? {
         Some((node, record_idx)) => {
@@ -347,6 +364,70 @@ pub fn lookup_catalog<R: Read + Seek>(
         }
         None => Ok(None),
     }
+}
+
+/// The parent CNID and raw UTF-16 name a thread record holds for `cnid`, or
+/// `None` when `cnid` has no thread record.
+fn read_thread<R: Read + Seek>(
+    reader: &mut R,
+    vol: &VolumeHeader,
+    btree_header: &BTreeHeaderRecord,
+    cnid: u32,
+) -> Result<Option<(u16, u32, Vec<u16>)>> {
+    let comparator = make_catalog_comparator(cnid, &[], vol.is_hfsx);
+    let Some((node, record_idx)) = btree::search_btree(reader, btree_header, &comparator)? else {
+        return Ok(None);
+    };
+    let record_data = node.record_data(record_idx)?;
+    let (_, record_offset) = parse_catalog_key(record_data)?;
+    let data = record_data
+        .get(record_offset..)
+        .ok_or_else(|| HfsPlusError::InvalidBTree("record data missing after key".into()))?;
+    let record_type = data
+        .get(0..2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .ok_or_else(|| HfsPlusError::InvalidBTree("catalog record too short".into()))?;
+    if record_type != RECORD_TYPE_FOLDER_THREAD && record_type != RECORD_TYPE_FILE_THREAD {
+        return Err(HfsPlusError::CorruptedData(format!(
+            "CNID {cnid}'s thread key holds record type 0x{record_type:04X}, not a thread"
+        )));
+    }
+    let mut cursor = Cursor::new(data);
+    cursor.set_position(2);
+    let (parent_id, name_u16) = parse_thread_body(&mut cursor)?;
+    // HFSUniStr255: TN1150 caps a name at 255 UTF-16 units.
+    if name_u16.len() > 255 {
+        return Err(HfsPlusError::CorruptedData(format!(
+            "CNID {cnid}'s thread record holds a {}-unit name; the limit is 255",
+            name_u16.len()
+        )));
+    }
+    Ok(Some((record_type, parent_id, name_u16)))
+}
+
+/// The file or folder record of `cnid`, found through its thread record
+/// without going through a decoded name, so it reaches every entry a listing
+/// reports, whatever its name.
+pub(crate) fn lookup_by_id<R: Read + Seek>(
+    reader: &mut R,
+    vol: &VolumeHeader,
+    btree_header: &BTreeHeaderRecord,
+    cnid: u32,
+) -> Result<CatalogRecord> {
+    let Some((_, parent_id, name_u16)) = read_thread(reader, vol, btree_header, cnid)? else {
+        return Err(HfsPlusError::FileNotFound(format!("CNID {cnid}")));
+    };
+    let record = lookup_catalog_utf16(reader, vol, btree_header, parent_id, &name_u16)?;
+    match &record {
+        Some(CatalogRecord::File(f)) if f.file_id == cnid => {}
+        Some(CatalogRecord::Folder(f)) if f.folder_id == cnid => {}
+        _ => {
+            return Err(HfsPlusError::CorruptedData(format!(
+                "CNID {cnid}'s thread record names a record that is not CNID {cnid}"
+            )));
+        }
+    }
+    record.ok_or_else(|| HfsPlusError::FileNotFound(format!("CNID {cnid}")))
 }
 
 /// List all entries in a directory (by parent CNID)
@@ -575,7 +656,7 @@ pub fn name_to_path_component(name: &str) -> String {
 /// if (ucs_ch == altslash) {
 ///     ucs_ch = '/';
 /// ```
-pub fn path_component_to_name(component: &str) -> String {
+pub(crate) fn path_component_to_name(component: &str) -> String {
     component.replace(':', "/")
 }
 
@@ -599,36 +680,26 @@ pub fn path_component_to_name(component: &str) -> String {
 ///
 /// The name is returned as stored, without the `/` to `:` swap of
 /// [`name_to_path_component`]. Unlike directory listings, which decode names
-/// lossily, it is decoded strictly: a name that is not valid UTF-16 fails with
+/// lossily, it is decoded strictly: a name that is not valid UTF-16, or longer
+/// than the 255 units of TN1150's `HFSUniStr255`, fails with
 /// [`HfsPlusError::CorruptedData`] rather than coming back altered.
 pub fn volume_name<R: Read + Seek>(
     reader: &mut R,
     vol: &VolumeHeader,
     btree_header: &BTreeHeaderRecord,
 ) -> Result<String> {
-    let comparator = make_catalog_comparator(CNID_ROOT_FOLDER, &[], vol.is_hfsx);
-    let Some((node, record_idx)) = btree::search_btree(reader, btree_header, &comparator)? else {
+    let Some((record_type, parent_id, name_u16)) =
+        read_thread(reader, vol, btree_header, CNID_ROOT_FOLDER)?
+    else {
         return Err(HfsPlusError::CorruptedData(
             "the root folder has no thread record".into(),
         ));
     };
-    let record_data = node.record_data(record_idx)?;
-    let (_, record_offset) = parse_catalog_key(record_data)?;
-    let data = record_data
-        .get(record_offset..)
-        .ok_or_else(|| HfsPlusError::InvalidBTree("record data missing after key".into()))?;
-    let record_type = data
-        .get(0..2)
-        .map(|b| u16::from_be_bytes([b[0], b[1]]))
-        .ok_or_else(|| HfsPlusError::InvalidBTree("catalog record too short".into()))?;
     if record_type != RECORD_TYPE_FOLDER_THREAD {
         return Err(HfsPlusError::CorruptedData(format!(
             "the root folder's thread is record type 0x{record_type:04X}, not a folder thread"
         )));
     }
-    let mut cursor = Cursor::new(data);
-    cursor.set_position(2);
-    let (parent_id, name_u16) = parse_thread_body(&mut cursor)?;
     if parent_id != CNID_ROOT_PARENT {
         return Err(HfsPlusError::CorruptedData(format!(
             "the root folder's thread names parent {parent_id}, not {CNID_ROOT_PARENT}"
@@ -653,7 +724,7 @@ pub fn volume_name<R: Read + Seek>(
 ///
 /// Components follow macOS's POSIX convention, the one
 /// [`crate::HfsVolume::walk`] produces: a `:` in a component stands for a
-/// `/` in the on-disk name (see [`path_component_to_name`]), so the file
+/// `/` in the on-disk name, so the file
 /// named `a/b` is the path `/a:b`. A component with a `:` that matches no
 /// such name is then tried verbatim, which reaches an on-disk name holding a
 /// literal `:` (xnu cannot open those; macOS never writes them). If a folder

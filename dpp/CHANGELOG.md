@@ -9,13 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `HfsHandle::volume_name`
+- `HfsHandle::volume_name` and `read_file_to_by_id`. `FsVolumeInfo::name`
+  is filled for HFS+
 
 ### Changed
 
 - **Breaking:** `hfsplus` 0.6. HFS+ walk paths write a `/` in a name as `:`,
   as macOS does, so extraction writes the file `a/b` as `a:b`. It used to
   create a directory `a`, then fail to read the file
+- **Breaking:** extraction never overwrites. A file or directory already at
+  the destination, or two entries mapping to one host name (such as on a
+  case-insensitive host), fail with `InvalidPath`
+- HFS+ extraction reads each file by CNID, not by re-resolving its path
+
+### Fixed
+
+- On Windows, extraction maps characters NTFS forbids to the Services for
+  Macintosh code points macOS uses over SMB (`:` to U+F022, and so on), so a
+  name with `:` no longer loses a "drive prefix" or becomes an alternate data
+  stream. Windows device names (`CON`, `NUL.txt`, ...) fail with
+  `InvalidPath`. `.` and `..` names fail on every OS
 
 ## [0.7.2] - 2026-12-10
 

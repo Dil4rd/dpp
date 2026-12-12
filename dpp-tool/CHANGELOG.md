@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - HFS+ names containing `/` appear with `:` in paths, through `dpp` 0.8, so
   `tree`, `find`, `cat` and `extract` reach them. `extract` created a stray
   directory for such a name, then failed
+- `extract` on Windows writes names with `:` and other NTFS-forbidden
+  characters using the SFM code points, and never overwrites a file
 
 ## [0.7.2] - 2026-12-10
 

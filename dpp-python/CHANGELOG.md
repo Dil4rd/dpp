@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `HfsVolume.volume_name()`
+
 ### Changed
 
 - `HfsVolume.walk` writes a `/` in an HFS+ name as `:`, as macOS does, and

@@ -397,3 +397,20 @@ def test_pipeline_xattrs_and_compression():
                     assert kinds.get("com.apple.decmpfs") == "compression"
 
             assert fs.get_xattr(files[0].path, "com.apple.nonexistent") is None
+
+
+def test_hfs_volume_has_volume_name():
+    assert callable(getattr(dpp.HfsVolume, "volume_name", None))
+
+
+HFS_FIXTURE = os.environ.get("DPP_TEST_HFS")
+
+
+@pytest.mark.skipif(HFS_FIXTURE is None, reason="DPP_TEST_HFS not set")
+def test_hfs_volume_name_and_walk_paths():
+    """Read the volume name of a raw HFS+ image; walk paths read back."""
+    with dpp.HfsVolume.open(HFS_FIXTURE) as vol:
+        name = vol.volume_name()
+        assert isinstance(name, str) and name
+        for entry in vol.walk()[:50]:
+            assert vol.exists(entry.path)

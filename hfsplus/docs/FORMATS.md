@@ -165,7 +165,9 @@ names the same way.
 
 `walk` paths and path lookups follow this convention. A path component with a
 `:` that matches no on-disk `/` name is tried verbatim, so a literal `:` is
-still reachable. Listings report names as stored.
+still reachable. Listings report names as stored. A folder holding both `a/b`
+and `a:b` gives two entries the path `a:b`; `walk` and `list_directory` refuse
+it rather than report a path that reaches only one.
 
 ## Attributes B-tree
 

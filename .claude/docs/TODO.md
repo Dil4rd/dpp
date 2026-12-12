@@ -135,6 +135,9 @@ Needs the type changes from step 2 of the sequencing, and the
   without a report (marked `PROVISIONAL(anomaly-channel)`; the on-disk array
   has 100 slots, so no volume is hidden); lossy volume name
 - `apfs/src/lib.rs:203` — symlink target strips *all* trailing zeros
+- `apfs/src/lib.rs:242-244` — walk joins raw names, so a crafted `/` in an
+  APFS name yields an ambiguous path; dpp extraction then makes a stray
+  directory (the bug hfsplus 0.6 fixed)
 - `hfsplus/src/unicode.rs:400` — `from_utf16_lossy` on every filename the crate
   emits; `:389` odd-length name loses its trailing byte
 - `udif/src/reader.rs:854-870` — partition `ID`/`Name`/`Attributes` default to

@@ -66,6 +66,16 @@ impl PyHfsVolume {
         false
     }
 
+    /// The volume name, from the root folder's thread record, as stored.
+    ///
+    /// Raises ``InvalidFormatError`` when the name is not valid UTF-16 or the
+    /// root folder's records are damaged.
+    fn volume_name(&mut self) -> PyResult<String> {
+        let vol = self.vol()?;
+        vol.volume_name()
+            .map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))
+    }
+
     /// List entries in a directory.
     fn list_directory(&mut self, path: &str) -> PyResult<Vec<PyDirEntry>> {
         let vol = self.vol()?;

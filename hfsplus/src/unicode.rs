@@ -380,6 +380,11 @@ fn folded(name: &[u16]) -> impl Iterator<Item = u16> + '_ {
     name.iter().map(|&c| case_fold(c)).filter(|&c| c != 0)
 }
 
+/// A key equal for two names exactly when FastUnicodeCompare calls them equal.
+pub(crate) fn fold_key(name: &[u16]) -> Vec<u16> {
+    folded(name).collect()
+}
+
 /// Compare two HFS+ Unicode names using FastUnicodeCompare (case-insensitive).
 pub fn compare_case_insensitive(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     folded(a).cmp(folded(b))

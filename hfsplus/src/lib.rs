@@ -206,16 +206,12 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Paths here and in every other path-taking method follow macOS's
     /// convention: a `:` in a component stands for a `/` in the on-disk
     /// name. See [`catalog::resolve_path`].
+    ///
+    /// Fails with [`HfsPlusError::CorruptedData`] when two entries would share
+    /// a path; see [`Self::walk`].
     pub fn list_directory(&mut self, path: &str) -> Result<Vec<DirEntry>> {
         let cnid = self.resolve_path_to_cnid(path)?;
-        let mut entries = catalog::list_directory(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            cnid,
-        )?;
-        self.resolve_entry_sizes(&mut entries)?;
-        Ok(entries)
+        self.list_folder(cnid)
     }
 
     /// Make listed sizes agree with `stat`: a compressed file's data fork is
@@ -464,11 +460,34 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Transparently compressed files are decompressed in memory and written
     /// whole, so for those the in-memory limit applies; see
     /// [`Self::set_max_in_memory`].
-    pub fn read_file_to<W: Write>(&mut self, path: &str, mut writer: W) -> Result<u64> {
+    pub fn read_file_to<W: Write>(&mut self, path: &str, writer: W) -> Result<u64> {
         let file_record = self.resolve_path_to_file(path)?;
+        self.read_record_to(&file_record, writer)
+    }
 
+    /// [`Self::read_file_to`] for the file with catalog node ID `cnid`, as
+    /// [`DirEntry::cnid`] reports it. No path is involved, so this reads any
+    /// listed file, whatever its name.
+    pub fn read_file_to_by_id<W: Write>(&mut self, cnid: u32, writer: W) -> Result<u64> {
+        let record = catalog::lookup_by_id(
+            &mut self.reader,
+            &self.header,
+            &self.catalog_btree_header,
+            cnid,
+        )?;
+        let catalog::CatalogRecord::File(file_record) = record else {
+            return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
+        };
+        self.read_record_to(&file_record, writer)
+    }
+
+    fn read_record_to<W: Write>(
+        &mut self,
+        file_record: &catalog::CatalogFile,
+        mut writer: W,
+    ) -> Result<u64> {
         if let Some(header) = self.compression(file_record.file_id)? {
-            let data = self.read_compressed(&file_record, &header)?;
+            let data = self.read_compressed(file_record, &header)?;
             writer.write_all(&data)?;
             return Ok(data.len() as u64);
         }
@@ -545,7 +564,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Paths swap `/` in names for `:`; see [`WalkEntry::path`].
     ///
     /// Fails with [`HfsPlusError::CorruptedData`] on a folder that appears
-    /// twice in the tree (a cycle) or nests deeper than [`MAX_WALK_DEPTH`].
+    /// twice in the tree (a cycle) or nests deeper than [`MAX_WALK_DEPTH`],
+    /// and on a folder where two entries share a path component, such as
+    /// `a/b` and `a:b` (both `a:b`).
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>> {
         let mut entries = Vec::new();
         let mut visited = HashSet::from([catalog::CNID_ROOT_FOLDER]);
@@ -642,7 +663,37 @@ impl<R: Read + Seek> HfsVolume<R> {
             &self.catalog_btree_header,
             cnid,
         )?;
+        self.check_unique_paths(cnid, &entries)?;
         self.resolve_entry_sizes(&mut entries)?;
         Ok(entries)
+    }
+
+    /// Fail when two entries of folder `cnid` would have the same path
+    /// component: `a/b` and `a:b` both present as `a:b`, two names that are
+    /// not valid UTF-16 can decode to the same string, and on a
+    /// case-insensitive volume the components compare as the volume does.
+    /// A path, or anything keyed by one, would then reach only one of them.
+    ///
+    /// PROVISIONAL(anomaly-channel): fail now; once there is somewhere to
+    /// report to, report the clash and disambiguate the paths instead. Blast
+    /// radius is this folder's entries; `catalog::list_directory_records`
+    /// and `catalog::lookup_catalog` still reach each by its stored name.
+    fn check_unique_paths(&self, cnid: u32, entries: &[DirEntry]) -> Result<()> {
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let component = catalog::name_to_path_component(&entry.name);
+            let units = unicode::string_to_utf16(&component);
+            let key = if self.header.is_hfsx {
+                units
+            } else {
+                unicode::fold_key(&units)
+            };
+            if !seen.insert(key) {
+                return Err(HfsPlusError::CorruptedData(format!(
+                    "folder {cnid} holds more than one entry with the path component                      {component:?}"
+                )));
+            }
+        }
+        Ok(())
     }
 }

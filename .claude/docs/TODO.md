@@ -131,8 +131,9 @@ Needs the type changes from step 2 of the sequencing, and the
   embedded NUL
 - `apfs/src/catalog.rs:499` — xattr length clamp returns a short buffer as
   complete
-- `apfs/src/superblock.rs:89` — `max_file_systems` clamp silently hides
-  volumes past 100; `:230-233` lossy volume name
+- `apfs/src/superblock.rs` — `max_file_systems` above 100 is clamped
+  without a report (marked `PROVISIONAL(anomaly-channel)`; the on-disk array
+  has 100 slots, so no volume is hidden); lossy volume name
 - `apfs/src/lib.rs:203` — symlink target strips *all* trailing zeros
 - `hfsplus/src/unicode.rs:400` — `from_utf16_lossy` on every filename the crate
   emits; `:389` odd-length name loses its trailing byte

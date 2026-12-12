@@ -1,4 +1,6 @@
 pub mod error;
+#[cfg(feature = "extract")]
+mod host_path;
 pub mod limits;
 pub mod payload;
 pub mod pipeline;

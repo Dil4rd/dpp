@@ -34,33 +34,6 @@ fn strip_base_prefix<'a>(path: &'a str, base: &str) -> &'a str {
     }
 }
 
-/// Sanitize a filesystem path: reject `..` components and absolute prefixes.
-#[cfg(feature = "extract")]
-fn sanitize_path(path: &str) -> Result<std::path::PathBuf> {
-    let p = Path::new(path);
-    let mut clean = std::path::PathBuf::new();
-    for component in p.components() {
-        match component {
-            std::path::Component::Normal(c) => clean.push(c),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                return Err(crate::error::DppError::InvalidPath(format!(
-                    "path traversal detected: {}",
-                    path
-                )));
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(crate::error::DppError::InvalidPath(format!(
-            "empty path after sanitization: {}",
-            path
-        )));
-    }
-    Ok(clean)
-}
-
 /// Extraction mode for partition data
 #[derive(Debug, Clone, Copy, Default)]
 pub enum ExtractMode {
@@ -154,6 +127,7 @@ impl DmgPipeline {
                 let mut volume = hfsplus::HfsVolume::open(reader)?;
                 volume.set_max_in_memory(self.limits.file);
                 Ok(HfsHandle {
+                    name: volume.volume_name().ok(),
                     inner: HfsHandleInner::File(volume),
                     limits: self.limits,
                 })
@@ -164,6 +138,7 @@ impl DmgPipeline {
                 let mut volume = hfsplus::HfsVolume::open(cursor)?;
                 volume.set_max_in_memory(self.limits.file);
                 Ok(HfsHandle {
+                    name: volume.volume_name().ok(),
                     inner: HfsHandleInner::Memory(volume),
                     limits: self.limits,
                 })
@@ -266,6 +241,10 @@ impl DmgPipeline {
 pub struct HfsHandle {
     inner: HfsHandleInner,
     limits: Limits,
+    /// The volume name read at open, for [`FilesystemHandle::volume_info`];
+    /// `None` when it could not be read. A damaged root thread must not fail
+    /// the open, and [`HfsHandle::volume_name`] reports why.
+    name: Option<String>,
 }
 
 enum HfsHandleInner {
@@ -292,6 +271,16 @@ impl HfsHandle {
     /// Read a file into memory
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         Ok(dispatch!(self, read_file, path)?)
+    }
+
+    /// Stream the file with catalog node ID `cnid` to a writer; see
+    /// [`hfsplus::HfsVolume::read_file_to_by_id`].
+    pub fn read_file_to_by_id<W: std::io::Write>(
+        &mut self,
+        cnid: u32,
+        writer: &mut W,
+    ) -> Result<u64> {
+        Ok(dispatch!(self, read_file_to_by_id, cnid, writer)?)
     }
 
     /// Stream a file to a writer (low memory)
@@ -657,7 +646,8 @@ pub struct FsVolumeInfo {
     pub block_size: u32,
     pub file_count: u64,
     pub directory_count: u64,
-    /// Volume name (APFS only)
+    /// Volume name. `None` on HFS+ when the root folder's thread record could
+    /// not be read; [`HfsHandle::volume_name`] returns the error.
     pub name: Option<String>,
     /// Symlink count (APFS only)
     pub symlink_count: Option<u64>,
@@ -752,7 +742,7 @@ impl FilesystemHandle {
                     block_size: vh.block_size,
                     file_count: vh.file_count as u64,
                     directory_count: vh.folder_count as u64,
-                    name: None,
+                    name: h.name.clone(),
                     symlink_count: None,
                     total_blocks: Some(vh.total_blocks),
                     free_blocks: Some(vh.free_blocks),
@@ -938,6 +928,13 @@ impl FilesystemHandle {
     /// relative remainder appears under `dest`.
     /// Pass `"/"` to extract everything (no stripping).
     /// Symlinks are skipped (counted in [`ExtractStats::symlinks_skipped`]).
+    ///
+    /// Nothing is overwritten: an entry whose host path already exists fails
+    /// with [`crate::DppError::InvalidPath`], whether the destination was not
+    /// empty or two entries map to one host name. On Windows, characters NTFS
+    /// forbids are written as their Services for Macintosh code points, as
+    /// macOS writes them over SMB (`:` becomes U+F022), and device names such
+    /// as `CON` fail. A `.` or `..` name fails everywhere.
     #[cfg(feature = "extract")]
     pub fn extract_path<P: AsRef<Path>>(
         &mut self,
@@ -954,16 +951,30 @@ impl FilesystemHandle {
             b.trim_end_matches('/').to_string()
         };
 
-        let entries = self.walk()?;
+        // (path, kind, HFS+ CNID). HFS+ files are read by CNID rather than by
+        // re-resolving the path, so the bytes always belong to the entry the
+        // walk reported.
+        let entries: Vec<(String, FsEntryKind, Option<u32>)> = match self {
+            FilesystemHandle::Hfs(h) => h
+                .walk()?
+                .into_iter()
+                .map(|e| (e.path, e.entry.kind.into(), Some(e.entry.cnid)))
+                .collect(),
+            FilesystemHandle::Apfs(h) => h
+                .walk()?
+                .into_iter()
+                .map(|e| (e.path, e.entry.kind.into(), None))
+                .collect(),
+        };
 
         // Filter entries to those under base_path
         let matching: Vec<_> = entries
             .into_iter()
-            .filter(|e| {
+            .filter(|(path, _, _)| {
                 if is_root {
                     return true;
                 }
-                let ep = e.path.strip_prefix('/').unwrap_or(&e.path);
+                let ep = path.strip_prefix('/').unwrap_or(path);
                 ep == normalized_base || ep.starts_with(&format!("{normalized_base}/"))
             })
             .collect();
@@ -977,9 +988,10 @@ impl FilesystemHandle {
         std::fs::create_dir_all(dest)?;
 
         let mut stats = ExtractStats::default();
+        let host = crate::host_path::HostOs::current();
 
-        for entry in &matching {
-            let rel = entry.path.strip_prefix('/').unwrap_or(&entry.path);
+        for (path, kind, cnid) in &matching {
+            let rel = path.strip_prefix('/').unwrap_or(path);
             if rel.is_empty() {
                 continue;
             }
@@ -993,26 +1005,51 @@ impl FilesystemHandle {
 
             // The base dir itself maps to dest (already created above)
             if rel.is_empty() {
-                if entry.entry.kind == FsEntryKind::Directory {
+                if *kind == FsEntryKind::Directory {
                     stats.dirs += 1;
                 }
                 continue;
             }
 
-            let clean = sanitize_path(rel)?;
-            let dest_path = dest.join(&clean);
+            let dest_path = dest.join(crate::host_path::host_relative_path(rel, host)?);
+            // Nothing is ever overwritten. Two entries can map to one host
+            // name (case-insensitive hosts, or the SFM mapping on Windows),
+            // and overwriting would silently keep only the last one.
+            let taken = |e: std::io::Error| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    crate::error::DppError::InvalidPath(format!(
+                        "{} already exists; {path} would overwrite it (another entry \
+                         maps to the same host name, or the destination is not empty)",
+                        dest_path.display()
+                    ))
+                } else {
+                    e.into()
+                }
+            };
 
-            match entry.entry.kind {
+            match kind {
                 FsEntryKind::Directory => {
-                    std::fs::create_dir_all(&dest_path)?;
+                    if let Some(parent) = dest_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::create_dir(&dest_path).map_err(taken)?;
                     stats.dirs += 1;
                 }
                 FsEntryKind::File => {
                     if let Some(parent) = dest_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    let mut file = std::fs::File::create(&dest_path)?;
-                    let n = self.read_file_to(&entry.path, &mut file)?;
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest_path)
+                        .map_err(taken)?;
+                    let n = match (&mut *self, cnid) {
+                        (FilesystemHandle::Hfs(h), Some(cnid)) => {
+                            h.read_file_to_by_id(*cnid, &mut file)?
+                        }
+                        _ => self.read_file_to(path, &mut file)?,
+                    };
                     stats.bytes += n;
                     stats.files += 1;
                 }
@@ -1073,33 +1110,4 @@ pub fn extract_pkg_payload_with_limits(
     let mut fs = pipeline.open_filesystem()?;
     let mut pkg = fs.open_pkg_streaming(pkg_path)?;
     fs.open_payload(&mut pkg, component)
-}
-
-#[cfg(all(test, feature = "extract"))]
-mod extract_tests {
-    use super::sanitize_path;
-
-    #[test]
-    fn test_sanitize_path_normal() {
-        let p = sanitize_path("usr/lib/foo.dylib").unwrap();
-        assert_eq!(p, std::path::PathBuf::from("usr/lib/foo.dylib"));
-    }
-
-    #[test]
-    fn test_sanitize_path_strips_root() {
-        let p = sanitize_path("/usr/lib/foo.dylib").unwrap();
-        assert_eq!(p, std::path::PathBuf::from("usr/lib/foo.dylib"));
-    }
-
-    #[test]
-    fn test_sanitize_path_rejects_traversal() {
-        assert!(sanitize_path("../etc/passwd").is_err());
-        assert!(sanitize_path("usr/../../etc/passwd").is_err());
-    }
-
-    #[test]
-    fn test_sanitize_path_rejects_empty() {
-        assert!(sanitize_path("").is_err());
-        assert!(sanitize_path("/").is_err());
-    }
 }

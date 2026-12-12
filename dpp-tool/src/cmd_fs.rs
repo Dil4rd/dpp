@@ -190,8 +190,12 @@ fn print_tree(
         );
 
         if entry.kind == dpp::FsEntryKind::Directory && !entry.name.starts_with('.') {
-            // Only an HFS+ name can hold '/'; an APFS one passes unchanged.
-            let component = dpp::hfsplus::catalog::name_to_path_component(&entry.name);
+            // HFS+ paths write a '/' in a name as ':'; APFS paths join names
+            // as stored, as apfs::walk does.
+            let component = match fs.fs_type() {
+                dpp::FsType::HfsPlus => dpp::hfsplus::catalog::name_to_path_component(&entry.name),
+                dpp::FsType::Apfs => entry.name.clone(),
+            };
             let child_path = if path == "/" {
                 format!("/{component}")
             } else {

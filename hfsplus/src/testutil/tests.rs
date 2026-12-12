@@ -1123,6 +1123,16 @@ fn colon_path_prefers_the_slash_name() {
         .add_file("x/y", b"slash", 0o644)
         .add_file("x:y", b"colon", 0o644);
     let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+    // Both present as "x:y", so walk and listings refuse the folder rather
+    // than report two entries one path cannot tell apart.
+    assert!(matches!(
+        vol.walk(),
+        Err(crate::HfsPlusError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        vol.list_directory("/"),
+        Err(crate::HfsPlusError::CorruptedData(_))
+    ));
     // macOS's reading of "/x:y" is the on-disk "x/y".
     assert_eq!(vol.read_file("/x:y").unwrap(), b"slash");
     // The other is reachable by (parent, name), with no path at all.
@@ -1188,4 +1198,54 @@ fn undecodable_name_lists_lossily_and_does_not_resolve() {
         Err(crate::HfsPlusError::FileNotFound(_))
     ));
     assert_eq!(vol.read_file("/ok").unwrap(), b"ok");
+    // By CNID, which needs no decoded name, the file reads.
+    let mut data = Vec::new();
+    vol.read_file_to_by_id(entries[0].entry.cnid, &mut data)
+        .unwrap();
+    assert_eq!(data, b"bad");
+}
+
+#[test]
+fn read_by_id_matches_read_by_path() {
+    let mut vol = HfsVolume::open(Cursor::new(slash_colon_image())).unwrap();
+    for entry in vol.walk().unwrap() {
+        let mut by_id = Vec::new();
+        vol.read_file_to_by_id(entry.entry.cnid, &mut by_id)
+            .unwrap();
+        assert_eq!(by_id, vol.read_file(&entry.path).unwrap(), "{}", entry.path);
+    }
+    assert!(matches!(
+        vol.read_file_to_by_id(crate::catalog::CNID_ROOT_FOLDER, Vec::new()),
+        Err(crate::HfsPlusError::NotADirectory(_))
+    ));
+    assert!(matches!(
+        vol.read_file_to_by_id(9999, Vec::new()),
+        Err(crate::HfsPlusError::FileNotFound(_))
+    ));
+}
+
+#[test]
+fn volume_name_longer_than_255_units_is_an_error() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder.volume_name(&"v".repeat(256));
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+    assert!(matches!(
+        vol.volume_name(),
+        Err(crate::HfsPlusError::CorruptedData(_))
+    ));
+}
+
+#[test]
+fn volume_name_without_a_root_thread_is_an_error() {
+    // Only the root folder's record; its thread record is missing.
+    let records = vec![build_catalog_entry(
+        CNID_ROOT_PARENT,
+        "TestVolume",
+        &build_folder_record(CNID_ROOT_FOLDER, 0, 0o040755),
+    )];
+    let mut vol = HfsVolume::open(Cursor::new(with_catalog_records(&records))).unwrap();
+    assert!(matches!(
+        vol.volume_name(),
+        Err(crate::HfsPlusError::CorruptedData(_))
+    ));
 }

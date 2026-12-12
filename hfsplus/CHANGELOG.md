@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `HfsVolume::volume_name` and `catalog::volume_name`: the name in the root
-  folder's thread record, decoded strictly (invalid UTF-16 is an error)
-- `catalog::name_to_path_component` and `catalog::path_component_to_name`
-  convert between on-disk names and path components (`/` <-> `:`)
+  folder's thread record, decoded strictly (invalid UTF-16 or over 255 units
+  is an error)
+- `catalog::name_to_path_component` turns an on-disk name into a path
+  component (`/` -> `:`)
+- `HfsVolume::read_file_to_by_id` reads a file by CNID, whatever its name
 - `testutil::HfsPlusImageBuilder::volume_name`, `volume_name_utf16` and
   `add_file_utf16`
 
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `resolve_path` and every path-taking method read a `:` in a component as
   `/`, falling back to a literal `:`. Listings keep names as stored, and
   `catalog::lookup_catalog` takes a stored name with no path at all
+- **Breaking:** `walk` and `list_directory` fail with `CorruptedData` on a
+  folder where two entries share a path component, such as `a/b` and `a:b`
 
 ## [0.5.1] - 2026-12-07
 

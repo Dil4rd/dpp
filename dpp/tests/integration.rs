@@ -242,18 +242,13 @@ fn test_pipeline_filesystem_auto_detect() {
     assert!(!fs.exists("/missing").unwrap());
 }
 
-/// HFS+ names may contain '/'. Extraction must write such a file as one
-/// file, not as a directory plus a file, and a name like "../x" must stay
-/// inside the destination.
-#[test]
-fn test_extract_names_containing_slash() {
-    let hfs_image = {
-        let mut builder = hfsplus::testutil::HfsPlusImageBuilder::new();
-        builder
-            .add_file("a/b", b"slash\n", 0o644)
-            .add_file("../evil", b"evil\n", 0o644);
-        builder.build()
-    };
+/// A DMG holding one HFSX partition with `files` in its root.
+fn hfs_dmg(files: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
+    let mut builder = hfsplus::testutil::HfsPlusImageBuilder::new();
+    for (name, content) in files {
+        builder.add_file(name, content, 0o644);
+    }
+    let hfs_image = builder.build();
     let mut dmg_bytes = Vec::new();
     {
         let cursor = std::io::Cursor::new(&mut dmg_bytes);
@@ -263,7 +258,26 @@ fn test_extract_names_containing_slash() {
         writer.add_partition("Apple_HFSX", &hfs_image).unwrap();
         writer.finish().unwrap();
     }
-    let tmp = write_dmg_to_file(&dmg_bytes);
+    write_dmg_to_file(&dmg_bytes)
+}
+
+/// The host file name extraction writes for path component `name`: as is on
+/// Unix; on Windows ':' takes its Services for Macintosh code point, so no
+/// drive prefix or alternate data stream can arise.
+fn host_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.replace(':', "\u{F022}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// HFS+ names may contain '/'. Extraction must write such a file as one
+/// file, not as a directory plus a file, and a name like "../x" must stay
+/// inside the destination.
+#[test]
+fn test_extract_names_containing_slash() {
+    let tmp = hfs_dmg(&[("a/b", b"slash\n"), ("../evil", b"evil\n")]);
     let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
     let mut fs = pipeline.open_filesystem().unwrap();
 
@@ -278,15 +292,68 @@ fn test_extract_names_containing_slash() {
         !dest.join("a").exists(),
         "'a/b' must not create a directory 'a'"
     );
-    assert_eq!(std::fs::read(dest.join("a:b")).unwrap(), b"slash\n");
-    assert_eq!(std::fs::read(dest.join("..:evil")).unwrap(), b"evil\n");
+    assert!(!dest.join("b").exists(), "nor be written as 'b'");
+    assert_eq!(
+        std::fs::read(dest.join(host_name("a:b"))).unwrap(),
+        b"slash\n"
+    );
+    assert_eq!(
+        std::fs::read(dest.join(host_name("..:evil"))).unwrap(),
+        b"evil\n"
+    );
     assert!(!out.path().join("evil").exists());
-    let mut written: Vec<_> = std::fs::read_dir(&dest)
+    let mut written: Vec<String> = std::fs::read_dir(&dest)
         .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     written.sort();
-    assert_eq!(written, ["..:evil", "a:b"]);
+    let mut expected = [host_name("..:evil"), host_name("a:b")];
+    expected.sort();
+    assert_eq!(written, expected);
+}
+
+/// On-disk "x/y" and "x:y" share the path "/x:y". Extraction must refuse
+/// rather than write one file's bytes under both entries.
+#[test]
+fn test_extract_refuses_names_sharing_a_path() {
+    let tmp = hfs_dmg(&[("x/y", b"slash"), ("x:y", b"colon")]);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    assert!(fs.walk().is_err());
+
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("dest");
+    assert!(fs.extract_all(&dest).is_err());
+    assert!(!dest.exists() || std::fs::read_dir(&dest).unwrap().next().is_none());
+}
+
+/// Extraction never overwrites: two entries mapping to one host name (a
+/// case-insensitive host, or the SFM mapping) fail instead of keeping only
+/// the last. Simulated with a file already at the destination.
+#[test]
+fn test_extract_never_overwrites() {
+    let tmp = hfs_dmg(&[("one", b"from the image")]);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    std::fs::write(out.path().join("one"), b"already here").unwrap();
+    let err = fs.extract_all(out.path()).unwrap_err();
+    assert!(matches!(err, dpp::DppError::InvalidPath(_)), "{err:?}");
+    assert_eq!(
+        std::fs::read(out.path().join("one")).unwrap(),
+        b"already here"
+    );
+}
+
+#[test]
+fn test_hfs_volume_name_in_volume_info() {
+    let tmp = hfs_dmg(&[("f", b"x")]);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    assert_eq!(fs.volume_info().name.as_deref(), Some("TestVolume"));
+    let hfs = fs.as_hfs_mut().unwrap();
+    assert_eq!(hfs.volume_name().unwrap(), "TestVolume");
 }
 
 // ---------------------------------------------------------------------------

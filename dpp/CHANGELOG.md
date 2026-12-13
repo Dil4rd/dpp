@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `HfsHandle::volume_name` and `read_file_to_by_id`. `FsVolumeInfo::name`
   is filled for HFS+
+- `FilesystemHandle::extract_path_with` and `ExtractOptions::overwrite`, which
+  replaces only what was in the destination before
 
 ### Changed
 

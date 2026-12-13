@@ -239,31 +239,46 @@ impl PyFilesystemHandle {
     }
 
     /// Extract all files to a directory on disk.
-    fn extract_all(&mut self, py: Python<'_>, dest: &str) -> PyResult<PyExtractStats> {
+    ///
+    /// Nothing is overwritten unless `overwrite` is true, and even then only
+    /// files already in `dest` are replaced: entries that map to the same
+    /// host name still fail.
+    #[pyo3(signature = (dest, *, overwrite=false))]
+    fn extract_all(
+        &mut self,
+        py: Python<'_>,
+        dest: &str,
+        overwrite: bool,
+    ) -> PyResult<PyExtractStats> {
         let dest = dest.to_string();
         let mut handle = self.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("FilesystemHandle is closed")
         })?;
-        let result = py.detach(|| handle.extract_all(&dest));
+        let options = dpp::ExtractOptions::default().overwrite(overwrite);
+        let result = py.detach(|| handle.extract_path_with("/", &dest, options));
         self.inner = Some(handle);
         let stats = result.map_err(to_pyerr)?;
         Ok(PyExtractStats::from(stats))
     }
 
     /// Extract files under a base path to a directory on disk.
-    /// The base prefix is stripped from output paths.
+    /// The base prefix is stripped from output paths. `overwrite` works as
+    /// in `extract_all`.
+    #[pyo3(signature = (base_path, dest, *, overwrite=false))]
     fn extract_path(
         &mut self,
         py: Python<'_>,
         base_path: &str,
         dest: &str,
+        overwrite: bool,
     ) -> PyResult<PyExtractStats> {
         let base_path = base_path.to_string();
         let dest = dest.to_string();
         let mut handle = self.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("FilesystemHandle is closed")
         })?;
-        let result = py.detach(|| handle.extract_path(&base_path, &dest));
+        let options = dpp::ExtractOptions::default().overwrite(overwrite);
+        let result = py.detach(|| handle.extract_path_with(&base_path, &dest, options));
         self.inner = Some(handle);
         let stats = result.map_err(to_pyerr)?;
         Ok(PyExtractStats::from(stats))

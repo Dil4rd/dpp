@@ -20,9 +20,12 @@ pub(crate) fn run(
         FsCommand::Stat { dmg, path } => stat(&dmg, &path, mode),
         FsCommand::Xattr { dmg, path, name } => xattr(&dmg, &path, name.as_deref(), mode),
         FsCommand::Find { dmg, args } => find(&dmg, args, mode),
-        FsCommand::Extract { dmg, path, output } => {
-            extract_cmd(&dmg, path.as_deref(), &output, mode)
-        }
+        FsCommand::Extract {
+            dmg,
+            path,
+            output,
+            force,
+        } => extract_cmd(&dmg, path.as_deref(), &output, force, mode),
     }
 }
 
@@ -399,6 +402,7 @@ fn extract_cmd(
     dmg_path: &Path,
     path: Option<&str>,
     output: &Path,
+    force: bool,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let base_path = path.unwrap_or("/");
@@ -408,7 +412,7 @@ fn extract_cmd(
     let mut pipeline = open_pipeline(dmg_path)?;
     let mut fs = open_filesystem(&mut pipeline, mode)?;
 
-    let stats = extract::extract_filesystem(&mut fs, base_path, output)?;
+    let stats = extract::extract_filesystem(&mut fs, base_path, output, force)?;
     extract::print_extract_summary(&stats, output);
 
     Ok(())

@@ -8,12 +8,12 @@ pub mod pipeline;
 pub use error::{DppError, Result};
 pub use limits::{DEFAULT_MAX_IN_MEMORY, DEFAULT_MAX_OUTPUT, DEFAULT_MAX_PAYLOAD, Limits};
 pub use payload::{StreamedPayload, open_payload, open_payload_streaming, pbzx_archive};
-#[cfg(feature = "extract")]
-pub use pipeline::ExtractStats;
 pub use pipeline::{
     ApfsHandle, DmgPipeline, ExtractMode, FilesystemHandle, FsDirEntry, FsEntryKind, FsFileStat,
     FsType, FsVolumeInfo, FsWalkEntry, FsXattr, HfsHandle, PkgSource,
 };
+#[cfg(feature = "extract")]
+pub use pipeline::{ExtractOptions, ExtractStats};
 
 /// Whether an extended attribute is user data or compression machinery.
 ///

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `HfsVolume.volume_name()`
+- `overwrite=` keyword on `FilesystemHandle.extract_all` and `extract_path`
 
 ### Changed
 

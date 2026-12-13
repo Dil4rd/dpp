@@ -18,9 +18,12 @@ pub(crate) fn run(
         HfsCommand::Cat { dmg, path } => cat(&dmg, &path, mode),
         HfsCommand::Stat { dmg, path } => stat(&dmg, &path, mode),
         HfsCommand::Find { dmg, args } => find(&dmg, args, mode),
-        HfsCommand::Extract { dmg, path, output } => {
-            extract_cmd(&dmg, path.as_deref(), &output, mode)
-        }
+        HfsCommand::Extract {
+            dmg,
+            path,
+            output,
+            force,
+        } => extract_cmd(&dmg, path.as_deref(), &output, force, mode),
     }
 }
 
@@ -263,6 +266,7 @@ fn extract_cmd(
     dmg_path: &Path,
     path: Option<&str>,
     output: &Path,
+    force: bool,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let base_path = path.unwrap_or("/");
@@ -273,7 +277,7 @@ fn extract_cmd(
     let hfs = open_hfs(&mut pipeline, mode)?;
     let mut fs = dpp::FilesystemHandle::Hfs(Box::new(hfs));
 
-    let stats = extract::extract_filesystem(&mut fs, base_path, output)?;
+    let stats = extract::extract_filesystem(&mut fs, base_path, output, force)?;
     extract::print_extract_summary(&stats, output);
 
     Ok(())

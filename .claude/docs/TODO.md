@@ -226,11 +226,9 @@ fixing, not worth rushing.
   `tests/kdk.dmg`, has no symlinks and no `<ea>` blocks, so fixture tests are
   structurally blind to that bug class. It does carry a real RSA signature and
   a three-certificate chain, so it covers capability gap D.
-- `rust-toolchain.toml` exists only on `dev`. Every PR targeting `main` hits
-  phantom lints — this already cost an external contributor a wasted round.
-  Add the pin to `main` or merge `dev`.
-- Decide `#[non_exhaustive]` for data enums. Blocks Tier 2. `apfs` has an
-  external dependent (`startup-disk`) that would break on a new variant.
+- Decide `#[non_exhaustive]` for data enums. Blocks Tier 2. See External
+  dependents below: all three match only on error *strings*, so a new data-enum
+  variant breaks them only where they match exhaustively.
 - `hfsplus::testutil` writes a single-leaf Attributes B-tree, so nothing
   exercises index-node descent through it. Cheaper to extend the builder than
   to obtain a real volume: `hfsp.raw` has no attributes file at all.
@@ -257,6 +255,17 @@ Separately, `/var/db/receipts/*.bom` on an extracted system volume records
 what an installer actually wrote, and is unreachable today. The format is
 small and well understood, and `hfsplus/src/attributes.rs` is a recent worked
 example of the same shape. The name `bom` is taken on crates.io.
+
+Checked Dec 2026: a reader already exists, `apple-bom` 0.3.0 (MIT OR
+Apache-2.0, 2024), but it slices unchecked on-disk offsets, has no cycle guard
+on tree descent or the leaf chain, and allocates from untrusted counts — the
+panic class this workspace has already removed. Use it as a layout reference,
+not a dependency. `bomutils` is GPL-2.0+: behaviour reference only. `bomstore`
+and `lsbom` are free names. `tests/kdk.dmg` carries two real BOMs
+(`KDK.pkg/Bom` 948 KB over a 966 MB payload, so branch nodes are exercised;
+`KDK_SDK.pkg/Bom` 37 KB). Undocumented in every reference: `Size64` (sizes
+≥ 4 GiB), `HLIndex` (hardlinks), the fat-binary `architecture` field, and
+whether parents always precede children.
 
 Verified on macOS 26.3: the magic is `BOMStore`, and `lsbom -p MUGsc` prints
 mode, uid, gid, size and a 32-bit checksum per file. `lsbom` and `mkbom` both
@@ -292,9 +301,13 @@ are present except LZBITMAP, and what remains is magic dispatch plus an entry
 parser.
 
 **C. LZBITMAP has no pure-Rust decoder.** `cmpfs` returns `Unsupported` for
-decmpfs types 13 and 14 for this reason. crates.io has FFI bindings to Apple's
-own framework, which are macOS-only, and two placeholder name reservations;
-there is nothing to depend on. The codec is shared between decmpfs and Apple
+decmpfs types 13 and 14 for this reason. As of Sep 2026 crates.io had only
+FFI bindings to Apple's framework and two placeholder reservations. Since then
+`zbitmap` 0.1.0 (Oct 2026, MIT, decode-only, a port of eafer's black-box
+reverse-engineered `libzbitmap`) and the crush-lz family (`lzbitmap`,
+`crushlz`, Nov 2026, MPL-2.0) have appeared — young, single-author, unaudited
+against our input-hardening rules. So the choice is now depend versus port
+`libzbitmap` (MIT), not reverse-engineer. The codec is shared between decmpfs and Apple
 Archive — `aa archive -a lzbitmap` is accepted and produces `pbzb` — so one
 decoder closes `cmpfs`'s remaining gap and removes the only missing codec in
 B.
@@ -303,7 +316,10 @@ B.
 arm64: `ditto --hfsCompression` emits type 8 and nothing else, and 13,259
 compressed files under `/usr/share` and `/usr/lib/swift` are type 8 without
 exception. Nothing on that release writes LZBITMAP, so no shipped path fails on
-ordinary input. Recorded in `cmpfs/docs/FIXTURES.md`.
+ordinary input. Recorded in `cmpfs/docs/FIXTURES.md`. The one demand found
+(Dec 2026) is Apple's own image tooling: iOS 16 Cryptex SystemOS images in
+IPSWs store dyld shared caches as type 14 (apfs-fuse issue #168). Needed only
+if IPSW/Cryptex images are in scope.
 
 **D. No signature verification for XAR or pkg** `[verified]`. `xara/src/toc.rs`
 does not look at `<signature>` at all, so the toolchain cannot say whether a
@@ -332,6 +348,24 @@ made public purely to reach them, pinning the internal layout in semver.
 
 Note the fixture already exists, so this is testable without acquiring
 anything: `tests/kdk.dmg` holds a real Apple-signed package.
+
+## External dependents
+
+Checked Dec 2026 against the crates.io reverse-dependency API. All three pin a
+line that predates the input-hardening releases.
+
+| Dependent | Crate | Requirement | Works around |
+|---|---|---|---|
+| `systemless` 0.133 (classic Mac emulator) | hfsplus | `^0.2.4` | no volume-name accessor; `resolve_path` cannot address names containing `/`; Finder info parsed from raw catalog bytes with an O(n²) leaf scan; own fork/overflow-extent reader |
+| `startup-disk` 0.1.7 | apfs | `^0.2.3` (main: `0.3`) | `ApfsVolume::open` reaches only the first volume, so it re-does the open sequence, reading the volume superblock unchecksummed, with no decmpfs or memory bound; `catch_unwind` for panics fixed only in 0.5.0 |
+| `archmeld` 1.4.15 | xara | `^0.3`, vendored patch | quick-xml ≥ 0.41 |
+
+The 0.3.3 backport (`release/xara-0.3`, refreshed on
+`release/xara-0.3.3-refresh`) will **not** be published: archmeld gets an
+upgrade to the current xara line instead. In progress: apfs volume enumeration, hfsplus
+`volume_name()` and `/`-in-name handling. Deferred to hfsplus 0.6 (breaking for
+struct literals): Finder info on catalog records. Once those ship, offer each
+project an upgrade.
 
 ## Open in xara
 

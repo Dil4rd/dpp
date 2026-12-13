@@ -400,3 +400,51 @@ Slim channel now; coverage as an explicit operation later.
   kind fails the build until it has a deliberate Python mapping. Bears on
   where the type lives: five per-crate types → `dpp` translation → Python is
   a triple mapping.
+
+## udif pilot: decisions (Dec 2026)
+
+Agreed before implementation. The pilot is `udif`; `bomstore` is the first
+crate built on the channel from the start, and `dpp-tool validate` its first
+consumer.
+
+1. **A shared crate, `dpp-anomaly`** (free on crates.io), following the `cmpfs`
+   precedent. It holds the generic `Report`, `Severity`, `Policy` and `Coord`;
+   each format crate keeps its own closed `AnomalyKind` and `Region` enums and
+   projects them onto `Coord`. Ranges of earlier fix commits can be ported to
+   it later.
+2. **Three severities: `Notice`, `Degraded`, `Lost`.** Strict mode refuses at
+   `Degraded` *(explained, awaiting final confirmation)*. Over-long decodes
+   and short raw tails are `Notice`, which satisfies "do not make strict"
+   above.
+3. **Bounded memory.**
+   - Per-kind totals (count and extent) are never capped.
+   - Detail is the first N per kind in region order, kept in a bounded heap,
+     so parallel and sequential runs agree.
+   - Adjacent same-kind regions are coalesced, and messages are
+     length-capped.
+   - N defaults to 32 and is configurable (`Policy::detail_cap`, a CLI flag, a
+     Python keyword). The worst case is kinds × N records, independent of how
+     damaged the image is.
+4. **Strict by default.** udif 0.6.0 and dpp 0.8.0 (dpp is already at
+   0.8.0-dev). The new error variant is `AnomaliesRefused(Box<Report>)`.
+5. **Python:** `AnomalyError(InvalidFormatError)` with `.anomalies`, a
+   `policy=` keyword, and a `DmgArchive.anomalies` property. Kinds are mapped
+   exhaustively.
+6. **Parallel decoding:** each worker accumulates its own anomalies, merged at
+   the join.
+7. **LZFSE over-long decodes** become a `Notice` like the other codecs, keeping
+   the 1-byte bomb probe.
+8. **Data-fork CRC** stays fatal and out of the pilot.
+
+**Implementation order:**
+- C1 the shared core
+- C2 one `plan_runs` for all five decode paths
+- C3 policy and the boundary
+- C4 the silent sites
+- C5 the parallel merge
+- C6 plist keys and duplicate IDs
+- C7 dpp, dpp-tool and dpp-python
+- C8 docs
+
+Measure the six fixture images for uncovered trailing sectors before C4, so
+that strict mode does not reject healthy images.

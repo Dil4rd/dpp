@@ -229,6 +229,10 @@ enum FsCommand {
         /// Output directory
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+        /// Replace files already in the output directory. Entries of the
+        /// image that map to the same host name still fail
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -286,6 +290,10 @@ enum HfsCommand {
         /// Output directory
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+        /// Replace files already in the output directory. Entries of the
+        /// image that map to the same host name still fail
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -343,6 +351,10 @@ enum ApfsCommand {
         /// Output directory
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+        /// Replace files already in the output directory. Entries of the
+        /// image that map to the same host name still fail
+        #[arg(long)]
+        force: bool,
     },
 }
 

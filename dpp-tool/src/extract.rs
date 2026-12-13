@@ -5,15 +5,18 @@ use crate::style::*;
 
 /// Extract a filesystem tree (HFS+/APFS) to a local directory.
 ///
-/// Delegates to `FilesystemHandle::extract_path` from the `dpp` library.
+/// Delegates to `FilesystemHandle::extract_path_with` from the `dpp` library.
+/// `force` replaces files already in `output`.
 pub(crate) fn extract_filesystem(
     fs: &mut dpp::FilesystemHandle,
     base_path: &str,
     output: &Path,
+    force: bool,
 ) -> Result<dpp::ExtractStats, Box<dyn std::error::Error>> {
     spinner_msg("Extracting files");
     let t = Instant::now();
-    let stats = fs.extract_path(base_path, output)?;
+    let options = dpp::ExtractOptions::default().overwrite(force);
+    let stats = fs.extract_path_with(base_path, output, options)?;
     spinner_done(&format!(" ({})", format_duration(t.elapsed())));
 
     if stats.symlinks_skipped > 0 {

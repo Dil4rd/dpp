@@ -877,3 +877,45 @@ fn test_sf_pro_gzip_payload() {
     assert_eq!(err.limit_exceeded(), Some((cpio_size, cpio_size - 1)));
     assert_eq!(open_with(cpio_size).unwrap() as u64, cpio_size);
 }
+
+/// `overwrite` replaces what was in the destination before, so extracting
+/// twice into one directory works.
+#[test]
+fn test_extract_overwrite_replaces_existing() {
+    let tmp = hfs_dmg(&[("one", b"from the image")]);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    std::fs::write(out.path().join("one"), b"already here, and longer").unwrap();
+    let options = dpp::ExtractOptions::default().overwrite(true);
+    for _ in 0..2 {
+        let stats = fs.extract_path_with("/", out.path(), options).unwrap();
+        assert_eq!(stats.files, 1);
+        assert_eq!(
+            std::fs::read(out.path().join("one")).unwrap(),
+            b"from the image"
+        );
+    }
+}
+
+/// `overwrite` never writes through a symlink at a file's destination.
+#[cfg(unix)]
+#[test]
+fn test_extract_overwrite_refuses_symlink() {
+    let tmp = hfs_dmg(&[("one", b"from the image")]);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("outside");
+    std::fs::write(&target, b"untouched").unwrap();
+    let dest = out.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    std::os::unix::fs::symlink(&target, dest.join("one")).unwrap();
+
+    let options = dpp::ExtractOptions::default().overwrite(true);
+    let err = fs.extract_path_with("/", &dest, options).unwrap_err();
+    assert!(matches!(err, dpp::DppError::InvalidPath(_)), "{err:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+}

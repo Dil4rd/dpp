@@ -19,6 +19,69 @@ pub struct ExtractStats {
     pub bytes: u64,
 }
 
+/// Options for [`FilesystemHandle::extract_path_with`].
+#[cfg(feature = "extract")]
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct ExtractOptions {
+    /// Replace files and reuse directories already in the destination.
+    ///
+    /// Only what was there before the extraction is replaced. Two entries of
+    /// the image that map to one host name still fail, as does a symlink at
+    /// a file's destination, so the flag cannot cause silent data loss.
+    pub overwrite: bool,
+}
+
+#[cfg(feature = "extract")]
+impl ExtractOptions {
+    /// Set [`ExtractOptions::overwrite`].
+    #[must_use]
+    pub fn overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+}
+
+/// Host files and directories created by one extraction, so that
+/// [`ExtractOptions::overwrite`] replaces only what was there before.
+///
+/// Identity is the inode on Unix, so a case-insensitive host (macOS by
+/// default) still sees two case variants as one file. Windows has no stable
+/// file ID in `std`; its default filesystems are case-insensitive, so the
+/// lowercased path stands in.
+#[cfg(feature = "extract")]
+#[derive(Default)]
+struct CreatedSet {
+    #[cfg(unix)]
+    ids: std::collections::HashSet<(u64, u64)>,
+    #[cfg(not(unix))]
+    ids: std::collections::HashSet<String>,
+}
+
+#[cfg(feature = "extract")]
+impl CreatedSet {
+    #[cfg(unix)]
+    fn key(path: &Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        Ok((m.dev(), m.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn key(path: &Path) -> std::io::Result<String> {
+        Ok(path.to_string_lossy().to_lowercase())
+    }
+
+    fn insert(&mut self, path: &Path) -> std::io::Result<()> {
+        self.ids.insert(Self::key(path)?);
+        Ok(())
+    }
+
+    fn contains(&self, path: &Path) -> std::io::Result<bool> {
+        Ok(self.ids.contains(&Self::key(path)?))
+    }
+}
+
 /// Strip a normalized base prefix from a path, returning only the remainder.
 ///
 /// Returns `""` when `path` is the base itself, and the relative tail when
@@ -935,11 +998,24 @@ impl FilesystemHandle {
     /// forbids are written as their Services for Macintosh code points, as
     /// macOS writes them over SMB (`:` becomes U+F022), and device names such
     /// as `CON` fail. A `.` or `..` name fails everywhere.
+    /// [`FilesystemHandle::extract_path_with`] can replace what is already
+    /// there.
     #[cfg(feature = "extract")]
     pub fn extract_path<P: AsRef<Path>>(
         &mut self,
         base_path: &str,
         dest: P,
+    ) -> Result<ExtractStats> {
+        self.extract_path_with(base_path, dest, ExtractOptions::default())
+    }
+
+    /// [`FilesystemHandle::extract_path`] with [`ExtractOptions`].
+    #[cfg(feature = "extract")]
+    pub fn extract_path_with<P: AsRef<Path>>(
+        &mut self,
+        base_path: &str,
+        dest: P,
+        options: ExtractOptions,
     ) -> Result<ExtractStats> {
         let dest = dest.as_ref();
 
@@ -989,6 +1065,7 @@ impl FilesystemHandle {
 
         let mut stats = ExtractStats::default();
         let host = crate::host_path::HostOs::current();
+        let mut created = CreatedSet::default();
 
         for (path, kind, cnid) in &matching {
             let rel = path.strip_prefix('/').unwrap_or(path);
@@ -1012,9 +1089,11 @@ impl FilesystemHandle {
             }
 
             let dest_path = dest.join(crate::host_path::host_relative_path(rel, host)?);
-            // Nothing is ever overwritten. Two entries can map to one host
-            // name (case-insensitive hosts, or the SFM mapping on Windows),
-            // and overwriting would silently keep only the last one.
+            // Nothing this extraction wrote is ever overwritten. Two entries
+            // can map to one host name (case-insensitive hosts, or the SFM
+            // mapping on Windows), and overwriting would silently keep only
+            // the last one. `options.overwrite` covers only what was there
+            // before.
             let taken = |e: std::io::Error| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
                     crate::error::DppError::InvalidPath(format!(
@@ -1032,18 +1111,44 @@ impl FilesystemHandle {
                     if let Some(parent) = dest_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::create_dir(&dest_path).map_err(taken)?;
+                    match std::fs::create_dir(&dest_path) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AlreadyExists
+                                && options.overwrite
+                                && std::fs::symlink_metadata(&dest_path)?.is_dir()
+                                && !created.contains(&dest_path)? => {}
+                        Err(e) => return Err(taken(e)),
+                    }
+                    created.insert(&dest_path)?;
                     stats.dirs += 1;
                 }
                 FsEntryKind::File => {
                     if let Some(parent) = dest_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    let mut file = std::fs::OpenOptions::new()
+                    let mut file = match std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&dest_path)
-                        .map_err(taken)?;
+                    {
+                        Ok(f) => f,
+                        // Replace a pre-existing regular file only: never
+                        // follow a symlink out of the destination.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AlreadyExists
+                                && options.overwrite
+                                && std::fs::symlink_metadata(&dest_path)?.is_file()
+                                && !created.contains(&dest_path)? =>
+                        {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .truncate(true)
+                                .open(&dest_path)?
+                        }
+                        Err(e) => return Err(taken(e)),
+                    };
+                    created.insert(&dest_path)?;
                     let n = match (&mut *self, cnid) {
                         (FilesystemHandle::Hfs(h), Some(cnid)) => {
                             h.read_file_to_by_id(*cnid, &mut file)?
@@ -1110,4 +1215,28 @@ pub fn extract_pkg_payload_with_limits(
     let mut fs = pipeline.open_filesystem()?;
     let mut pkg = fs.open_pkg_streaming(pkg_path)?;
     fs.open_payload(&mut pkg, component)
+}
+
+#[cfg(all(test, feature = "extract", unix))]
+mod created_set_tests {
+    use super::CreatedSet;
+
+    /// Two host names for one file (here a hard link, as two case variants
+    /// are on a case-insensitive host) count as the same entry, so
+    /// `overwrite` cannot replace a file this extraction wrote.
+    #[test]
+    fn aliases_of_a_created_file_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("Name");
+        let b = dir.path().join("name");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"y").unwrap();
+
+        let mut created = CreatedSet::default();
+        created.insert(&a).unwrap();
+        assert!(created.contains(&b).unwrap());
+        assert!(!created.contains(&other).unwrap());
+    }
 }

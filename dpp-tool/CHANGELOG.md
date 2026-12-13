@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `hfs info` shows the volume name
+- `--force` on `fs`, `hfs` and `apfs extract` replaces files already in the
+  output directory
 
 ### Fixed
 

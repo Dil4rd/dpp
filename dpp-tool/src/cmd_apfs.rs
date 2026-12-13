@@ -18,9 +18,12 @@ pub(crate) fn run(
         ApfsCommand::Cat { dmg, path } => cat(&dmg, &path, mode),
         ApfsCommand::Stat { dmg, path } => stat(&dmg, &path, mode),
         ApfsCommand::Find { dmg, args } => find(&dmg, args, mode),
-        ApfsCommand::Extract { dmg, path, output } => {
-            extract_cmd(&dmg, path.as_deref(), &output, mode)
-        }
+        ApfsCommand::Extract {
+            dmg,
+            path,
+            output,
+            force,
+        } => extract_cmd(&dmg, path.as_deref(), &output, force, mode),
     }
 }
 
@@ -238,6 +241,7 @@ fn extract_cmd(
     dmg_path: &Path,
     path: Option<&str>,
     output: &Path,
+    force: bool,
     mode: dpp::ExtractMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let base_path = path.unwrap_or("/");
@@ -248,7 +252,7 @@ fn extract_cmd(
     let apfs = open_apfs(&mut pipeline, mode)?;
     let mut fs = dpp::FilesystemHandle::Apfs(apfs);
 
-    let stats = extract::extract_filesystem(&mut fs, base_path, output)?;
+    let stats = extract::extract_filesystem(&mut fs, base_path, output, force)?;
     extract::print_extract_summary(&stats, output);
 
     Ok(())

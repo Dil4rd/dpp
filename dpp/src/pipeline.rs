@@ -1221,22 +1221,28 @@ pub fn extract_pkg_payload_with_limits(
 mod created_set_tests {
     use super::CreatedSet;
 
-    /// Two host names for one file (here a hard link, as two case variants
-    /// are on a case-insensitive host) count as the same entry, so
-    /// `overwrite` cannot replace a file this extraction wrote.
+    /// Two host names for one file count as the same entry, so `overwrite`
+    /// cannot replace a file this extraction wrote. A hard link stands in on
+    /// every host; on a case-insensitive host (macOS by default) the case
+    /// variant itself is checked too.
     #[test]
     fn aliases_of_a_created_file_are_recognised() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("Name");
-        let b = dir.path().join("name");
+        let alias = dir.path().join("alias");
         std::fs::write(&a, b"x").unwrap();
-        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::hard_link(&a, &alias).unwrap();
         let other = dir.path().join("other");
         std::fs::write(&other, b"y").unwrap();
 
         let mut created = CreatedSet::default();
         created.insert(&a).unwrap();
-        assert!(created.contains(&b).unwrap());
+        assert!(created.contains(&alias).unwrap());
         assert!(!created.contains(&other).unwrap());
+
+        let variant = dir.path().join("name");
+        if variant.exists() {
+            assert!(created.contains(&variant).unwrap());
+        }
     }
 }

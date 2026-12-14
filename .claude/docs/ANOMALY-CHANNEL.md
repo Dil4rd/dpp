@@ -413,7 +413,7 @@ consumer.
    projects them onto `Coord`. Ranges of earlier fix commits can be ported to
    it later.
 2. **Three severities: `Notice`, `Degraded`, `Lost`.** Strict mode refuses at
-   `Degraded` *(explained, awaiting final confirmation)*. Over-long decodes
+   `Degraded`. Over-long decodes
    and short raw tails are `Notice`, which satisfies "do not make strict"
    above.
 3. **Bounded memory.**

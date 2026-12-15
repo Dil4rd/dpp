@@ -23,20 +23,51 @@ use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
 
 use crate::error::{ApfsError, Result};
+use crate::integrity::Seal;
 use crate::object::{self, ObjectHeader};
 use crate::omap;
 
-// B-tree node flags (from btn_flags)
+// B-tree node flags (`btn_flags`), Apple File System Reference 2020-06-22,
+// "B-Tree Node Constants".
 pub const BTNODE_ROOT: u16 = 0x0001;
 pub const BTNODE_LEAF: u16 = 0x0002;
 pub const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
-
-// BTreeInfo flags
-#[expect(
-    dead_code,
-    reason = "mirrors the on-disk layout; parsed and kept so the struct documents the format"
+/// "The B-tree node contains child hashes." Meaningless on a leaf. "If this
+/// flag isn't set, the `binv_child_hash` field of `btn_index_node_val_t` is
+/// unused."
+pub const BTNODE_HASHED: u16 = 0x0008;
+/// "The B-tree node is stored without an object header. [...] the `btn_o`
+/// field of this instance of `btree_node_phys_t` is always zero." Such a node
+/// has no Fletcher checksum.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "documents the format; a sealed tree is authenticated by hash whatever this says"
+    )
 )]
-pub const BTREE_PHYSICAL: u32 = 0x0001;
+pub const BTNODE_NOHEADER: u16 = 0x0010;
+
+// B-tree flags (`bt_flags` in `btree_info_fixed_t`), same reference,
+// "B-Tree Flags"; linux-apfs-rw `apfs_raw.h` agrees on BTREE_PHYSICAL, which
+// this crate used to define as 0x1 (BTREE_UINT64_KEYS).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "mirrors the on-disk layout; parsed and kept so the struct documents the format"
+    )
+)]
+pub const BTREE_PHYSICAL: u32 = 0x0000_0010;
+/// "The nonleaf nodes of this B-tree store a hash of their child nodes."
+pub const BTREE_HASHED: u32 = 0x0000_0080;
+/// "The nodes of this B-tree are stored without object headers."
+pub const BTREE_NOHEADER: u32 = 0x0000_0100;
+
+/// `BTREE_NODE_HASH_SIZE_MAX`: the reference sizes `binv_child_hash` at 64
+/// bytes. Real sealed volumes store only the digest; see
+/// [`BTreeNode::child_ref`].
+const BTREE_NODE_HASH_SIZE_MAX: usize = 64;
 
 /// B-tree node header — 56 bytes after the object header.
 #[derive(Debug, Clone)]
@@ -97,6 +128,10 @@ impl BTreeNodeHeader {
 
     pub fn is_fixed_kv(&self) -> bool {
         self.btn_flags & BTNODE_FIXED_KV_SIZE != 0
+    }
+
+    pub fn is_hashed(&self) -> bool {
+        self.btn_flags & BTNODE_HASHED != 0
     }
 }
 
@@ -310,7 +345,12 @@ impl BTreeNode {
         } else {
             entry.val_len as usize
         };
+        self.value_bytes(index, len)
+    }
 
+    /// The `len` value bytes of TOC entry `index`, bounds-checked.
+    fn value_bytes(&self, index: usize, len: usize) -> Result<&[u8]> {
+        let entry = &self.toc[index];
         let val_off = entry.val_off as usize;
         // val_off is measured back from val_area_end; an oversized offset would
         // underflow. Fail closed rather than panic (and keep debug and release
@@ -345,6 +385,77 @@ impl BTreeNode {
             val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
         ]))
     }
+
+    /// The child an index entry points at, and the hash it records for that
+    /// child when the tree is sealed.
+    ///
+    /// Without a seal this is [`Self::child_oid`]. With one, the value is a
+    /// `btn_index_node_val_t { oid_t binv_child_oid; uint8_t
+    /// binv_child_hash[BTREE_NODE_HASH_SIZE_MAX]; }` (reference,
+    /// "btn_index_node_val_t"). Two departures from the reference text, both
+    /// as linux-apfs-rw reads it and as both real cryptexes store it:
+    ///
+    /// - The value is `8 + digest size` bytes, 40 for SHA-256, not 72.
+    ///   linux-apfs-rw sizes `binv_child_hash` at `APFS_HASH_CCSHA256_SIZE`
+    ///   ("The reference seems to be wrong about the hash size") and rejects
+    ///   any other length (`apfs_child_from_query`). The reference's 72-byte
+    ///   form is accepted too, its tail being padding.
+    /// - `binv_child_oid` is relative to the tree's own virtual OID:
+    ///   `*child = le64_to_cpu(index_val->binv_child_oid) +
+    ///   apfs_catalog_base_oid(query);` where the base is the root node's OID.
+    pub(crate) fn child_ref(&self, index: usize, seal: Option<&Seal>) -> Result<ChildRef<'_>> {
+        let Some(seal) = seal else {
+            return Ok(ChildRef {
+                oid: self.child_oid(index)?,
+                hash: None,
+            });
+        };
+        if !self.node_header.is_hashed() {
+            // The reference requires BTNODE_HASHED on every nonroot node of a
+            // sealed volume's tree. Without it there is no hash to check the
+            // child against, so the child cannot be read verified.
+            return Err(ApfsError::CorruptedData(
+                "index node of a sealed tree is not hashed".into(),
+            ));
+        }
+        if self.node_header.is_fixed_kv() {
+            // Not seen on a real volume: the hashed catalog has variable-size
+            // keys, so the TOC records each value's length. A fixed-size
+            // hashed index node would need the length from elsewhere.
+            return Err(ApfsError::Unsupported(
+                "hashed index node with fixed-size values".into(),
+            ));
+        }
+        let digest = seal.hash.size();
+        let len = self.toc[index].val_len as usize;
+        if len != 8 + digest && len != 8 + BTREE_NODE_HASH_SIZE_MAX {
+            return Err(ApfsError::InvalidBTree(format!(
+                "hashed index value is {len} bytes, expected {}",
+                8 + digest
+            )));
+        }
+        let val = self.value_bytes(index, len)?;
+        let (oid, hash) = val.split_at(8);
+        let relative = u64::from_le_bytes([
+            oid[0], oid[1], oid[2], oid[3], oid[4], oid[5], oid[6], oid[7],
+        ]);
+        let oid = relative.checked_add(seal.base_oid).ok_or_else(|| {
+            ApfsError::InvalidBTree(format!(
+                "child OID {relative} overflows past base OID {}",
+                seal.base_oid
+            ))
+        })?;
+        Ok(ChildRef {
+            oid,
+            hash: Some(&hash[..digest]),
+        })
+    }
+}
+
+/// An index entry's child: its OID and, in a sealed tree, its expected hash.
+pub(crate) struct ChildRef<'a> {
+    pub(crate) oid: u64,
+    pub(crate) hash: Option<&'a [u8]>,
 }
 
 /// Deepest B-tree level accepted. Real APFS trees are a handful of levels deep;
@@ -375,15 +486,15 @@ fn check_node_level(node: &BTreeNode) -> Result<()> {
     Ok(())
 }
 
-/// Read, parse and validate the child at `child_oid` of `parent`.
+/// Read, parse and validate the child `child` of `parent`.
 fn read_child<R: Read + Seek>(
     reader: &mut R,
     parent: &BTreeNode,
-    child_oid: u64,
+    child: &ChildRef<'_>,
     params: &BTreeParams,
 ) -> Result<(u64, BTreeNode)> {
-    let child_block = resolve_child_oid(reader, child_oid, params.block_size, params.omap_root)?;
-    let child = read_node(reader, child_block, params)?;
+    let child_block = resolve_child_oid(reader, child.oid, params.block_size, params.omap_root)?;
+    let child = read_node(reader, child_block, params, child.hash)?;
     check_node_level(&child)?;
     if child.node_header.btn_level + 1 != parent.node_header.btn_level {
         return Err(ApfsError::InvalidBTree(format!(
@@ -396,7 +507,7 @@ fn read_child<R: Read + Seek>(
 }
 
 /// Tree-shape constants passed through recursive B-tree traversal.
-struct BTreeParams {
+struct BTreeParams<'a> {
     block_size: u32,
     fixed_key_size: u32,
     fixed_val_size: u32,
@@ -404,6 +515,9 @@ struct BTreeParams {
     /// When set, every node must be a physical B-tree node object of this
     /// subtype; see [`read_node`].
     subtype: Option<u32>,
+    /// Set for a sealed volume's catalog, whose nodes are authenticated by
+    /// hash instead of Fletcher checksum; see [`read_node`].
+    seal: Option<&'a Seal>,
 }
 
 /// Read a node block, verify its checksum and parse it.
@@ -413,11 +527,35 @@ struct BTreeParams {
 /// that subtype. A physical tree's child pointers are raw block numbers, so
 /// without this check a stray pointer at any checksummed object (a volume
 /// superblock, an OMAP node) would be parsed as part of the tree.
+///
+/// With `params.seal` set, the node is a sealed catalog node: stored without
+/// an object header (`BTNODE_NOHEADER`, so "`btn_o` [...] is always zero" and
+/// there is no Fletcher checksum to verify), and authenticated instead by
+/// `expected_hash`, which its parent's index value or, for the root, the
+/// integrity metadata records. The reference: "To compute the hash, use the
+/// entire child node object as the input for the hash algorithm specified for
+/// this tree." The whole block must match before any of it is parsed. A
+/// sealed node without an expected hash is an internal error, never a reason
+/// to read it unverified.
 fn read_node<R: Read + Seek>(
     reader: &mut R,
     block: u64,
     params: &BTreeParams,
+    expected_hash: Option<&[u8]>,
 ) -> Result<BTreeNode> {
+    if let Some(seal) = params.seal {
+        let expected = expected_hash.ok_or_else(|| {
+            ApfsError::InvalidBTree(format!("no hash to verify sealed node at block {block}"))
+        })?;
+        let data = object::read_block(reader, block, params.block_size)?;
+        if seal.hash.digest(&data) != expected {
+            return Err(ApfsError::CorruptedData(format!(
+                "sealed node at block {block} does not match its {:?} hash",
+                seal.hash
+            )));
+        }
+        return BTreeNode::parse(&data);
+    }
     let (header, data) = object::read_object(reader, block, params.block_size)?;
     if let Some(subtype) = params.subtype {
         let ty = header.object_type();
@@ -438,12 +576,27 @@ fn read_node<R: Read + Seek>(
 /// Read and check a tree's root node, and settle the fixed key and value
 /// sizes: the root's BTreeInfo wins over the caller's defaults when it records
 /// them.
-fn read_root<R: Read + Seek>(
+fn read_root<'a, R: Read + Seek>(
     reader: &mut R,
     root_block: u64,
-    mut params: BTreeParams,
-) -> Result<(BTreeNode, BTreeParams)> {
-    let node = read_node(reader, root_block, &params)?;
+    mut params: BTreeParams<'a>,
+) -> Result<(BTreeNode, BTreeParams<'a>)> {
+    let root_hash = params.seal.map(|seal| seal.root_hash.as_slice());
+    let node = read_node(reader, root_block, &params, root_hash)?;
+    // Reference, "Sealed Volumes": on a sealed volume "The BTREE_HASHED and
+    // BTREE_NOHEADER flags are set on the B-tree object that stores the
+    // volume's file system." The root is already authenticated here, so a
+    // root without them is a genuine sealed tree in a form this reader does
+    // not know, not damage.
+    if params.seal.is_some() {
+        let flags = node.info.as_ref().map_or(0, |info| info.bt_fixed.bt_flags);
+        if flags & (BTREE_HASHED | BTREE_NOHEADER) != BTREE_HASHED | BTREE_NOHEADER {
+            return Err(ApfsError::Unsupported(format!(
+                "sealed catalog root has B-tree flags {flags:#x}, \
+                 without BTREE_HASHED and BTREE_NOHEADER"
+            )));
+        }
+    }
     if let Some(ref info) = node.info {
         if info.bt_fixed.bt_key_size > 0 {
             params.fixed_key_size = info.bt_fixed.bt_key_size;
@@ -509,6 +662,7 @@ where
         fixed_val_size,
         omap_root,
         subtype: None,
+        seal: None,
     };
     let (node, params) = read_root(reader, root_block, params)?;
     btree_lookup_node(reader, &node, &params, compare_fn)
@@ -596,8 +750,8 @@ where
             None => return Ok(None),
         };
 
-        let child_oid = node.child_oid(child_idx)?;
-        let (_, child_node) = read_child(reader, node, child_oid, params)?;
+        let child = node.child_ref(child_idx, params.seal)?;
+        let (_, child_node) = read_child(reader, node, &child, params)?;
 
         btree_lookup_node(reader, &child_node, params, compare_fn)
     }
@@ -630,6 +784,7 @@ where
         fixed_val_size,
         omap_root,
         subtype: None,
+        seal: None,
     };
     scan_tree(reader, root_block, params, compare_fn)
 }
@@ -654,8 +809,62 @@ where
         fixed_val_size,
         omap_root: None,
         subtype: Some(subtype),
+        seal: None,
     };
     scan_tree(reader, root_block, params, compare_fn)
+}
+
+/// Parameters for a sealed volume's catalog: variable-size keys and values,
+/// virtual child OIDs resolved through `omap_root`, every node verified
+/// against `seal`.
+fn sealed_params(block_size: u32, omap_root: u64, seal: &Seal) -> BTreeParams<'_> {
+    BTreeParams {
+        block_size,
+        fixed_key_size: 0,
+        fixed_val_size: 0,
+        omap_root: Some(omap_root),
+        subtype: None,
+        seal: Some(seal),
+    }
+}
+
+/// [`btree_lookup`] over a sealed volume's catalog, every node on the path
+/// verified by hash; see [`read_node`]. Same comparator contract.
+pub(crate) fn btree_lookup_sealed<R: Read + Seek, F>(
+    reader: &mut R,
+    root_block: u64,
+    block_size: u32,
+    compare_fn: &F,
+    omap_root: u64,
+    seal: &Seal,
+) -> Result<Option<Vec<u8>>>
+where
+    F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+{
+    let params = sealed_params(block_size, omap_root, seal);
+    let (node, params) = read_root(reader, root_block, params)?;
+    btree_lookup_node(reader, &node, &params, compare_fn)
+}
+
+/// [`btree_scan`] over a sealed volume's catalog, every node visited
+/// verified by hash; see [`read_node`]. Same comparator contract.
+pub(crate) fn btree_scan_sealed<R: Read + Seek, F>(
+    reader: &mut R,
+    root_block: u64,
+    block_size: u32,
+    compare_fn: &F,
+    omap_root: u64,
+    seal: &Seal,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>>
+where
+    F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+{
+    scan_tree(
+        reader,
+        root_block,
+        sealed_params(block_size, omap_root, seal),
+        compare_fn,
+    )
 }
 
 fn scan_tree<R: Read + Seek, F>(
@@ -715,8 +924,8 @@ where
         // Plus there may be one more child than keys (rightmost child).
         // In APFS B-trees, btn_nkeys IS the number of children for internal nodes.
         for i in 0..node.node_header.btn_nkeys as usize {
-            let child_oid = node.child_oid(i)?;
-            let (child_block, child_node) = read_child(reader, node, child_oid, params)?;
+            let child = node.child_ref(i, params.seal)?;
+            let (child_block, child_node) = read_child(reader, node, &child, params)?;
             // A valid tree reaches each node once. A node reached twice means
             // several pointers share a subtree, and a scan would collect its
             // records once per pointer: a small crafted tree could multiply a

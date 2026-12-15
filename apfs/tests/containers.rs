@@ -6,7 +6,9 @@
 //! [`ApfsVolume::open_volume`] read.
 //!
 //! The sealed-volume tests further down build one volume by hand, with a
-//! catalog holding real records and a physical fext tree.
+//! catalog holding real records and a physical fext tree. Its catalog is
+//! headerless and hashed and its integrity metadata holds the root hash, as
+//! on the real cryptexes `tests/sealed.rs` reads.
 
 use apfs::fletcher::fletcher64;
 use apfs::superblock::{
@@ -130,6 +132,7 @@ fn apsb(oid: u64, vol: &Vol, omap_block: u64) -> Vec<u8> {
     put(&mut block, 0x3C4, &vol.role.to_le_bytes());
     put(&mut block, 0x3F0, &vol.group);
     if vol.fext_root != 0 {
+        put(&mut block, 0x400, &INTEGRITY_META_OID.to_le_bytes());
         put(&mut block, 0x408, &vol.fext_root.to_le_bytes());
         put(
             &mut block,
@@ -469,6 +472,50 @@ fn cat_extent(private_id: u64, logical: u64, len: u64, phys: u64) -> (Vec<u8>, V
 }
 
 const RSRC: &str = "com.apple.ResourceFork";
+const CATALOG: usize = 6;
+/// Index into `sealed_container()`; `X` spans three blocks, so this is block 16.
+const INTEGRITY_META: usize = 14;
+const INTEGRITY_META_BLOCK: u64 = 16;
+/// Virtual OID of the sealed volume's integrity metadata.
+const INTEGRITY_META_OID: u64 = 0x40A;
+
+/// The catalog records of the sealed volume; see [`sealed_container`].
+fn sealed_catalog_records() -> Vec<(Vec<u8>, Vec<u8>)> {
+    vec![
+        drec(2, "f", 16),
+        drec(2, "short", 17),
+        inode(16, 16, F_SIZE),
+        xattr_stream(16, RSRC, 18, 4096),
+        cat_extent(16, 0, 12288, 13),
+        inode(17, 17, 8192),
+    ]
+}
+
+/// A sealed catalog root leaf, as the reference describes one and the real
+/// cryptexes store it: no object header (BTNODE_NOHEADER 0x10: "the `btn_o`
+/// field [...] is always zero"), `btn_flags` ROOT 0x1 | LEAF 0x2 | HASHED 0x8
+/// | NOHEADER 0x10, and `bt_flags` BTREE_HASHED 0x80 | BTREE_NOHEADER 0x100.
+fn sealed_catalog() -> Vec<u8> {
+    let mut block = root_leaf(&sealed_catalog_records());
+    block[..32].fill(0);
+    put(&mut block, 32, &0x1Bu16.to_le_bytes());
+    put(&mut block, BS - 40, &0x180u32.to_le_bytes());
+    block
+}
+
+/// `integrity_meta_phys_t` for `catalog`: version 2, APFS_HASH_SHA256 (1),
+/// root hash at offset 128 (the real cryptexes' values), `flags` as given.
+fn integrity_meta(catalog: &[u8], flags: u32) -> Vec<u8> {
+    use sha2::Digest;
+    let mut block = object(INTEGRITY_META_OID, OBJ_VIRTUAL | 0x1E);
+    put(&mut block, 32, &2u32.to_le_bytes());
+    put(&mut block, 36, &flags.to_le_bytes());
+    put(&mut block, 40, &1u32.to_le_bytes());
+    put(&mut block, 44, &128u32.to_le_bytes());
+    put(&mut block, 128, &sha2::Sha256::digest(catalog));
+    seal(&mut block);
+    block
+}
 const F_SIZE: u64 = 10_000;
 const FEXT_ROOT: usize = 7;
 const FEXT_LEAF: usize = 8;
@@ -484,21 +531,15 @@ const FEXT_LEAF: usize = 8;
 /// is what an unsealed read would find.
 ///
 /// Blocks: 0 NXSB, 1-2 container OMAP, 3 APSB, 4-5 volume OMAP, 6 catalog,
-/// 7 fext root, 8-9 fext leaves, 10-12 data `A`, `B`, `R`, 13-15 `X`.
+/// 7 fext root, 8-9 fext leaves, 10-12 data `A`, `B`, `R`, 13-15 `X`,
+/// 16 integrity metadata.
 fn sealed_container() -> Vec<Vec<u8>> {
     let vol = Vol {
         incompat: APFS_INCOMPAT_SEALED_VOLUME,
         fext_root: FEXT_ROOT as u64,
         ..system()
     };
-    let catalog = root_leaf(&[
-        drec(2, "f", 16),
-        drec(2, "short", 17),
-        inode(16, 16, F_SIZE),
-        xattr_stream(16, RSRC, 18, 4096),
-        cat_extent(16, 0, 12288, 13),
-        inode(17, 17, 8192),
-    ]);
+    let catalog = sealed_catalog();
     let leaf_a = fext_node(
         false,
         0,
@@ -521,7 +562,7 @@ fn sealed_container() -> Vec<Vec<u8>> {
     let mut nxsb = object(1, TYPE_NX_SUPERBLOCK);
     put(&mut nxsb, 0x20, &NX_MAGIC.to_le_bytes());
     put(&mut nxsb, 0x24, &(BS as u32).to_le_bytes());
-    put(&mut nxsb, 0x28, &16u64.to_le_bytes());
+    put(&mut nxsb, 0x28, &17u64.to_le_bytes());
     put(&mut nxsb, 0xA0, &1u64.to_le_bytes());
     put(&mut nxsb, 0xB4, &1u32.to_le_bytes());
     put(&mut nxsb, 0xB8, &vol_oid(0).to_le_bytes());
@@ -533,8 +574,8 @@ fn sealed_container() -> Vec<Vec<u8>> {
         omap_tree(&[(vol_oid(0), 3)]),
         apsb(vol_oid(0), &vol, 4),
         omap(5),
-        omap_tree(&[(CATALOG_OID, 6)]),
-        catalog,
+        omap_tree(&[(CATALOG_OID, 6), (INTEGRITY_META_OID, INTEGRITY_META_BLOCK)]),
+        catalog.clone(),
         root,
         leaf_a,
         leaf_b,
@@ -542,6 +583,7 @@ fn sealed_container() -> Vec<Vec<u8>> {
         vec![b'B'; BS],
         vec![b'R'; BS],
         vec![b'X'; 3 * BS],
+        integrity_meta(&catalog, 0),
     ]
 }
 
@@ -606,8 +648,52 @@ fn an_unsealed_volume_reads_catalog_extents() {
     let mut blocks = sealed_container();
     blocks[3][0x38] = 0;
     seal(&mut blocks[3]);
+    // An unsealed volume's catalog has headers and checksums.
+    blocks[CATALOG] = root_leaf(&sealed_catalog_records());
     let mut vol = open_sealed(&blocks);
     assert_eq!(vol.read_file("/f").unwrap(), vec![b'X'; F_SIZE as usize]);
+}
+
+/// Before hashes were verified, every sealed catalog failed here: a
+/// headerless node has no Fletcher checksum.
+#[test]
+fn a_sealed_catalog_is_listed() {
+    let mut vol = open_sealed(&sealed_container());
+    let names: Vec<_> = vol
+        .list_directory("/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["f", "short"]);
+}
+
+/// The catalog root is checked against the integrity metadata's root hash.
+#[test]
+fn a_tampered_sealed_catalog_is_rejected() {
+    let mut blocks = sealed_container();
+    blocks[CATALOG][2048] ^= 1;
+    let mut vol = open_sealed(&blocks);
+    let err = vol.list_directory("/").err();
+    assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
+}
+
+/// APFS_SEAL_BROKEN (1 << 0): the hashes no longer authenticate the tree.
+#[test]
+fn a_broken_seal_is_unsupported() {
+    let mut blocks = sealed_container();
+    blocks[INTEGRITY_META] = integrity_meta(&blocks[CATALOG], 1);
+    let err = ApfsVolume::open(disk(&blocks)).err();
+    assert!(matches!(err, Some(ApfsError::Unsupported(_))), "{err:?}");
+}
+
+#[test]
+fn a_sealed_volume_without_integrity_metadata_is_corrupt() {
+    let mut blocks = sealed_container();
+    blocks[3][0x400..0x408].fill(0);
+    seal(&mut blocks[3]);
+    let err = ApfsVolume::open(disk(&blocks)).err();
+    assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
 }
 
 #[test]

@@ -3,6 +3,7 @@ use std::io::{Cursor, Read, Seek};
 
 use crate::btree;
 use crate::error::{ApfsError, Result};
+use crate::integrity::Seal;
 use crate::{DirEntry, EntryKind};
 
 // Catalog record types (j_obj_types), stored in top 4 bits of key's obj_id_and_type
@@ -344,6 +345,90 @@ fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
     Ok(String::from_utf8_lossy(&name_bytes[..nul_pos]).to_string())
 }
 
+/// Where a volume's catalog lives and how its nodes are authenticated.
+///
+/// The public functions below take the root, object map and block size
+/// separately and read an unsealed catalog, unchanged. `ApfsVolume` uses the
+/// `_in` variants with a [`Seal`] on a sealed volume, so the same record
+/// lookups run over the hashed, headerless tree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CatalogTree<'a> {
+    /// Physical block of the root node.
+    pub(crate) root_block: u64,
+    /// Root of the volume object map the child OIDs resolve through.
+    pub(crate) omap_root: u64,
+    pub(crate) block_size: u32,
+    /// Set on a sealed volume.
+    pub(crate) seal: Option<&'a Seal>,
+}
+
+impl CatalogTree<'_> {
+    pub(crate) fn unsealed(root_block: u64, omap_root: u64, block_size: u32) -> Self {
+        CatalogTree {
+            root_block,
+            omap_root,
+            block_size,
+            seal: None,
+        }
+    }
+
+    /// `btree_lookup` with variable-size keys and values.
+    fn lookup<R: Read + Seek, F>(&self, reader: &mut R, compare_fn: &F) -> Result<Option<Vec<u8>>>
+    where
+        F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+    {
+        match self.seal {
+            None => btree::btree_lookup(
+                reader,
+                self.root_block,
+                self.block_size,
+                0,
+                0,
+                compare_fn,
+                Some(self.omap_root),
+            ),
+            Some(seal) => btree::btree_lookup_sealed(
+                reader,
+                self.root_block,
+                self.block_size,
+                compare_fn,
+                self.omap_root,
+                seal,
+            ),
+        }
+    }
+
+    /// `btree_scan` with variable-size keys and values.
+    fn scan<R: Read + Seek, F>(
+        &self,
+        reader: &mut R,
+        compare_fn: &F,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>>
+    where
+        F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+    {
+        match self.seal {
+            None => btree::btree_scan(
+                reader,
+                self.root_block,
+                self.block_size,
+                0,
+                0,
+                compare_fn,
+                Some(self.omap_root),
+            ),
+            Some(seal) => btree::btree_scan_sealed(
+                reader,
+                self.root_block,
+                self.block_size,
+                compare_fn,
+                self.omap_root,
+                seal,
+            ),
+        }
+    }
+}
+
 /// List directory entries for a given parent OID.
 ///
 /// Scans the catalog B-tree for all J_TYPE_DIR_REC entries whose obj_id matches
@@ -355,17 +440,18 @@ pub fn list_directory<R: Read + Seek>(
     block_size: u32,
     parent_oid: u64,
 ) -> Result<Vec<DirEntry>> {
-    let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    list_directory_in(reader, &tree, parent_oid)
+}
 
-    let entries = btree::btree_scan(
-        reader,
-        catalog_root,
-        block_size,
-        0,
-        0, // variable-size keys and values
-        &compare_fn,
-        Some(omap_root),
-    )?;
+/// [`list_directory`] in `tree`.
+pub(crate) fn list_directory_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    parent_oid: u64,
+) -> Result<Vec<DirEntry>> {
+    let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
+    let entries = tree.scan(reader, &compare_fn)?;
 
     let mut dir_entries = Vec::new();
     for (key, val) in &entries {
@@ -386,11 +472,10 @@ pub fn list_directory<R: Read + Seek>(
         };
 
         // Look up the inode for size/timestamps
-        let (size, create_time, modify_time) =
-            match lookup_inode(reader, catalog_root, omap_root, block_size, drec.file_id) {
-                Ok(inode) => (inode.size(), inode.create_time, inode.modify_time),
-                Err(_) => (0, 0, 0),
-            };
+        let (size, create_time, modify_time) = match lookup_inode_in(reader, tree, drec.file_id) {
+            Ok(inode) => (inode.size(), inode.create_time, inode.modify_time),
+            Err(_) => (0, 0, 0),
+        };
 
         dir_entries.push(DirEntry {
             name,
@@ -413,17 +498,18 @@ pub fn lookup_inode<R: Read + Seek>(
     block_size: u32,
     oid: u64,
 ) -> Result<InodeVal> {
-    let compare_fn = catalog_key(oid, J_TYPE_INODE);
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    lookup_inode_in(reader, &tree, oid)
+}
 
-    let val = btree::btree_lookup(
-        reader,
-        catalog_root,
-        block_size,
-        0,
-        0,
-        &compare_fn,
-        Some(omap_root),
-    )?;
+/// [`lookup_inode`] in `tree`.
+pub(crate) fn lookup_inode_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    oid: u64,
+) -> Result<InodeVal> {
+    let compare_fn = catalog_key(oid, J_TYPE_INODE);
+    let val = tree.lookup(reader, &compare_fn)?;
 
     match val {
         Some(data) => InodeVal::parse(&data),
@@ -439,17 +525,18 @@ pub fn lookup_extents<R: Read + Seek>(
     block_size: u32,
     file_oid: u64,
 ) -> Result<Vec<FileExtentRecord>> {
-    let compare_fn = catalog_key(file_oid, J_TYPE_FILE_EXTENT);
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    lookup_extents_in(reader, &tree, file_oid)
+}
 
-    let entries = btree::btree_scan(
-        reader,
-        catalog_root,
-        block_size,
-        0,
-        0,
-        &compare_fn,
-        Some(omap_root),
-    )?;
+/// [`lookup_extents`] in `tree`.
+pub(crate) fn lookup_extents_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    file_oid: u64,
+) -> Result<Vec<FileExtentRecord>> {
+    let compare_fn = catalog_key(file_oid, J_TYPE_FILE_EXTENT);
+    let entries = tree.scan(reader, &compare_fn)?;
 
     let mut extents = Vec::new();
     for (key, val) in &entries {
@@ -504,7 +591,18 @@ pub fn lookup_xattr<R: Read + Seek>(
     oid: u64,
     name: &str,
 ) -> Result<Option<Vec<u8>>> {
-    match lookup_xattr_value(reader, catalog_root, omap_root, block_size, oid, name)? {
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    lookup_xattr_in(reader, &tree, oid, name)
+}
+
+/// [`lookup_xattr`] in `tree`.
+pub(crate) fn lookup_xattr_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    oid: u64,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    match lookup_xattr_value_in(reader, tree, oid, name)? {
         Some(XattrValue::Embedded(data)) => Ok(Some(data)),
         Some(XattrValue::DataStream { .. }) => Err(ApfsError::Unsupported(
             "xattr is stored as a data stream, not embedded in the record".into(),
@@ -523,20 +621,22 @@ pub fn lookup_xattr_value<R: Read + Seek>(
     oid: u64,
     name: &str,
 ) -> Result<Option<XattrValue>> {
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    lookup_xattr_value_in(reader, &tree, oid, name)
+}
+
+/// [`lookup_xattr_value`] in `tree`.
+pub(crate) fn lookup_xattr_value_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    oid: u64,
+    name: &str,
+) -> Result<Option<XattrValue>> {
     let mut search_name = Vec::with_capacity(name.len() + 1);
     search_name.extend_from_slice(name.as_bytes());
     search_name.push(0);
     let compare_fn = |key: &[u8]| compare_xattr_key(key, oid, &search_name);
-
-    let value = btree::btree_lookup(
-        reader,
-        catalog_root,
-        block_size,
-        0,
-        0,
-        &compare_fn,
-        Some(omap_root),
-    )?;
+    let value = tree.lookup(reader, &compare_fn)?;
 
     match value {
         Some(value) => Ok(Some(parse_xattr_value(&value)?)),
@@ -552,16 +652,18 @@ pub fn list_xattr_names<R: Read + Seek>(
     block_size: u32,
     oid: u64,
 ) -> Result<Vec<String>> {
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    list_xattr_names_in(reader, &tree, oid)
+}
+
+/// [`list_xattr_names`] in `tree`.
+pub(crate) fn list_xattr_names_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    oid: u64,
+) -> Result<Vec<String>> {
     let compare_fn = catalog_key(oid, J_TYPE_XATTR);
-    let records = btree::btree_scan(
-        reader,
-        catalog_root,
-        block_size,
-        0,
-        0,
-        &compare_fn,
-        Some(omap_root),
-    )?;
+    let records = tree.scan(reader, &compare_fn)?;
 
     let mut names = Vec::with_capacity(records.len());
     for (key, _) in records {
@@ -643,11 +745,21 @@ pub fn resolve_path<R: Read + Seek>(
     block_size: u32,
     path: &str,
 ) -> Result<(u64, InodeVal)> {
+    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
+    resolve_path_in(reader, &tree, path)
+}
+
+/// [`resolve_path`] in `tree`.
+pub(crate) fn resolve_path_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    path: &str,
+) -> Result<(u64, InodeVal)> {
     let path = path.trim_matches('/');
 
     if path.is_empty() {
         // Root directory
-        let inode = lookup_inode(reader, catalog_root, omap_root, block_size, ROOT_DIR_RECORD)?;
+        let inode = lookup_inode_in(reader, tree, ROOT_DIR_RECORD)?;
         return Ok((ROOT_DIR_RECORD, inode));
     }
 
@@ -656,18 +768,11 @@ pub fn resolve_path<R: Read + Seek>(
 
     for (i, component) in components.iter().enumerate() {
         // Look up the directory record for this component under current_parent
-        let drec = lookup_drec(
-            reader,
-            omap_root,
-            catalog_root,
-            block_size,
-            current_parent,
-            component,
-        )?;
+        let drec = lookup_drec(reader, tree, current_parent, component)?;
 
         if i == components.len() - 1 {
             // Final component — look up its inode
-            let inode = lookup_inode(reader, catalog_root, omap_root, block_size, drec.file_id)?;
+            let inode = lookup_inode_in(reader, tree, drec.file_id)?;
             return Ok((drec.file_id, inode));
         }
 
@@ -685,24 +790,13 @@ pub fn resolve_path<R: Read + Seek>(
 /// Look up a specific directory record by name under a parent OID.
 fn lookup_drec<R: Read + Seek>(
     reader: &mut R,
-    omap_root: u64,
-    catalog_root: u64,
-    block_size: u32,
+    tree: &CatalogTree<'_>,
     parent_oid: u64,
     name: &str,
 ) -> Result<DrecVal> {
     // Scan all DRECs for this parent and find the one with matching name
     let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
-
-    let entries = btree::btree_scan(
-        reader,
-        catalog_root,
-        block_size,
-        0,
-        0,
-        &compare_fn,
-        Some(omap_root),
-    )?;
+    let entries = tree.scan(reader, &compare_fn)?;
 
     for (key, val) in &entries {
         if let Ok(entry_name) = decode_drec_name(key)

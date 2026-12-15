@@ -22,9 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Sealed volumes (the macOS System volume): file extents are read from the
-  fext tree, not the catalog. `read_file` used to return an empty file,
-  `open_file` zeros, and resource-fork-compressed files `CorruptedData`.
+- Sealed volumes (the macOS System volume, cryptexes) can be read. Their
+  catalog is a hashed tree of headerless nodes, which failed every listing
+  with `InvalidChecksum`; each node is now verified against the SHA-2 hash its
+  parent stores, and the root against the integrity metadata's root hash.
+  File extents come from the fext tree. Not verified: per-file data hashes.
+  A broken seal or unknown hash type is `Unsupported`. Checked on real iOS 16.5
+  and macOS 14.6 cryptexes; LZBITMAP files there remain `Unsupported`. New
+  dependency: `sha2`.
 - `read_file` and data-stream xattr reads fail with `CorruptedData` when the
   extents end before the declared size, instead of returning a short buffer.
   `read_file_to` still streams what exists and returns the shorter count;

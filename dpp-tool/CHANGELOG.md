@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `dmg info` shows the image's real sector count, not 0, through `udif` 0.6
 - HFS+ names containing `/` appear with `:` in paths, through `dpp` 0.8, so
   `tree`, `find`, `cat` and `extract` reach them. `extract` created a stray
   directory for such a name, then failed

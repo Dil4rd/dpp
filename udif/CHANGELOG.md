@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** `KolyHeader::reserved` is `[u8; 120]`, not `[u8; 64]`. Struct
+  literals must change. New `KOLY_RESERVED_SIZE` and `koly_offset` document
+  the layout.
+
+### Fixed
+
+- The koly trailer's reserved block is 120 bytes, not 64, so every later field
+  was read 56 bytes early, as zeros. `sector_count`, `image_variant` and the
+  master checksum are now read correctly, and the master checksum is verified
+  on open (unless `verify_checksums` is off). A real image with a stale one now
+  fails with `ChecksumMismatch`; the four macOS fixtures all match.
+- `DmgWriter` wrote the same wrong layout, so its images had those fields at
+  the wrong offsets. They now sit at the offsets macOS uses.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

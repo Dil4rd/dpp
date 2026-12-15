@@ -30,7 +30,7 @@ fn test_compression_method() {
 // =========================================================================
 #[test]
 fn test_koly_header_size_is_512() {
-    use crate::format::{KOLY_MAGIC, KOLY_SIZE, KolyHeader};
+    use crate::format::{KOLY_MAGIC, KOLY_RESERVED_SIZE, KOLY_SIZE, KolyHeader};
 
     assert_eq!(KOLY_SIZE, 512, "KOLY_SIZE constant must be 512");
 
@@ -53,7 +53,7 @@ fn test_koly_header_size_is_512() {
         data_checksum: [0u8; 128],
         plist_offset: 1000,
         plist_length: 500,
-        reserved: [0u8; 64],
+        reserved: [0u8; KOLY_RESERVED_SIZE],
         master_checksum_type: 2,
         master_checksum_size: 32,
         master_checksum: [0u8; 128],
@@ -73,7 +73,7 @@ fn test_koly_header_size_is_512() {
 
 #[test]
 fn test_koly_magic_position() {
-    use crate::format::{KOLY_MAGIC, KolyHeader};
+    use crate::format::{KOLY_MAGIC, KOLY_RESERVED_SIZE, KolyHeader};
 
     // Create a minimal DMG-like structure
     let mut dmg_data = vec![0u8; 1024]; // Some data
@@ -103,7 +103,7 @@ fn test_koly_magic_position() {
         data_checksum: [0u8; 128],
         plist_offset,
         plist_length,
-        reserved: [0u8; 64],
+        reserved: [0u8; KOLY_RESERVED_SIZE],
         master_checksum_type: 2,
         master_checksum_size: 32,
         master_checksum: [0u8; 128],
@@ -708,4 +708,108 @@ fn test_checksum_all_compression_methods() {
             method
         );
     }
+}
+
+// =========================================================================
+// Koly trailer layout: every field at its documented offset
+// =========================================================================
+#[test]
+fn test_koly_field_offsets_written_by_writer() {
+    use crate::format::{KOLY_SIZE, koly_offset as o};
+
+    let original = vec![0x5A; 3 * 512 + 100]; // pads to 4 sectors
+    let mut dmg = Vec::new();
+    {
+        let mut writer = DmgWriter::new(Cursor::new(&mut dmg));
+        writer.add_partition("one", &original).unwrap();
+        writer.add_partition("two", &original).unwrap();
+        writer.finish().unwrap();
+    }
+
+    // Independent parse of the raw trailer, not through KolyHeader::read.
+    let t = &dmg[dmg.len() - KOLY_SIZE..];
+    let be32 = |at: usize| u32::from_be_bytes(t[at..at + 4].try_into().unwrap());
+    let be64 = |at: usize| u64::from_be_bytes(t[at..at + 8].try_into().unwrap());
+    assert_eq!(&t[o::MAGIC..o::MAGIC + 4], b"koly");
+    assert_eq!(be32(o::VERSION), 4);
+    assert_eq!(be32(o::HEADER_SIZE), 512);
+    assert_eq!(be64(o::DATA_FORK_LENGTH), be64(o::PLIST_OFFSET));
+    assert_eq!(
+        be64(o::PLIST_OFFSET) + be64(o::PLIST_LENGTH),
+        (dmg.len() - KOLY_SIZE) as u64
+    );
+    assert_eq!(be32(o::DATA_CHECKSUM_TYPE), 2);
+    assert_eq!(be32(o::DATA_CHECKSUM_SIZE), 32);
+    assert_eq!(be32(o::MASTER_CHECKSUM_TYPE), 2);
+    assert_eq!(be32(o::MASTER_CHECKSUM_SIZE), 32);
+    assert_eq!(be32(o::IMAGE_VARIANT), 1);
+    assert_eq!(be64(o::SECTOR_COUNT), 8);
+    assert!(
+        t[o::RESERVED..o::MASTER_CHECKSUM_TYPE]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert!(t[o::TRAILING_RESERVED..].iter().all(|&b| b == 0));
+
+    // The stored master checksum is the CRC32 of the partitions' checksums.
+    let reader = DmgReader::new(Cursor::new(&dmg)).unwrap();
+    let mut cat = Vec::new();
+    for p in reader.partitions() {
+        cat.extend_from_slice(&p.block_map.checksum[..4]);
+    }
+    assert_eq!(be32(o::MASTER_CHECKSUM), crc32(&cat));
+    assert_eq!(reader.koly().sector_count, 8);
+    assert_eq!(reader.stats().sector_count, 8);
+}
+
+#[test]
+fn test_koly_skip_checksums_still_writes_sector_count() {
+    use crate::format::{KOLY_SIZE, koly_offset as o};
+
+    let mut dmg = Vec::new();
+    {
+        let mut writer = DmgWriter::new(Cursor::new(&mut dmg)).skip_checksums(true);
+        writer.add_partition("p", &[1u8; 1024]).unwrap();
+        writer.finish().unwrap();
+    }
+    let t = &dmg[dmg.len() - KOLY_SIZE..];
+    assert_eq!(
+        u32::from_be_bytes(t[o::MASTER_CHECKSUM_TYPE..][..4].try_into().unwrap()),
+        0
+    );
+    assert!(
+        t[o::MASTER_CHECKSUM..o::IMAGE_VARIANT]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert_eq!(
+        u64::from_be_bytes(t[o::SECTOR_COUNT..][..8].try_into().unwrap()),
+        2
+    );
+}
+
+#[test]
+fn test_master_checksum_mismatch_is_an_error() {
+    use crate::format::{KOLY_SIZE, koly_offset as o};
+
+    let mut dmg = Vec::new();
+    {
+        let mut writer = DmgWriter::new(Cursor::new(&mut dmg));
+        writer.add_partition("p", &[7u8; 2048]).unwrap();
+        writer.finish().unwrap();
+    }
+    // Damage only the master checksum; the data fork stays intact.
+    let at = dmg.len() - KOLY_SIZE + o::MASTER_CHECKSUM;
+    dmg[at] ^= 0xFF;
+
+    match DmgReader::new(Cursor::new(&dmg)) {
+        Err(DppError::ChecksumMismatch { expected, actual }) => assert_ne!(expected, actual),
+        other => panic!("expected ChecksumMismatch, got {:?}", other.map(|_| ())),
+    }
+
+    let options = reader::DmgReaderOptions {
+        verify_checksums: false,
+        ..Default::default()
+    };
+    assert!(DmgReader::with_options(Cursor::new(&dmg), options).is_ok());
 }

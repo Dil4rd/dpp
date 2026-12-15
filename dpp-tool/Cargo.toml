@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 dpp = { version = "0.8.0-dev", path = "../dpp" }
-udif = { version = "0.5.0", path = "../udif" }
+udif = { version = "0.6.0-dev", path = "../udif" }
 hfsplus = { version = "0.6.0-dev", path = "../hfsplus" }
 apfs = { version = "0.5.1-dev", path = "../apfs" }
 xara = { version = "0.5.0", path = "../xara" }

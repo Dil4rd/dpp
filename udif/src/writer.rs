@@ -13,7 +13,9 @@ use flate2::write::ZlibEncoder;
 
 use crate::checksum::{CHECKSUM_TYPE_CRC32, CHECKSUM_TYPE_NONE, crc32, create_checksum_array};
 use crate::error::{DppError, Result};
-use crate::format::{BlockRun, BlockType, KOLY_MAGIC, KOLY_SIZE, KolyHeader, MISH_MAGIC};
+use crate::format::{
+    BlockRun, BlockType, KOLY_MAGIC, KOLY_RESERVED_SIZE, KOLY_SIZE, KolyHeader, MISH_MAGIC,
+};
 
 /// Sector size in bytes
 const SECTOR_SIZE: u64 = 512;
@@ -300,7 +302,7 @@ impl<W: Write + Seek> DmgWriter<W> {
             data_checksum: data_fork_checksum,
             plist_offset,
             plist_length,
-            reserved: [0u8; 64],
+            reserved: [0u8; KOLY_RESERVED_SIZE],
             master_checksum_type: checksum_type,
             master_checksum_size: 32,
             master_checksum,

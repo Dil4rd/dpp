@@ -39,13 +39,18 @@ The koly trailer is **always 512 bytes** located at the **end of the file**.
 | 88 | 128 | bytes | Data checksum |
 | 216 | 8 | u64 BE | **Plist offset** |
 | 224 | 8 | u64 BE | **Plist length** |
-| 232 | 64 | bytes | Reserved |
-| 296 | 4 | u32 BE | Master checksum type |
-| 300 | 4 | u32 BE | Master checksum size |
-| 304 | 128 | bytes | Master checksum |
-| 432 | 4 | u32 BE | Image variant |
-| 436 | 8 | u64 BE | Sector count |
-| 444 | 68 | bytes | Reserved (padding to 512) |
+| 232 | 120 | bytes | Reserved |
+| 352 | 4 | u32 BE | Master checksum type |
+| 356 | 4 | u32 BE | Master checksum size (bits) |
+| 360 | 128 | bytes | Master checksum |
+| 488 | 4 | u32 BE | Image variant (1 device, 2 partition) |
+| 492 | 8 | u64 BE | Sector count |
+| 500 | 12 | bytes | Reserved (padding to 512) |
+
+Source: libdmg-hfsplus `dmg.h` (`UDIFResourceFile`, `reserved1[0x78]`) and
+Jonathan Levin, "Demystifying the DMG File Format". Confirmed on the macOS
+fixtures: master checksum at 0x160, variant and sector count at 0x1E8.
+The sector count equals the sum of the partitions' sector counts.
 
 ## XML Plist
 

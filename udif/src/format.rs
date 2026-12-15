@@ -19,6 +19,57 @@ pub const MISH_MAGIC: &[u8; 4] = b"mish";
 /// Koly header size in bytes
 pub const KOLY_SIZE: usize = 512;
 
+/// Size of the reserved block between the XML length and the master checksum.
+pub const KOLY_RESERVED_SIZE: usize = 120;
+
+/// Byte offsets of every koly field, counted from the start of the trailer
+/// (that is, `file_len - 512`).
+///
+/// Layout (all integers big-endian), from libdmg-hfsplus `dmg.h`
+/// (`UDIFResourceFile`, with `uint8_t reserved1[0x78]` after `fUDIFXMLLength`
+/// and `UDIFChecksum` = type u32 + size u32 + `uint32_t data[32]`), and Jonathan
+/// Levin's "Demystifying the DMG File Format" (newosxbook.com). Checked
+/// against real images: `upscayl.dmg` has `(type 2, size 32)` at 0x160 and
+/// `(variant 1, sectors 1913388)` at 0x1E8.
+pub mod koly_offset {
+    pub const MAGIC: usize = 0;
+    pub const VERSION: usize = 4;
+    pub const HEADER_SIZE: usize = 8;
+    pub const FLAGS: usize = 12;
+    pub const RUNNING_DATA_FORK_OFFSET: usize = 16;
+    pub const DATA_FORK_OFFSET: usize = 24;
+    pub const DATA_FORK_LENGTH: usize = 32;
+    pub const RSRC_FORK_OFFSET: usize = 40;
+    pub const RSRC_FORK_LENGTH: usize = 48;
+    pub const SEGMENT_NUMBER: usize = 56;
+    pub const SEGMENT_COUNT: usize = 60;
+    pub const SEGMENT_ID: usize = 64;
+    pub const DATA_CHECKSUM_TYPE: usize = 80;
+    pub const DATA_CHECKSUM_SIZE: usize = 84;
+    pub const DATA_CHECKSUM: usize = 88;
+    pub const PLIST_OFFSET: usize = 216;
+    pub const PLIST_LENGTH: usize = 224;
+    pub const RESERVED: usize = 232;
+    pub const MASTER_CHECKSUM_TYPE: usize = 352;
+    pub const MASTER_CHECKSUM_SIZE: usize = 356;
+    pub const MASTER_CHECKSUM: usize = 360;
+    pub const IMAGE_VARIANT: usize = 488;
+    pub const SECTOR_COUNT: usize = 492;
+    /// Three reserved u32s, to the end of the trailer.
+    pub const TRAILING_RESERVED: usize = 500;
+}
+
+const _: () = {
+    use koly_offset as o;
+    assert!(o::RESERVED + KOLY_RESERVED_SIZE == o::MASTER_CHECKSUM_TYPE);
+    assert!(o::MASTER_CHECKSUM + 128 == o::IMAGE_VARIANT);
+    assert!(o::SECTOR_COUNT + 8 == o::TRAILING_RESERVED);
+    assert!(o::TRAILING_RESERVED + KOLY_TRAILING_RESERVED_SIZE == KOLY_SIZE);
+};
+
+/// Size of the reserved bytes after the sector count.
+const KOLY_TRAILING_RESERVED_SIZE: usize = 12;
+
 /// Block chunk types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -102,8 +153,8 @@ pub struct KolyHeader {
     pub plist_offset: u64,
     /// XML plist length
     pub plist_length: u64,
-    /// Reserved (64 bytes)
-    pub reserved: [u8; 64],
+    /// Reserved (120 bytes, `reserved1[0x78]` in libdmg-hfsplus)
+    pub reserved: [u8; KOLY_RESERVED_SIZE],
     /// Master checksum type
     pub master_checksum_type: u32,
     /// Master checksum size
@@ -151,7 +202,7 @@ impl KolyHeader {
         let plist_offset = reader.read_u64::<BigEndian>()?;
         let plist_length = reader.read_u64::<BigEndian>()?;
 
-        let mut reserved = [0u8; 64];
+        let mut reserved = [0u8; KOLY_RESERVED_SIZE];
         reader.read_exact(&mut reserved)?;
 
         let master_checksum_type = reader.read_u32::<BigEndian>()?;
@@ -163,7 +214,7 @@ impl KolyHeader {
         let image_variant = reader.read_u32::<BigEndian>()?;
         let sector_count = reader.read_u64::<BigEndian>()?;
 
-        // Skip final reserved bytes (12 bytes to reach 512 total)
+        // The final 12 bytes are reserved and ignored.
 
         Ok(KolyHeader {
             magic,
@@ -219,10 +270,7 @@ impl KolyHeader {
         writer.write_all(&self.master_checksum)?;
         writer.write_u32::<BigEndian>(self.image_variant)?;
         writer.write_u64::<BigEndian>(self.sector_count)?;
-        // Write final padding to reach 512 bytes total
-        // Header so far: 4+4+4+4+8+8+8+8+8+4+4+16+4+4+128+8+8+64+4+4+128+4+8 = 444 bytes
-        // Need 512 - 444 = 68 bytes of padding
-        writer.write_all(&[0u8; 68])?;
+        writer.write_all(&[0u8; KOLY_TRAILING_RESERVED_SIZE])?;
 
         Ok(())
     }

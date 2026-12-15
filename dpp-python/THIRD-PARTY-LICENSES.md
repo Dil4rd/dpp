@@ -1362,7 +1362,7 @@ Used by:
 - [dpp-python 0.6.0-dev](https://crates.io/crates/dpp-python)
 - [hfsplus 0.6.0-dev](https://github.com/Dil4rd/dpp)
 - [pbzx 0.5.3](https://github.com/Dil4rd/dpp)
-- [udif 0.5.0](https://github.com/Dil4rd/dpp)
+- [udif 0.6.0-dev](https://github.com/Dil4rd/dpp)
 - [xara 0.5.0](https://github.com/Dil4rd/dpp)
 
 ```

@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   paths read `:` as `/`, through `dpp` 0.8. Such files can now be read by the
   path `walk` reports
 
+### Fixed
+
+- `DmgStats.sector_count` is the image's real sector count, not 0, and a
+  corrupt DMG master checksum is an error, through `dpp` 0.8
+
 ## [0.5.2] - 2026-12-10
 
 ### Added

@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `udif` 0.6: DMG sector counts and master checksums are read correctly, and a
+  corrupt master checksum is now an error
 - On Windows, extraction maps characters NTFS forbids to the Services for
   Macintosh code points macOS uses over SMB (`:` to U+F022, and so on), so a
   name with `:` no longer loses a "drive prefix" or becomes an alternate data

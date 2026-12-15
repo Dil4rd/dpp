@@ -113,7 +113,7 @@ impl std::io::Write for Compare<'_> {
 }
 
 /// `extract_all` covers every partition. Its length is the furthest partition
-/// end (the koly sector count is 0 in these images), the partitions tile it,
+/// end, the partitions tile it,
 /// and each partition's bytes in it match that partition streamed on its own.
 ///
 /// Requires ../tests/{kdk,googlechrome,upscayl}.dmg.
@@ -149,5 +149,59 @@ fn test_extract_all_spans_every_partition() {
             reader.decompress_partition_to(id, &mut compare).unwrap();
             assert_eq!(compare.pos, len, "{path}: partition {id}");
         }
+    }
+}
+
+/// Every real image: the koly trailer parses at its documented offsets, its
+/// sector count equals the partitions' total, and the master checksum (CRC32
+/// over the partitions' own 4-byte checksums) matches the stored value.
+///
+/// Requires the four UDIF fixtures named below (the cryptex images are raw
+/// APFS, not UDIF).
+#[test]
+#[ignore]
+fn test_koly_fields_and_master_checksum_on_real_images() {
+    use udif::format::{KOLY_SIZE, koly_offset as o};
+
+    for name in ["kdk", "googlechrome", "upscayl", "SF-Pro"] {
+        let path = format!("../tests/{name}.dmg");
+        let raw = std::fs::read(&path).unwrap();
+        let t = &raw[raw.len() - KOLY_SIZE..];
+        let be32 = |at: usize| u32::from_be_bytes(t[at..at + 4].try_into().unwrap());
+        let be64 = |at: usize| u64::from_be_bytes(t[at..at + 8].try_into().unwrap());
+
+        // Opening verifies the master checksum when one is stored.
+        let reader = DmgReader::open(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let koly = reader.koly();
+
+        assert_eq!(koly.master_checksum_type, be32(o::MASTER_CHECKSUM_TYPE));
+        assert_eq!(koly.master_checksum_size, be32(o::MASTER_CHECKSUM_SIZE));
+        assert_eq!(koly.image_variant, be32(o::IMAGE_VARIANT));
+        assert_eq!(koly.sector_count, be64(o::SECTOR_COUNT));
+        assert_eq!(&koly.master_checksum[..], &t[o::MASTER_CHECKSUM..][..128]);
+
+        let sectors: u64 = reader
+            .partitions()
+            .iter()
+            .map(|p| p.block_map.sector_count)
+            .sum();
+        assert_ne!(koly.sector_count, 0, "{name}");
+        assert_eq!(koly.sector_count, sectors, "{name}: partition total");
+
+        // The stored master checksum is present and equals our computation.
+        assert_eq!(koly.master_checksum_type, 2, "{name}");
+        let mut cat = Vec::new();
+        for p in reader.partitions() {
+            cat.extend_from_slice(&p.block_map.checksum[..4]);
+        }
+        let stored = u32::from_be_bytes(koly.master_checksum[..4].try_into().unwrap());
+        eprintln!(
+            "{name}: variant {} sectors {} master stored {stored:08x} computed {:08x} ({} partitions)",
+            koly.image_variant,
+            koly.sector_count,
+            crc32(&cat),
+            reader.partitions().len()
+        );
+        assert_eq!(stored, crc32(&cat), "{name}: master checksum");
     }
 }

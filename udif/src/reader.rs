@@ -720,8 +720,8 @@ impl<R: Read + Seek> DmgReader<R> {
     /// Sectors the whole image spans: the furthest `first_sector +
     /// sector_count` of any partition.
     ///
-    /// The koly header's own `sector_count` is 0 in images macOS writes, so it
-    /// cannot size the image.
+    /// Sized from the partitions rather than the koly `sector_count`, an
+    /// untrusted header field that is not needed to place them.
     fn image_sectors(&self) -> Result<u64> {
         self.partitions.iter().try_fold(0u64, |end, p| {
             let map = &p.block_map;
@@ -1678,7 +1678,7 @@ mod tests {
     }
 
     /// `decompress_all` sizes the image from its partitions, not the koly
-    /// sector count (0 here, as in real images), and places each partition at
+    /// sector count (0 here), and places each partition at
     /// its first sector.
     #[test]
     fn decompress_all_spans_every_partition() {

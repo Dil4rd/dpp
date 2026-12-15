@@ -12,3 +12,8 @@ members = [
     "dpp-python",
     "xtask",
 ]
+
+# Sealed-volume node hashes run on every catalog node read; unoptimised,
+# SHA-256 dominates the debug-build fixture tests.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -162,6 +162,9 @@ pub const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x20;
 const APFS_ROLE_OFFSET: usize = 0x3C4;
 /// Byte offset of `apfs_volume_group_id` (16 bytes).
 const APFS_VOLUME_GROUP_ID_OFFSET: usize = 0x3F0;
+/// Byte offset of `apfs_integrity_meta_oid` (u64); linux-apfs-rw
+/// `apfs_raw.h` marks it `/*400*/`.
+const APFS_INTEGRITY_META_OID_OFFSET: usize = 0x400;
 /// Byte offset of `apfs_fext_tree_oid` (u64).
 const APFS_FEXT_TREE_OID_OFFSET: usize = 0x408;
 
@@ -188,6 +191,19 @@ pub(crate) fn volume_group_id(block: &[u8]) -> Result<[u8; 16]> {
 /// of the fext tree root. Meaningful only for a sealed volume.
 pub(crate) fn fext_tree(block: &[u8]) -> Result<u64> {
     field(block, APFS_FEXT_TREE_OID_OFFSET, "apfs_fext_tree_oid").map(u64::from_le_bytes)
+}
+
+/// The `apfs_integrity_meta_oid` of a volume superblock block: "The virtual
+/// object identifier of the integrity metadata object" (Apple File System
+/// Reference, 2020-06-22, `apfs_superblock_t`). Meaningful only for a sealed
+/// volume.
+pub(crate) fn integrity_meta_oid(block: &[u8]) -> Result<u64> {
+    field(
+        block,
+        APFS_INTEGRITY_META_OID_OFFSET,
+        "apfs_integrity_meta_oid",
+    )
+    .map(u64::from_le_bytes)
 }
 
 // Volume roles (`apfs_role`), as in the Apple File System Reference and

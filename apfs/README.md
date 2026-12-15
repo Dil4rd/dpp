@@ -37,7 +37,7 @@ Parse APFS volumes from raw disk images on any platform — no kernel drivers or
 | Extended attributes | ✓ | ❌ | ✓ | ✓ |
 | Permissive license | MIT | MIT | GPL-2.0 | LGPL-3.0 |
 
-\* Only `byteorder` and `thiserror` — no compression, no FFI, no system libs.
+\* Only `byteorder`, `thiserror`, `sha2` (sealed-volume hashes) and the workspace's `cmpfs` — no FFI, no system libs.
 
 ## Features
 
@@ -60,7 +60,7 @@ Parse APFS volumes from raw disk images on any platform — no kernel drivers or
 |---------|:-------:|-------|
 | Read-only volumes | ✓ | Full directory listing, file reading, metadata |
 | Multiple volumes | ✓ | `ApfsVolume::volumes` lists them, `open_volume` mounts any one; `open` mounts the first |
-| Sealed volumes | ✓ | File extents read from the fext tree; seal hashes not verified |
+| Sealed volumes | ✓ | Hashed catalog verified against the seal's root hash; extents from the fext tree |
 | Extended attributes | ✓ | Embedded and data-stream values, including resource forks |
 | decmpfs compression | ✓ | Decompressed transparently by `read_file` |
 | Encryption | ❌ | Encrypted volumes not supported |
@@ -184,8 +184,11 @@ Container (NXSB)
 - **Read-only** — no write support
 - **No encryption** — cannot read FileVault or per-file encrypted volumes
 - **No snapshots** — snapshot browsing not implemented
-- **Sealed volumes read, not verified** — a sealed system volume's files are
-  read through its fext tree, but the seal's integrity hashes are not checked
+- **Sealed volumes: metadata verified, file data not** — every catalog node is
+  checked against the seal's hashes, but the per-file data hashes are not, and
+  a volume whose seal is broken is `Unsupported`
+- **No LZBITMAP** — decmpfs types 13 and 14, common on sealed system volumes
+  and cryptexes, fail with `CompressionError::Unsupported`
 
 ## License
 

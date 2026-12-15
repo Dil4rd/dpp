@@ -331,3 +331,279 @@ fn lookup_rejects_keys_out_of_order() {
     .expect_err("out-of-order keys must be rejected");
     assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
 }
+
+// Sealed (hashed, headerless) trees. Every constant below is written out from
+// the Apple File System Reference (2020-06-22) rather than taken from the
+// crate, so a wrong crate constant fails these tests instead of being copied
+// into them: BTNODE_ROOT 0x1, BTNODE_LEAF 0x2, BTNODE_FIXED_KV_SIZE 0x4,
+// BTNODE_HASHED 0x8, BTNODE_NOHEADER 0x10, BTREE_HASHED 0x80, BTREE_NOHEADER
+// 0x100, APFS_HASH_SHA256 0x1, OBJ_PHYSICAL 0x40000000, OBJECT_TYPE_BTREE 0x2,
+// OBJECT_TYPE_OMAP 0xB. The 40-byte index value (oid + SHA-256) and the
+// child OID relative to the tree's own OID are what both real cryptexes store
+// and what linux-apfs-rw `apfs_child_from_query` reads.
+
+mod sealed {
+    use super::*;
+    use crate::integrity::{HashType, Seal};
+    use sha2::{Digest, Sha256};
+
+    const SPEC_ROOT: u16 = 0x1;
+    const SPEC_LEAF: u16 = 0x2;
+    const SPEC_FIXED_KV: u16 = 0x4;
+    const SPEC_HASHED: u16 = 0x8;
+    const SPEC_NOHEADER: u16 = 0x10;
+    const SPEC_BTREE_HASHED: u32 = 0x80;
+    const SPEC_BTREE_NOHEADER: u32 = 0x100;
+    const SPEC_HASH_SHA256: u32 = 0x1;
+
+    /// The catalog's virtual OID; child OIDs in index values are relative to it.
+    const BASE_OID: u64 = 1000;
+    /// Disk layout: block 0 the omap, 1 the catalog root, 2 and 3 leaves.
+    const ROOT_BLOCK: u64 = 1;
+
+    /// A physical, checksummed object map root leaf mapping each
+    /// `(oid, paddr)`: fixed-size 16-byte keys `(oid, xid)` and values
+    /// `(flags u32, size u32, paddr u64)`, 4-byte `kvoff_t` TOC entries.
+    fn omap(mappings: &[(u64, u64)]) -> Vec<u8> {
+        let mut block = vec![0u8; BLOCK_SIZE as usize];
+        block[24..28].copy_from_slice(&(0x4000_0000u32 | 0x2).to_le_bytes());
+        block[28..32].copy_from_slice(&0xBu32.to_le_bytes());
+        let n = mappings.len();
+        block[32..34].copy_from_slice(&(SPEC_ROOT | SPEC_LEAF | SPEC_FIXED_KV).to_le_bytes());
+        block[36..40].copy_from_slice(&(n as u32).to_le_bytes());
+        block[42..44].copy_from_slice(&((4 * n) as u16).to_le_bytes());
+        let key_area = 56 + 4 * n;
+        let val_end = BLOCK_SIZE as usize - 40;
+        for (i, &(oid, paddr)) in mappings.iter().enumerate() {
+            let t = 56 + 4 * i;
+            block[t..t + 2].copy_from_slice(&((16 * i) as u16).to_le_bytes());
+            block[t + 2..t + 4].copy_from_slice(&((16 * (i + 1)) as u16).to_le_bytes());
+            let k = key_area + 16 * i;
+            block[k..k + 8].copy_from_slice(&oid.to_le_bytes());
+            block[k + 8..k + 16].copy_from_slice(&1u64.to_le_bytes());
+            let v = val_end - 16 * (i + 1);
+            block[v + 4..v + 8].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
+            block[v + 8..v + 16].copy_from_slice(&paddr.to_le_bytes());
+        }
+        // btree_info_fixed_t: bt_flags, node size, key size 16, value size 16.
+        block[val_end + 4..val_end + 8].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
+        block[val_end + 8..val_end + 12].copy_from_slice(&16u32.to_le_bytes());
+        block[val_end + 12..val_end + 16].copy_from_slice(&16u32.to_le_bytes());
+        reseal(&mut block);
+        block
+    }
+
+    /// A headerless node: 32 zero bytes where the object header would be,
+    /// then the node header, variable-size `kvloc_t` TOC entries, 8-byte keys
+    /// and the given values. A root gets a BTreeInfo footer with `bt_flags`.
+    fn headerless(flags: u16, level: u16, entries: &[(u64, Vec<u8>)], bt_flags: u32) -> Vec<u8> {
+        let mut block = vec![0u8; BLOCK_SIZE as usize];
+        let n = entries.len();
+        block[32..34].copy_from_slice(&flags.to_le_bytes());
+        block[34..36].copy_from_slice(&level.to_le_bytes());
+        block[36..40].copy_from_slice(&(n as u32).to_le_bytes());
+        block[42..44].copy_from_slice(&((8 * n) as u16).to_le_bytes());
+        let root = flags & SPEC_ROOT != 0;
+        let val_end = BLOCK_SIZE as usize - if root { 40 } else { 0 };
+        let key_area = 56 + 8 * n;
+        let mut val_off = 0;
+        for (i, (key, value)) in entries.iter().enumerate() {
+            val_off += value.len();
+            let t = 56 + 8 * i;
+            block[t..t + 2].copy_from_slice(&((8 * i) as u16).to_le_bytes());
+            block[t + 2..t + 4].copy_from_slice(&8u16.to_le_bytes());
+            block[t + 4..t + 6].copy_from_slice(&(val_off as u16).to_le_bytes());
+            block[t + 6..t + 8].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            block[key_area + 8 * i..key_area + 8 * i + 8].copy_from_slice(&key.to_le_bytes());
+            block[val_end - val_off..val_end - val_off + value.len()].copy_from_slice(value);
+        }
+        if root {
+            block[val_end..val_end + 4].copy_from_slice(&bt_flags.to_le_bytes());
+            block[val_end + 4..val_end + 8].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
+        }
+        block
+    }
+
+    fn leaf(key: u64, value: u64) -> Vec<u8> {
+        let flags = SPEC_LEAF | SPEC_HASHED | SPEC_NOHEADER;
+        headerless(flags, 0, &[(key, value.to_le_bytes().to_vec())], 0)
+    }
+
+    /// `btn_index_node_val_t` as real volumes store it: the relative child
+    /// OID, then the child's SHA-256, padded with `pad` zero bytes.
+    fn index_value(relative_oid: u64, child: &[u8], pad: usize) -> Vec<u8> {
+        let mut value = relative_oid.to_le_bytes().to_vec();
+        value.extend_from_slice(&Sha256::digest(child));
+        value.extend(std::iter::repeat_n(0, pad));
+        value
+    }
+
+    fn root(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let flags = SPEC_ROOT | SPEC_HASHED | SPEC_NOHEADER;
+        headerless(flags, 1, entries, SPEC_BTREE_HASHED | SPEC_BTREE_NOHEADER)
+    }
+
+    fn seal_for(root: &[u8]) -> Seal {
+        Seal {
+            hash: HashType::from_raw(SPEC_HASH_SHA256).unwrap(),
+            base_oid: BASE_OID,
+            root_hash: Sha256::digest(root).to_vec(),
+        }
+    }
+
+    /// The catalog root, one leaf under it, and an omap for both.
+    fn one_leaf_tree() -> (Vec<u8>, Vec<u8>) {
+        let leaf = leaf(5, 9);
+        let root = root(&[(0, index_value(1, &leaf, 0))]);
+        (root, leaf)
+    }
+
+    fn lookup(blocks: &[Vec<u8>], seal: &Seal, key: u64) -> Result<Option<Vec<u8>>> {
+        btree_lookup_sealed(
+            &mut disk(blocks),
+            ROOT_BLOCK,
+            BLOCK_SIZE,
+            &compare_to(key),
+            0,
+            seal,
+        )
+    }
+
+    fn map() -> Vec<u8> {
+        omap(&[(BASE_OID + 1, 2), (BASE_OID + 2, 3)])
+    }
+
+    #[test]
+    fn a_verified_child_is_read() {
+        let (root, leaf) = one_leaf_tree();
+        let seal = seal_for(&root);
+        let found = lookup(&[map(), root, leaf], &seal, 5).unwrap();
+        assert_eq!(found.as_deref(), Some(&9u64.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn a_child_whose_hash_mismatches_is_rejected() {
+        let (root, mut leaf) = one_leaf_tree();
+        let seal = seal_for(&root);
+        // Change only an unused byte: the node still parses, so only the hash
+        // can catch it.
+        leaf[2048] ^= 1;
+        let err = lookup(&[map(), root, leaf], &seal, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_root_that_mismatches_the_root_hash_is_rejected() {
+        let (root, leaf) = one_leaf_tree();
+        let mut seal = seal_for(&root);
+        seal.root_hash[0] ^= 1;
+        let err = lookup(&[map(), root, leaf], &seal, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+    }
+
+    /// The same blocks read as an unsealed tree fail: a headerless node has no
+    /// valid Fletcher checksum, which is the failure every real sealed volume
+    /// produced before hashes were verified.
+    #[test]
+    fn a_headerless_node_fails_the_checksum_path() {
+        let (root, leaf) = one_leaf_tree();
+        let err = btree_lookup(
+            &mut disk(&[map(), root, leaf]),
+            ROOT_BLOCK,
+            BLOCK_SIZE,
+            0,
+            0,
+            &compare_to(5),
+            Some(0),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ApfsError::InvalidChecksum), "{err:?}");
+    }
+
+    /// A scan visits every child, each verified. The second index value uses
+    /// the reference's literal 72-byte layout (64-byte hash field, padded).
+    #[test]
+    fn a_scan_verifies_every_child() {
+        let (a, b) = (leaf(5, 9), leaf(7, 11));
+        let root = root(&[(0, index_value(1, &a, 0)), (6, index_value(2, &b, 64 - 32))]);
+        let seal = seal_for(&root);
+        let blocks = [map(), root, a, b.clone()];
+        let found = btree_scan_sealed(
+            &mut disk(&blocks),
+            ROOT_BLOCK,
+            BLOCK_SIZE,
+            &match_all,
+            0,
+            &seal,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 2);
+
+        let mut tampered = b;
+        tampered[2048] ^= 1;
+        let blocks = [
+            blocks[0].clone(),
+            blocks[1].clone(),
+            blocks[2].clone(),
+            tampered,
+        ];
+        let err = btree_scan_sealed(
+            &mut disk(&blocks),
+            ROOT_BLOCK,
+            BLOCK_SIZE,
+            &match_all,
+            0,
+            &seal,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+    }
+
+    /// An 8-byte index value carries no hash; in a sealed tree it is malformed.
+    #[test]
+    fn an_index_value_without_a_hash_is_rejected() {
+        let leaf = leaf(5, 9);
+        let root = root(&[(0, 1u64.to_le_bytes().to_vec())]);
+        let seal = seal_for(&root);
+        let err = lookup(&[map(), root, leaf], &seal, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
+    }
+
+    #[test]
+    fn an_index_node_without_the_hashed_flag_is_rejected() {
+        let leaf = leaf(5, 9);
+        let root = headerless(
+            SPEC_ROOT | SPEC_NOHEADER,
+            1,
+            &[(0, index_value(1, &leaf, 0))],
+            SPEC_BTREE_HASHED | SPEC_BTREE_NOHEADER,
+        );
+        let seal = seal_for(&root);
+        let err = lookup(&[map(), root, leaf], &seal, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_root_without_the_tree_flags_is_unsupported() {
+        let leaf = leaf(5, 9);
+        let root = headerless(
+            SPEC_ROOT | SPEC_HASHED | SPEC_NOHEADER,
+            1,
+            &[(0, index_value(1, &leaf, 0))],
+            0,
+        );
+        let seal = seal_for(&root);
+        let err = lookup(&[map(), root, leaf], &seal, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::Unsupported(_)), "{err:?}");
+    }
+
+    /// The crate's flag constants agree with the reference.
+    #[test]
+    fn flag_constants_match_the_reference() {
+        assert_eq!(BTNODE_HASHED, SPEC_HASHED);
+        assert_eq!(BTNODE_NOHEADER, SPEC_NOHEADER);
+        assert_eq!(BTREE_HASHED, SPEC_BTREE_HASHED);
+        assert_eq!(BTREE_NOHEADER, SPEC_BTREE_NOHEADER);
+        assert_eq!(BTREE_PHYSICAL, 0x10);
+    }
+}

@@ -89,6 +89,7 @@ dependencies = [
  "byteorder",
  "cmpfs",
  "criterion",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use crate::btree;
 use crate::catalog::{FileExtentRecord, FileExtentVal};
 use crate::error::{ApfsError, Result};
+use crate::filehash::DataHashes;
 use crate::object;
 
 /// `fext_tree_key_t` and `fext_tree_val_t` are both 16 bytes: `(private_id,
@@ -198,6 +199,13 @@ pub fn read_file_data<R: Read + Seek, W: Write>(
 }
 
 /// A reader that presents a file's extents as a contiguous Read + Seek stream.
+///
+/// On a sealed volume every byte is checked against the file's data hashes
+/// before it is returned: a read loads the whole hashed chunk holding it
+/// (16 KiB on real volumes, at most 4 MiB), verifies it, and serves from that
+/// one buffer. A chunk that fails is an [`std::io::ErrorKind::InvalidData`]
+/// error wrapping [`ApfsError::CorruptedData`], and none of its bytes are
+/// returned.
 pub struct ApfsForkReader<'a, R: Read + Seek> {
     reader: &'a mut R,
     logical_size: u64,
@@ -205,6 +213,18 @@ pub struct ApfsForkReader<'a, R: Read + Seek> {
     /// hole (physical block 0).
     extent_map: Vec<(u64, Option<u64>, u64)>,
     position: u64,
+    /// Set on a sealed volume.
+    verified: Option<Box<Verified>>,
+}
+
+/// A sealed fork's hashes and the one chunk last verified.
+struct Verified {
+    hashes: DataHashes,
+    /// Data stream id, for error messages.
+    stream: u64,
+    /// Offset of the chunk held in `buf`, once one is loaded and verified.
+    loaded: Option<u64>,
+    buf: Vec<u8>,
 }
 
 impl<'a, R: Read + Seek> ApfsForkReader<'a, R> {
@@ -245,7 +265,29 @@ impl<'a, R: Read + Seek> ApfsForkReader<'a, R> {
             logical_size,
             extent_map,
             position: 0,
+            verified: None,
         }
+    }
+
+    /// A reader over a sealed stream, every chunk verified against `hashes`
+    /// before any of it is returned. `hashes` must have been parsed for
+    /// `logical_size`, so they cover it to the next block boundary.
+    pub(crate) fn sealed(
+        reader: &'a mut R,
+        block_size: u32,
+        extents: Vec<FileExtentRecord>,
+        logical_size: u64,
+        hashes: DataHashes,
+        stream: u64,
+    ) -> Self {
+        let mut fork = Self::new(reader, block_size, extents, logical_size);
+        fork.verified = Some(Box::new(Verified {
+            hashes,
+            stream,
+            loaded: None,
+            buf: Vec::new(),
+        }));
+        fork
     }
 
     /// Map a logical offset to backing storage, or to the hole it falls in.
@@ -284,38 +326,19 @@ impl<'a, R: Read + Seek> ApfsForkReader<'a, R> {
             None => Mapping::Missing,
         }
     }
-}
 
-/// What backs a given logical offset in a fork.
-enum Mapping {
-    Data {
-        physical: u64,
-        available: u64,
-    },
-    Hole {
-        available: u64,
-    },
-    /// Past the last extent but inside the logical size. A read here fails
-    /// with `UnexpectedEof`, as `read_file` fails on the same shortfall:
-    /// zero-filling would fabricate a tail indistinguishable from data.
-    Missing,
-}
-
-impl<R: Read + Seek> Read for ApfsForkReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.position >= self.logical_size {
+    /// Read the stored bytes at `position` into `buf`, no further than `end`
+    /// and without verification. Returns the count; 0 at `end`.
+    fn read_mapped(&mut self, position: u64, buf: &mut [u8], end: u64) -> std::io::Result<usize> {
+        if position >= end {
             return Ok(0);
         }
-
-        let remaining = (self.logical_size - self.position) as usize;
+        let remaining = usize::try_from(end - position).unwrap_or(usize::MAX);
         let to_read = buf.len().min(remaining);
-        if to_read == 0 {
-            return Ok(0);
-        }
 
         let mut total_read = 0;
         while total_read < to_read {
-            let logical_pos = self.position + total_read as u64;
+            let logical_pos = position + total_read as u64;
             let wanted = (to_read - total_read) as u64;
 
             let chunk_size = match self.map_offset(logical_pos) {
@@ -355,9 +378,111 @@ impl<R: Read + Seek> Read for ApfsForkReader<'_, R> {
             }
             total_read += chunk_size;
         }
-
-        self.position += total_read as u64;
         Ok(total_read)
+    }
+
+    /// Serve a read of a sealed fork from the verified chunk holding the
+    /// current position, loading and verifying that chunk first if needed.
+    fn read_verified(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(mut verified) = self.verified.take() else {
+            return Ok(0);
+        };
+        let result = self.read_verified_with(&mut verified, buf);
+        self.verified = Some(verified);
+        result
+    }
+
+    fn read_verified_with(
+        &mut self,
+        verified: &mut Verified,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
+        let position = self.position;
+        let stream = verified.stream;
+        // Parsing checked that the chunks cover the whole size, so a miss
+        // means hashes parsed for another size: refuse rather than serve
+        // unverified bytes.
+        let chunk = verified.hashes.chunk_at(position).cloned().ok_or_else(|| {
+            invalid(ApfsError::CorruptedData(format!(
+                "data stream {stream}: no data hash covers offset {position}"
+            )))
+        })?;
+        if verified.loaded != Some(chunk.offset) {
+            verified.loaded = None;
+            // At most MAX_CHUNK_BYTES, checked when the hashes were parsed.
+            let len = usize::try_from(chunk.len).map_err(std::io::Error::other)?;
+            verified.buf.resize(len, 0);
+            // The whole chunk, slack past the end of file included: the hash
+            // covers whole blocks.
+            let end = verified.hashes.covered();
+            let short = || {
+                invalid(ApfsError::CorruptedData(format!(
+                    "data stream {stream}: extents end inside the data hash at {}, \
+                     so it cannot be verified",
+                    chunk.offset
+                )))
+            };
+            let mut filled = 0;
+            while filled < len {
+                let at = chunk.offset + filled as u64;
+                let n = match self.read_mapped(at, &mut verified.buf[filled..], end) {
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(short()),
+                    other => other?,
+                };
+                if n == 0 {
+                    return Err(short());
+                }
+                filled += n;
+            }
+            verified
+                .hashes
+                .verify(&chunk, &verified.buf, stream)
+                .map_err(invalid)?;
+            verified.loaded = Some(chunk.offset);
+        }
+        // position < logical_size <= chunk end rounded to a block, and the
+        // chunk starts at or before position.
+        let start = (position - chunk.offset) as usize;
+        let chunk_data_end = chunk.len.min(self.logical_size - chunk.offset) as usize;
+        let n = buf.len().min(chunk_data_end - start);
+        buf[..n].copy_from_slice(&verified.buf[start..start + n]);
+        Ok(n)
+    }
+}
+
+/// An `ApfsError` carried through `std::io::Read`; recover it with
+/// `std::io::Error::downcast`.
+pub(crate) fn invalid(error: ApfsError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}
+
+/// What backs a given logical offset in a fork.
+enum Mapping {
+    Data {
+        physical: u64,
+        available: u64,
+    },
+    Hole {
+        available: u64,
+    },
+    /// Past the last extent but inside the logical size. A read here fails
+    /// with `UnexpectedEof`, as `read_file` fails on the same shortfall:
+    /// zero-filling would fabricate a tail indistinguishable from data.
+    Missing,
+}
+
+impl<R: Read + Seek> Read for ApfsForkReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.position >= self.logical_size || buf.is_empty() {
+            return Ok(0);
+        }
+        let read = if self.verified.is_some() {
+            self.read_verified(buf)?
+        } else {
+            self.read_mapped(self.position, buf, self.logical_size)?
+        };
+        self.position += read as u64;
+        Ok(read)
     }
 }
 

@@ -19,6 +19,9 @@ pub const J_TYPE_DIR_REC: u8 = 9;
 pub const J_TYPE_DIR_STATS: u8 = 10;
 pub const J_TYPE_SNAP_NAME: u8 = 11;
 pub const J_TYPE_SIBLING_MAP: u8 = 12;
+/// `APFS_TYPE_FILE_INFO` (Apple File System Reference, "j_obj_types"; apfsprogs
+/// `raw.h`: `APFS_TYPE_FILE_INFO = 13`). Only sealed volumes have them.
+pub(crate) const J_TYPE_FILE_INFO: u8 = 13;
 
 // Well-known OIDs
 pub const ROOT_DIR_PARENT: u64 = 1; // Parent OID of root directory
@@ -547,6 +550,34 @@ pub(crate) fn lookup_extents_in<R: Read + Seek>(
     }
 
     Ok(extents)
+}
+
+/// Size of a `j_file_info_key_t`: a `j_key_t`, then `info_and_lba`.
+const FILE_INFO_KEY_SIZE: usize = 16;
+
+/// The raw file-info records of `obj_id`, in key order: `(info_and_lba,
+/// value)`. Decoding is [`crate::filehash`]'s job.
+pub(crate) fn lookup_file_info_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &CatalogTree<'_>,
+    obj_id: u64,
+) -> Result<Vec<(u64, Vec<u8>)>> {
+    let compare_fn = catalog_key(obj_id, J_TYPE_FILE_INFO);
+    let entries = tree.scan(reader, &compare_fn)?;
+    entries
+        .into_iter()
+        .map(|(key, val)| {
+            if key.len() != FILE_INFO_KEY_SIZE {
+                return Err(ApfsError::CorruptedData(format!(
+                    "file info key for {obj_id} is {} bytes, expected {FILE_INFO_KEY_SIZE}",
+                    key.len()
+                )));
+            }
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&key[8..16]);
+            Ok((u64::from_le_bytes(word), val))
+        })
+        .collect()
 }
 
 /// Order an on-disk xattr catalog key against the `(oid, name)` being searched for.

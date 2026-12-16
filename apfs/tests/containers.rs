@@ -464,6 +464,32 @@ fn xattr_stream(oid: u64, name: &str, obj_id: u64, size: u64) -> (Vec<u8>, Vec<u
     (key, val)
 }
 
+/// An embedded xattr (`XATTR_DATA_EMBEDDED` 0x2) on `oid`.
+fn xattr_embedded(oid: u64, name: &str, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut key = cat_key(oid, 4);
+    key.extend(((name.len() + 1) as u16).to_le_bytes());
+    key.extend(name.as_bytes());
+    key.push(0);
+    let mut val = 2u16.to_le_bytes().to_vec();
+    val.extend((data.len() as u16).to_le_bytes());
+    val.extend(data);
+    (key, val)
+}
+
+/// A file data hash record, laid out from the reference by hand: key
+/// `j_file_info_key_t` (type 13, then `info_and_lba` with
+/// `APFS_FILE_INFO_DATA_HASH` 1 in the top byte and the chunk's logical byte
+/// offset below), value `hashed_len` u16, `hash_size` u8 32, SHA-256.
+fn file_info(stream: u64, offset: u64, hashed_len: u16, hashed: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use sha2::Digest;
+    let mut key = cat_key(stream, 13);
+    key.extend(((1u64 << 56) | offset).to_le_bytes());
+    let mut val = hashed_len.to_le_bytes().to_vec();
+    val.push(32);
+    val.extend(sha2::Sha256::digest(hashed));
+    (key, val)
+}
+
 /// A catalog file extent record (`j_file_extent_key_t`/`_val_t`).
 fn cat_extent(private_id: u64, logical: u64, len: u64, phys: u64) -> (Vec<u8>, Vec<u8>) {
     let mut key = cat_key(private_id, 8);
@@ -481,14 +507,50 @@ const INTEGRITY_META_OID: u64 = 0x40A;
 
 /// The catalog records of the sealed volume; see [`sealed_container`].
 fn sealed_catalog_records() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut decmpfs = 0x636D_7066u32.to_le_bytes().to_vec(); // "fpmc"
+    decmpfs.extend(10u32.to_le_bytes());
+    decmpfs.extend(Z_SIZE.to_le_bytes());
     vec![
         drec(2, "f", 16),
         drec(2, "short", 17),
+        drec(2, "z", 19),
         inode(16, 16, F_SIZE),
         xattr_stream(16, RSRC, 18, 4096),
         cat_extent(16, 0, 12288, 13),
+        // One 3-block chunk: A, the hole, then B with its slack, whole.
+        file_info(16, 0, 3, &[[b'A'; BS], [0; BS], [b'B'; BS]].concat()),
         inode(17, 17, 8192),
+        // Two 1-block chunks; the extents hold only the first.
+        file_info(17, 0, 1, &[b'A'; BS]),
+        file_info(17, 4096, 1, &[b'A'; BS]),
+        inode(19, 19, 0),
+        xattr_stream(19, RSRC, 20, z_fork().len() as u64),
+        xattr_embedded(19, "com.apple.decmpfs", &decmpfs),
+        // The decompressed file, zero-padded to two blocks.
+        file_info(
+            20,
+            0,
+            2,
+            &[expected_z(), vec![0; 2 * BS - Z_SIZE as usize]].concat(),
+        ),
     ]
+}
+
+/// Size of `/z` once decompressed.
+const Z_SIZE: u64 = 5000;
+
+fn expected_z() -> Vec<u8> {
+    vec![b'Z'; Z_SIZE as usize]
+}
+
+/// `/z`'s resource fork, decmpfs type 10: an offset table for its one block,
+/// then the block, a marker byte and the bytes stored as they are.
+fn z_fork() -> Vec<u8> {
+    let mut fork = 8u32.to_le_bytes().to_vec();
+    fork.extend((8 + 1 + Z_SIZE as u32).to_le_bytes());
+    fork.push(0xFF);
+    fork.extend(expected_z());
+    fork
 }
 
 /// A sealed catalog root leaf, as the reference describes one and the real
@@ -525,14 +587,16 @@ const FEXT_LEAF: usize = 8;
 /// `/f` (inode 16, stream 16) is 10 000 bytes over three fext extents: 4 KiB
 /// of `A`, an explicit 4 KiB hole (physical block 0), then `B`. It also has a
 /// 4 KiB resource fork (stream 18) of `R`. `/short` (inode 17, stream 17)
-/// claims 8 KiB but its only extent holds 4 KiB.
+/// claims 8 KiB but its only extent holds 4 KiB. `/z` (inode 19) is
+/// compressed into its resource fork (stream 20). Every stream has file data
+/// hashes except the resource fork of `/f`.
 ///
 /// The catalog also holds a decoy extent for stream 16 pointing at `X`, which
 /// is what an unsealed read would find.
 ///
 /// Blocks: 0 NXSB, 1-2 container OMAP, 3 APSB, 4-5 volume OMAP, 6 catalog,
 /// 7 fext root, 8-9 fext leaves, 10-12 data `A`, `B`, `R`, 13-15 `X`,
-/// 16 integrity metadata.
+/// 16 integrity metadata, 17-18 `/z`'s resource fork.
 fn sealed_container() -> Vec<Vec<u8>> {
     let vol = Vol {
         incompat: APFS_INCOMPAT_SEALED_VOLUME,
@@ -549,7 +613,15 @@ fn sealed_container() -> Vec<Vec<u8>> {
             fext(16, 8192, 4096, 11),
         ],
     );
-    let leaf_b = fext_node(false, 0, &[fext(17, 0, 4096, 10), fext(18, 0, 4096, 12)]);
+    let leaf_b = fext_node(
+        false,
+        0,
+        &[
+            fext(17, 0, 4096, 10),
+            fext(18, 0, 4096, 12),
+            fext(20, 0, 2 * BS as u64, Z_FORK_BLOCK),
+        ],
+    );
     let root = fext_node(
         true,
         1,
@@ -562,7 +634,7 @@ fn sealed_container() -> Vec<Vec<u8>> {
     let mut nxsb = object(1, TYPE_NX_SUPERBLOCK);
     put(&mut nxsb, 0x20, &NX_MAGIC.to_le_bytes());
     put(&mut nxsb, 0x24, &(BS as u32).to_le_bytes());
-    put(&mut nxsb, 0x28, &17u64.to_le_bytes());
+    put(&mut nxsb, 0x28, &19u64.to_le_bytes());
     put(&mut nxsb, 0xA0, &1u64.to_le_bytes());
     put(&mut nxsb, 0xB4, &1u32.to_le_bytes());
     put(&mut nxsb, 0xB8, &vol_oid(0).to_le_bytes());
@@ -584,8 +656,19 @@ fn sealed_container() -> Vec<Vec<u8>> {
         vec![b'R'; BS],
         vec![b'X'; 3 * BS],
         integrity_meta(&catalog, 0),
+        {
+            let mut fork = z_fork();
+            fork.resize(2 * BS, 0);
+            fork
+        },
     ]
 }
+
+/// Index into `sealed_container()` and block of `/z`'s resource fork.
+const Z_FORK: usize = 15;
+const Z_FORK_BLOCK: u64 = 17;
+/// Index of the `A` block.
+const DATA_A: usize = 10;
 
 fn expected_f() -> Vec<u8> {
     let mut f = vec![b'A'; 4096];
@@ -634,11 +717,89 @@ fn sealed_open_file_uses_the_fext_tree() {
 }
 
 /// Resource forks, and so decmpfs resource-fork payloads, are data streams
-/// whose extents are in the fext tree too.
+/// whose extents are in the fext tree too. The decompressed file is verified
+/// against the resource fork stream's data hashes.
 #[test]
-fn sealed_data_stream_xattr_uses_the_fext_tree() {
+fn sealed_resource_fork_payload_uses_the_fext_tree() {
     let mut vol = open_sealed(&sealed_container());
-    assert_eq!(vol.get_xattr("/f", RSRC).unwrap(), Some(vec![b'R'; 4096]));
+    assert_eq!(vol.read_file("/z").unwrap(), expected_z());
+    let mut out = Vec::new();
+    assert_eq!(vol.read_file_to("/z", &mut out).unwrap(), Z_SIZE);
+    assert_eq!(out, expected_z());
+}
+
+/// A data-stream xattr's stored bytes have no hashes of their own, so a
+/// sealed volume does not return them.
+#[test]
+fn sealed_data_stream_xattrs_are_unsupported() {
+    let mut vol = open_sealed(&sealed_container());
+    let err = vol.get_xattr("/f", RSRC).err();
+    assert!(matches!(err, Some(ApfsError::Unsupported(_))), "{err:?}");
+    let decmpfs = vol.get_xattr("/z", "com.apple.decmpfs").unwrap().unwrap();
+    assert_eq!(&decmpfs[..4], b"fpmc");
+}
+
+/// A byte flipped in a data block fails every sealed read of that file, and
+/// no other.
+#[test]
+fn sealed_file_data_is_verified() {
+    let mut blocks = sealed_container();
+    blocks[DATA_A][123] ^= 1;
+    let mut vol = open_sealed(&blocks);
+    let is_mismatch = |err: &Option<ApfsError>| matches!(err, Some(ApfsError::CorruptedData(m)) if m.contains("data hash"));
+
+    let err = vol.read_file("/f").err();
+    assert!(is_mismatch(&err), "{err:?}");
+    let mut out = Vec::new();
+    let err = vol.read_file_to("/f", &mut out).err();
+    assert!(is_mismatch(&err), "{err:?}");
+    assert!(out.is_empty(), "{} unverified bytes written", out.len());
+    let mut fork = vol.open_file("/f").unwrap();
+    let err = fork.read(&mut [0u8; 1]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    assert_eq!(vol.read_file("/z").unwrap(), expected_z());
+}
+
+#[test]
+fn sealed_compressed_data_is_verified() {
+    let mut blocks = sealed_container();
+    blocks[Z_FORK][100] ^= 1;
+    let mut vol = open_sealed(&blocks);
+    let err = vol.read_file("/z").err();
+    assert!(
+        matches!(&err, Some(ApfsError::CorruptedData(m)) if m.contains("data hash")),
+        "{err:?}"
+    );
+    assert_eq!(vol.read_file("/f").unwrap(), expected_f());
+}
+
+/// Every sealed stream with data must carry data hashes; one without fails
+/// rather than read unverified.
+#[test]
+fn a_sealed_file_without_data_hashes_is_corrupt() {
+    let mut blocks = sealed_container();
+    let records: Vec<_> = sealed_catalog_records()
+        .into_iter()
+        .filter(|(key, _)| key[..8] != (16u64 | 13 << 60).to_le_bytes())
+        .collect();
+    let mut catalog = root_leaf(&records);
+    catalog[..32].fill(0);
+    put(&mut catalog, 32, &0x1Bu16.to_le_bytes());
+    put(&mut catalog, BS - 40, &0x180u32.to_le_bytes());
+    blocks[INTEGRITY_META] = integrity_meta(&catalog, 0);
+    blocks[CATALOG] = catalog;
+    let mut vol = open_sealed(&blocks);
+    for err in [
+        vol.read_file("/f").err(),
+        vol.read_file_to("/f", &mut Vec::new()).err(),
+        vol.open_file("/f").err(),
+    ] {
+        assert!(
+            matches!(&err, Some(ApfsError::CorruptedData(m)) if m.contains("no file data hashes")),
+            "{err:?}"
+        );
+    }
 }
 
 /// The same image with the sealed flag cleared reads the catalog's extents
@@ -665,7 +826,7 @@ fn a_sealed_catalog_is_listed() {
         .into_iter()
         .map(|e| e.name)
         .collect();
-    assert_eq!(names, ["f", "short"]);
+    assert_eq!(names, ["f", "short", "z"]);
 }
 
 /// The catalog root is checked against the integrity metadata's root hash.
@@ -720,24 +881,25 @@ fn a_fext_node_of_the_wrong_subtype_is_refused() {
     assert!(matches!(err, Some(ApfsError::InvalidBTree(_))), "{err:?}");
 }
 
-/// `read_file` cannot return part of a file as the file. `read_file_to`
-/// streams what exists and returns the short count; `open_file` reads up to
-/// the last extent, then fails. This asymmetry is intended.
+/// On a sealed volume a chunk the extents do not fully back cannot be
+/// verified, so every read fails there, `read_file_to` included (unsealed, it
+/// returns the short count). The verified chunk before it is still served.
 #[test]
-fn a_file_shorter_than_its_extents_is_an_error_for_read_file_only() {
+fn a_sealed_file_shorter_than_its_extents_fails_every_read() {
     let mut vol = open_sealed(&sealed_container());
 
     let err = vol.read_file("/short").err();
     assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
 
     let mut out = Vec::new();
-    assert_eq!(vol.read_file_to("/short", &mut out).unwrap(), 4096);
+    let err = vol.read_file_to("/short", &mut out).err();
+    assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
     assert_eq!(out, vec![b'A'; 4096]);
 
     let mut fork = vol.open_file("/short").unwrap();
     let mut out = Vec::new();
     let err = fork.read_to_end(&mut out).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(out, vec![b'A'; 4096]);
 }
 

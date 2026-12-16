@@ -7,6 +7,8 @@ pub mod extents;
 pub mod fletcher;
 // Sealed-volume hash verification; crate-private like `btree`, which uses it.
 mod integrity;
+// Sealed-volume file data hashes, verified by every sealed data read.
+mod filehash;
 pub mod object;
 pub mod omap;
 pub mod superblock;
@@ -315,6 +317,31 @@ fn read_xattr_stream<R: Read + Seek>(
         )));
     }
     Ok(data)
+}
+
+/// Where an extended attribute's value was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XattrData {
+    /// The catalog record itself, which a sealed volume's catalog hashes
+    /// authenticate.
+    Record,
+    /// The data stream with this id.
+    Stream(u64),
+}
+
+/// An extended attribute's value, and where it came from.
+struct Xattr {
+    data: Vec<u8>,
+    source: XattrData,
+}
+
+/// Turn an error from a fork reader back into the `ApfsError` it carries,
+/// if it carries one.
+fn from_io(error: std::io::Error) -> ApfsError {
+    match error.downcast::<ApfsError>() {
+        Ok(error) => error,
+        Err(error) => ApfsError::Io(error),
+    }
 }
 
 /// A writer that refuses to pass more than `limit` bytes in total.
@@ -679,9 +706,26 @@ impl<R: Read + Seek> ApfsVolume<R> {
     ///
     /// Resolves both storage forms: values held in the catalog record and
     /// values held in a data stream, which is how resource forks are stored.
+    ///
+    /// On a sealed volume a value held in the catalog record is verified with
+    /// the catalog, but a data-stream value fails with
+    /// [`ApfsError::Unsupported`]: the seal holds no hashes of its stored
+    /// bytes. (A resource fork's hashes cover the decompressed file, which
+    /// [`Self::read_file`] verifies.)
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
         let (oid, _inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
-        self.read_xattr(oid, name)
+        let Some(value) = self.read_xattr(oid, name)? else {
+            return Ok(None);
+        };
+        if self.sealed.is_some()
+            && let XattrData::Stream(stream) = value.source
+        {
+            return Err(ApfsError::Unsupported(format!(
+                "xattr {name} of {path} is data stream {stream} on a sealed volume, \
+                 which holds no hashes to verify its bytes against"
+            )));
+        }
+        Ok(Some(value.data))
     }
 
     /// Every extended attribute on a file or directory, classified.
@@ -696,25 +740,51 @@ impl<R: Read + Seek> ApfsVolume<R> {
         Ok(classify(names))
     }
 
-    fn read_xattr(&mut self, oid: u64, name: &str) -> Result<Option<Vec<u8>>> {
+    /// An attribute's value and where it came from. Not verified against any
+    /// file data hashes: callers on a sealed volume decide from `source`.
+    fn read_xattr(&mut self, oid: u64, name: &str) -> Result<Option<Xattr>> {
         let value =
             catalog::lookup_xattr_value_in(&mut self.reader, catalog_tree!(self), oid, name)?;
 
         match value {
             None => Ok(None),
-            Some(catalog::XattrValue::Embedded(data)) => Ok(Some(data)),
+            Some(catalog::XattrValue::Embedded(data)) => Ok(Some(Xattr {
+                data,
+                source: XattrData::Record,
+            })),
             Some(catalog::XattrValue::DataStream { obj_id, size }) => {
                 let extents = self.file_extents(obj_id)?;
-                read_xattr_stream(
+                let data = read_xattr_stream(
                     &mut self.reader,
                     self.info.block_size,
                     &extents,
                     size,
                     self.max_in_memory,
-                )
-                .map(Some)
+                )?;
+                Ok(Some(Xattr {
+                    data,
+                    source: XattrData::Stream(obj_id),
+                }))
             }
         }
+    }
+
+    /// The hash algorithm of a sealed volume's seal; `None` when unsealed.
+    fn seal_hash(&self) -> Option<integrity::HashType> {
+        self.sealed.as_deref().map(|sealed| sealed.seal.hash)
+    }
+
+    /// The validated file data hashes of the sealed data stream `stream`, of
+    /// `size` bytes. Fails when a stream with data has none, or they do not
+    /// cover it exactly.
+    fn data_hashes(
+        &mut self,
+        hash: integrity::HashType,
+        stream: u64,
+        size: u64,
+    ) -> Result<filehash::DataHashes> {
+        let records = catalog::lookup_file_info_in(&mut self.reader, catalog_tree!(self), stream)?;
+        filehash::DataHashes::parse(&records, hash, self.info.block_size, size, stream)
     }
 
     /// The `com.apple.decmpfs` header of a transparently compressed inode, or
@@ -725,11 +795,11 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
     /// The raw `com.apple.decmpfs` attribute and its parsed header, so a read
     /// can size the file and decompress it from one attribute read.
-    fn compression_attr(&mut self, oid: u64) -> Result<Option<(Vec<u8>, CompressionHeader)>> {
+    fn compression_attr(&mut self, oid: u64) -> Result<Option<(Xattr, CompressionHeader)>> {
         let Some(attr) = self.read_xattr(oid, cmpfs::XATTR_NAME)? else {
             return Ok(None);
         };
-        let header = CompressionHeader::parse(&attr)?;
+        let header = CompressionHeader::parse(&attr.data)?;
         Ok(Some((attr, header)))
     }
 
@@ -738,10 +808,17 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// Whole-file, unlike the extent path: compression blocks are addressed
     /// relative to the decompressed output, so nothing can be emitted before
     /// the block covering it has been decoded.
+    ///
+    /// On a sealed volume the output is verified before it is returned; see
+    /// [`filehash`]. Data compressed into the resource fork is checked against
+    /// the resource fork stream's data hashes, which cover the decompressed
+    /// bytes. Data inline in a `com.apple.decmpfs` attribute held in the
+    /// catalog record is already verified with the catalog, and has no data
+    /// hashes on real sealed volumes.
     fn read_compressed(
         &mut self,
         oid: u64,
-        attr: &[u8],
+        attr: &Xattr,
         header: &CompressionHeader,
     ) -> Result<Vec<u8>> {
         let resource_fork = match header.storage() {
@@ -756,7 +833,28 @@ impl<R: Read + Seek> ApfsVolume<R> {
             _ => None,
         };
 
-        Ok(cmpfs::decompress(attr, resource_fork.as_deref())?)
+        let data = cmpfs::decompress(&attr.data, resource_fork.as_ref().map(|r| &r.data[..]))?;
+        let Some(hash) = self.seal_hash() else {
+            return Ok(data);
+        };
+        match (
+            header.storage(),
+            attr.source,
+            resource_fork.map(|r| r.source),
+        ) {
+            (CompressionStorage::ResourceFork, _, Some(XattrData::Stream(stream))) => {
+                self.data_hashes(hash, stream, header.uncompressed_size)?
+                    .verify_buffer(&data, stream)?;
+            }
+            (CompressionStorage::Xattr, XattrData::Record, _) => {}
+            (storage, source, _) => {
+                return Err(ApfsError::Unsupported(format!(
+                    "inode {oid} on a sealed volume is compressed with storage {storage:?} \
+                     ({source:?}), which this reader cannot verify"
+                )));
+            }
+        }
+        Ok(data)
     }
 
     /// Stream a file to a writer
@@ -826,6 +924,24 @@ impl<R: Read + Seek> ApfsVolume<R> {
                 .and_then(|data| Ok(out.write_all(&data)?))
         } else if let Some(target) = target {
             out.write_all(&target).map_err(ApfsError::from)
+        } else if let Some(hash) = self.seal_hash() {
+            // Sealed: every chunk verified before it is written, so a
+            // shortfall is an error whether or not `complete` asks for one.
+            let size = inode.size();
+            let stream = inode.private_id;
+            self.data_hashes(hash, stream, size).and_then(|hashes| {
+                let file_extents = self.file_extents(stream)?;
+                let mut fork = extents::ApfsForkReader::sealed(
+                    &mut self.reader,
+                    self.info.block_size,
+                    file_extents,
+                    size,
+                    hashes,
+                    stream,
+                );
+                std::io::copy(&mut fork, &mut out).map_err(from_io)?;
+                Ok(())
+            })
         } else {
             // File extents are keyed by private_id, not the inode OID
             let size = inode.size();
@@ -868,6 +984,10 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// A read past the last extent but inside the file's size fails with
     /// `UnexpectedEof`, as [`Self::read_file`] fails on the same file; holes
     /// between extents read as zeros.
+    ///
+    /// On a sealed volume the file's data hashes are checked when it is
+    /// opened, and each read verifies the hashed chunk it touches before
+    /// returning any of it; see [`extents::ApfsForkReader`].
     pub fn open_file(&mut self, path: &str) -> Result<extents::ApfsForkReader<'_, R>> {
         let (oid, _) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
         if let Some(header) = self.compression(oid)? {
@@ -882,6 +1002,18 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
         // File extents are keyed by private_id, not the inode OID
         let file_extents = self.file_extents(inode.private_id)?;
+
+        if let Some(hash) = self.seal_hash() {
+            let hashes = self.data_hashes(hash, inode.private_id, inode.size())?;
+            return Ok(extents::ApfsForkReader::sealed(
+                &mut self.reader,
+                self.info.block_size,
+                file_extents,
+                inode.size(),
+                hashes,
+                inode.private_id,
+            ));
+        }
 
         Ok(extents::ApfsForkReader::new(
             &mut self.reader,

@@ -548,12 +548,7 @@ fn read_node<R: Read + Seek>(
             ApfsError::InvalidBTree(format!("no hash to verify sealed node at block {block}"))
         })?;
         let data = object::read_block(reader, block, params.block_size)?;
-        if seal.hash.digest(&data) != expected {
-            return Err(ApfsError::CorruptedData(format!(
-                "sealed node at block {block} does not match its {:?} hash",
-                seal.hash
-            )));
-        }
+        seal.check_node(block, &data, expected)?;
         return BTreeNode::parse(&data);
     }
     let (header, data) = object::read_object(reader, block, params.block_size)?;

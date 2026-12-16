@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `DmgPipeline::set_verify_seal` and `ApfsHandle::set_verify_seal` (on by
+  default): off reads sealed APFS volumes unverified
 - `HfsHandle::volume_name` and `read_file_to_by_id`. `FsVolumeInfo::name`
   is filled for HFS+
 - `FilesystemHandle::extract_path_with` and `ExtractOptions::overwrite`, which

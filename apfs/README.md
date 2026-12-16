@@ -190,7 +190,10 @@ Container (NXSB)
   16 KiB chunk of `open_file`; decompressed data of files compressed into a
   resource fork). A mismatch is `CorruptedData`. `get_xattr` of a data-stream
   attribute is `Unsupported`, since the seal has no hashes of its stored bytes.
-  A volume whose seal is broken is `Unsupported`
+  A broken seal (`APFS_SEAL_BROKEN`) makes verified reads `Unsupported`.
+  `set_verify_seal(false)` turns all of this off for damaged or tampered
+  evidence, or raw resource forks: data read that way is **unverified**.
+  Fletcher checksums, bounds and limits still apply
 - **No LZBITMAP** — decmpfs types 13 and 14, common on sealed system volumes
   and cryptexes, fail with `CompressionError::Unsupported`
 

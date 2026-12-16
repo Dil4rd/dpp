@@ -79,6 +79,8 @@ pub(crate) fn limits(max_in_memory: Option<u64>, max_payload: Option<u64>) -> dp
 ///         limit; use it only for trusted input.
 ///     max_payload: Largest payload decompressed in memory, in bytes
 ///         (default ``DEFAULT_MAX_PAYLOAD``, 2 GiB). ``None`` removes it.
+///     verify_seal: Verify sealed APFS volumes against their seal (default
+///         ``True``). With ``False``, data read from them is UNVERIFIED.
 ///
 /// Returns:
 ///     A DmgPipeline instance.
@@ -88,14 +90,16 @@ pub(crate) fn limits(max_in_memory: Option<u64>, max_payload: Option<u64>) -> dp
     path,
     max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY),
     max_payload = Some(dpp::DEFAULT_MAX_PAYLOAD),
+    verify_seal = true,
 ))]
 fn py_open(
     py: Python<'_>,
     path: &str,
     max_in_memory: Option<u64>,
     max_payload: Option<u64>,
+    verify_seal: bool,
 ) -> PyResult<pipeline::PyDmgPipeline> {
-    pipeline::PyDmgPipeline::new(py, path, max_in_memory, max_payload)
+    pipeline::PyDmgPipeline::new(py, path, max_in_memory, max_payload, verify_seal)
 }
 
 /// Find all .pkg files inside a DMG.

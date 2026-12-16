@@ -145,6 +145,11 @@ The standalone readers take the same kind of keyword: `DmgArchive.open`,
 `HfsVolume.open` and `ApfsVolume.open` take `max_in_memory`,
 `XarArchive.open` takes `max_file_size`, and `Archive.open` takes `max_size`.
 
+Sealed APFS volumes (the macOS System volume, cryptexes) are verified
+against their seal. `dpp.open`, `DmgPipeline` and `ApfsVolume.open` take
+`verify_seal=False` to read damaged or tampered images, or raw resource forks;
+data read that way is **unverified**.
+
 ### Extract a PKG Payload
 
 ```python

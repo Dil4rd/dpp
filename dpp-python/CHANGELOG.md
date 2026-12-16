@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `verify_seal=` keyword on `ApfsVolume.open`, `DmgPipeline` and `open`
+  (default `True`); `False` reads sealed APFS volumes unverified
 - `HfsVolume.volume_name()`
 - `overwrite=` keyword on `FilesystemHandle.extract_all` and `extract_path`
 

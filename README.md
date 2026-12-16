@@ -171,7 +171,7 @@ and Python takes `max_in_memory=` and `max_payload=` (`None` for no limit).
 
 ## CLI Commands
 
-Global options: `--temp-file` (default, low memory), `--in-memory` (faster for small DMGs), `--max-in-memory <SIZE|none>` (default 4GiB), `--max-payload <SIZE|none>` (default 2GiB), `--no-color` (disable ANSI; auto-detected when piped).
+Global options: `--temp-file` (default, low memory), `--in-memory` (faster for small DMGs), `--max-in-memory <SIZE|none>` (default 4GiB), `--max-payload <SIZE|none>` (default 2GiB), `--no-verify-seal` (read sealed APFS volumes unverified), `--no-color` (disable ANSI; auto-detected when piped).
 
 | Command | Description |
 |---------|-------------|

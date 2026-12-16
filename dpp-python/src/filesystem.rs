@@ -172,14 +172,22 @@ impl PyApfsVolume {
     ///     max_in_memory: Largest file or extended attribute read into
     ///         memory, in bytes (default ``DEFAULT_MAX_IN_MEMORY``). ``None``
     ///         removes the limit.
+    ///     verify_seal: Verify a sealed volume against its seal (default
+    ///         ``True``). With ``False``, data read is UNVERIFIED: for damaged
+    ///         or tampered evidence, or raw resource forks.
     #[staticmethod]
-    #[pyo3(signature = (path, max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY)))]
-    fn open(path: &str, max_in_memory: Option<u64>) -> PyResult<Self> {
+    #[pyo3(signature = (
+        path,
+        max_in_memory = Some(dpp::DEFAULT_MAX_IN_MEMORY),
+        verify_seal = true,
+    ))]
+    fn open(path: &str, max_in_memory: Option<u64>, verify_seal: bool) -> PyResult<Self> {
         let file = std::fs::File::open(path).map_err(|e| to_pyerr(dpp::DppError::Io(e)))?;
         let reader = BufReader::new(file);
         let mut volume =
             dpp::apfs::ApfsVolume::open(reader).map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
         volume.set_max_in_memory(max_in_memory);
+        volume.set_verify_seal(verify_seal);
         Ok(PyApfsVolume {
             inner: Some(volume),
         })

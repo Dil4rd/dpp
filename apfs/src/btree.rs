@@ -520,6 +520,20 @@ struct BTreeParams<'a> {
     seal: Option<&'a Seal>,
 }
 
+/// Count a node block read, for benchmarks; a no-op in default builds.
+#[inline(always)]
+fn count_node_read() {
+    #[cfg(any(test, apfs_stats))]
+    crate::stats::count_node_read();
+}
+
+/// Count a node block hashed against a seal; a no-op in default builds.
+#[inline(always)]
+fn count_node_hash() {
+    #[cfg(any(test, apfs_stats))]
+    crate::stats::count_node_hash();
+}
+
 /// Read a node block, verify its checksum and parse it.
 ///
 /// With `params.subtype` set, the object header must also say this is a
@@ -548,10 +562,15 @@ fn read_node<R: Read + Seek>(
             ApfsError::InvalidBTree(format!("no hash to verify sealed node at block {block}"))
         })?;
         let data = object::read_block(reader, block, params.block_size)?;
+        count_node_read();
+        if seal.verify {
+            count_node_hash();
+        }
         seal.check_node(block, &data, expected)?;
         return BTreeNode::parse(&data);
     }
     let (header, data) = object::read_object(reader, block, params.block_size)?;
+    count_node_read();
     if let Some(subtype) = params.subtype {
         let ty = header.object_type();
         if !header.is_physical()

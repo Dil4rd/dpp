@@ -250,7 +250,7 @@ fn extract_cmd(
 
     let mut pipeline = open_pipeline(dmg_path)?;
     let apfs = open_apfs(&mut pipeline, mode)?;
-    let mut fs = dpp::FilesystemHandle::Apfs(apfs);
+    let mut fs = dpp::FilesystemHandle::Apfs(Box::new(apfs));
 
     let stats = extract::extract_filesystem(&mut fs, base_path, output, force)?;
     extract::print_extract_summary(&stats, output);

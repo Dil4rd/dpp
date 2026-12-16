@@ -235,7 +235,7 @@ macro_rules! catalog_tree {
             root_block: $vol.catalog_root_block,
             omap_root: $vol.vol_omap_root_block,
             block_size: $vol.info.block_size,
-            seal: $vol.sealed.as_deref().map(|sealed| &sealed.seal),
+            seal: $vol.sealed.as_ref().map(|sealed| &sealed.seal),
         }
     };
 }
@@ -245,10 +245,13 @@ pub struct ApfsVolume<R: Read + Seek> {
     reader: R,
     vol_omap_root_block: u64,
     catalog_root_block: u64,
-    /// What a sealed volume adds; `None` on an unsealed one. Boxed so an
-    /// unsealed volume, and every enum holding an `ApfsVolume`, stays the size
-    /// it was.
-    sealed: Option<Box<Sealed>>,
+    /// What a sealed volume adds; `None` on an unsealed one.
+    sealed: Option<Sealed>,
+    /// Whether reads are verified against the seal; see
+    /// [`Self::set_verify_seal`]. Kept on the volume so the setting holds
+    /// whether or not the volume is sealed, and mirrored into the seal, which
+    /// the b-tree code consults.
+    verify_seal: bool,
     info: VolumeInfo,
     /// Largest file [`Self::read_file`] will buffer in memory, and largest
     /// extended attribute any read loads; `None` is unbounded.
@@ -567,7 +570,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
                 superblock::integrity_meta_oid(&vol_data)?,
                 vol_sb.root_tree_oid,
             )?;
-            Some(Box::new(Sealed { fext_root, seal }))
+            Some(Sealed { fext_root, seal })
         } else {
             None
         };
@@ -587,13 +590,14 @@ impl<R: Read + Seek> ApfsVolume<R> {
             sealed,
             info,
             max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
+            verify_seal: true,
         })
     }
 
     /// The extents of the data stream `private_id`: from the fext tree on a
     /// sealed volume, from the catalog otherwise.
     fn file_extents(&mut self, private_id: u64) -> Result<Vec<catalog::FileExtentRecord>> {
-        match self.sealed.as_deref() {
+        match self.sealed.as_ref() {
             Some(sealed) => extents::lookup_fext_extents(
                 &mut self.reader,
                 sealed.fext_root,
@@ -632,19 +636,19 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// One switch rather than two: the file data hashes live in the catalog,
     /// so verifying them while the catalog itself goes unchecked would
     /// authenticate nothing.
+    ///
+    /// The setting is kept on every volume; it has no effect on an unsealed
+    /// one, which has no seal to skip.
     pub fn set_verify_seal(&mut self, verify: bool) {
-        if let Some(sealed) = self.sealed.as_deref_mut() {
+        self.verify_seal = verify;
+        if let Some(sealed) = self.sealed.as_mut() {
             sealed.seal.verify = verify;
         }
     }
 
-    /// Whether reads are verified against a seal; see
-    /// [`Self::set_verify_seal`]. Always `true` on an unsealed volume, which
-    /// has no seal to skip.
+    /// The setting made with [`Self::set_verify_seal`]; `true` by default.
     pub fn verify_seal(&self) -> bool {
-        self.sealed
-            .as_deref()
-            .is_none_or(|sealed| sealed.seal.verify)
+        self.verify_seal
     }
 
     /// Get volume metadata
@@ -815,7 +819,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
         // a word. Read and report once there is somewhere to report to.
         // Blast radius: the chunk's byte range in this one stream.
         self.sealed
-            .as_deref()
+            .as_ref()
             .filter(|sealed| sealed.seal.verify)
             .map(|sealed| sealed.seal.hash)
     }

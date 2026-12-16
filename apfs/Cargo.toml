@@ -25,3 +25,8 @@ sha2 = { version = "0.11", default-features = false }
 [[bench]]
 name = "parse_benchmark"
 harness = false
+
+[lints.rust]
+# `--cfg apfs_stats` compiles in the B-tree read counters `examples/apfs_perf`
+# reports; see `src/stats.rs`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(apfs_stats)"] }

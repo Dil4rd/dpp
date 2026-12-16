@@ -11,6 +11,10 @@ mod integrity;
 mod filehash;
 pub mod object;
 pub mod omap;
+// B-tree read counters, compiled only for tests and `--cfg apfs_stats`.
+#[cfg(any(test, apfs_stats))]
+#[doc(hidden)]
+pub mod stats;
 pub mod superblock;
 
 pub use error::{ApfsError, Result};

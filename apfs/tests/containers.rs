@@ -267,6 +267,18 @@ fn open_mounts_the_first_listed_volume() {
     assert_eq!(vol.volume_info().name, "Macintosh HD - Data");
 }
 
+/// The verify-seal setting round-trips on an unsealed volume too, where it
+/// has nothing to skip.
+#[test]
+fn verify_seal_setting_holds_on_an_unsealed_volume() {
+    let blocks = container(&[Some(data())]);
+    let mut vol = ApfsVolume::open(disk(&blocks)).unwrap();
+    assert!(vol.verify_seal());
+    vol.set_verify_seal(false);
+    assert!(!vol.verify_seal());
+    assert!(vol.walk().unwrap().is_empty());
+}
+
 #[test]
 fn an_empty_or_missing_slot_is_no_volume() {
     let blocks = container(&[Some(system()), None]);

@@ -302,7 +302,9 @@ impl DmgPipeline {
             .any(|p| p.partition_type == udif::PartitionType::Apfs);
 
         if has_apfs {
-            return self.open_apfs_with_mode(mode).map(FilesystemHandle::Apfs);
+            return self
+                .open_apfs_with_mode(mode)
+                .map(|h| FilesystemHandle::Apfs(Box::new(h)));
         }
 
         Err(crate::error::DppError::NoFilesystemPartition)
@@ -766,9 +768,12 @@ pub struct FsVolumeInfo {
 
 /// Unified handle to either an HFS+ or APFS volume.
 /// Returned by `DmgPipeline::open_filesystem()`.
+///
+/// Both variants are boxed: the handles differ a lot in size and either may
+/// grow, and a handle is opened once per volume, so the allocation is free.
 pub enum FilesystemHandle {
     Hfs(Box<HfsHandle>),
-    Apfs(ApfsHandle),
+    Apfs(Box<ApfsHandle>),
 }
 
 impl FilesystemHandle {

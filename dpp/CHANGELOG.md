@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the destination, or two entries mapping to one host name (such as on a
   case-insensitive host), fail with `InvalidPath`
 - HFS+ extraction reads each file by CNID, not by re-resolving its path
+- **Breaking:** `FilesystemHandle::Apfs` holds a `Box<ApfsHandle>`, as `Hfs`
+  already did
 
 ### Fixed
 

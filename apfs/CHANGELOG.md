@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ApfsVolume::set_verify_seal` and `verify_seal` (on by default). Off skips
+  every seal check, catalog hashes, a broken seal and file data hashes, and
+  lets `get_xattr` return data-stream values; such reads are unverified.
+  Fletcher checksums and limits still apply.
 - `ApfsVolume::volumes` lists every volume in a container as `VolumeEntry`
   (slot index, OID, and name, raw role and encryption flag from its
   checksum-verified superblock). A damaged volume is reported in its own entry
@@ -34,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   data hashes before they are returned, in `read_file`, `read_file_to`,
   `open_file` and compressed reads. A mismatch, or a file without hashes, is
   `CorruptedData`; `get_xattr` of a data-stream attribute is `Unsupported`.
+  A broken seal now fails verified reads rather than the open.
 - `read_file` and data-stream xattr reads fail with `CorruptedData` when the
   extents end before the declared size, instead of returning a short buffer.
   `read_file_to` still streams what exists and returns the shorter count;

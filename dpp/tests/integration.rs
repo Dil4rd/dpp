@@ -919,3 +919,56 @@ fn test_extract_overwrite_refuses_symlink() {
     assert!(matches!(err, dpp::DppError::InvalidPath(_)), "{err:?}");
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 }
+
+/// The seal setting reaches APFS volumes opened from the pipeline, using the
+/// iOS 16.5 app cryptex wrapped in a DMG. A resource fork's stored bytes
+/// have no hashes of their own, so they read only with verification off.
+/// Requires ../tests/cryptex-ios16.5-appos.dmg (a raw APFS container).
+#[test]
+#[ignore]
+fn test_apfs_sealed_verify_seal_flag() {
+    let raw = std::fs::read("../tests/cryptex-ios16.5-appos.dmg").unwrap();
+    let mut dmg = Vec::new();
+    {
+        let mut writer = udif::DmgWriter::new(std::io::Cursor::new(&mut dmg))
+            .compression(udif::CompressionMethod::Raw)
+            .skip_checksums(true);
+        writer.add_partition("Apple_APFS", &raw).unwrap();
+        writer.finish().unwrap();
+    }
+    let tmp = write_dmg_to_file(&dmg);
+
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    assert!(pipeline.verify_seal());
+    let mut apfs = pipeline.open_apfs().unwrap();
+    assert!(apfs.verify_seal());
+    let path = apfs
+        .walk()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.entry.kind == apfs::EntryKind::File)
+        .map(|e| e.path)
+        .find(|p| {
+            apfs.stat(p)
+                .unwrap()
+                .compression
+                .is_some_and(|h| h.compression_type == 14)
+        })
+        .unwrap();
+    assert!(apfs.get_xattr(&path, "com.apple.ResourceFork").is_err());
+    apfs.set_verify_seal(false);
+    assert!(
+        apfs.get_xattr(&path, "com.apple.ResourceFork")
+            .unwrap()
+            .is_some()
+    );
+
+    pipeline.set_verify_seal(false);
+    let mut apfs = pipeline.open_apfs().unwrap();
+    assert!(!apfs.verify_seal());
+    assert!(
+        apfs.get_xattr(&path, "com.apple.ResourceFork")
+            .unwrap()
+            .is_some()
+    );
+}

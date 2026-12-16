@@ -839,13 +839,81 @@ fn a_tampered_sealed_catalog_is_rejected() {
     assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
 }
 
-/// APFS_SEAL_BROKEN (1 << 0): the hashes no longer authenticate the tree.
+/// APFS_SEAL_BROKEN (1 << 0): the hashes no longer authenticate the tree,
+/// so verified reads are `Unsupported`. The volume still opens, and reads
+/// with verification off.
 #[test]
-fn a_broken_seal_is_unsupported() {
+fn a_broken_seal_is_unsupported_while_verifying() {
     let mut blocks = sealed_container();
     blocks[INTEGRITY_META] = integrity_meta(&blocks[CATALOG], 1);
-    let err = ApfsVolume::open(disk(&blocks)).err();
+    let mut vol = open_sealed(&blocks);
+    let err = vol.list_directory("/").err();
     assert!(matches!(err, Some(ApfsError::Unsupported(_))), "{err:?}");
+    vol.set_verify_seal(false);
+    assert_eq!(vol.read_file("/f").unwrap(), expected_f());
+}
+
+/// With verification off nothing is checked against the seal: a tampered
+/// catalog and tampered file data read, the flipped bytes included.
+#[test]
+fn verification_off_reads_tampered_data() {
+    let mut blocks = sealed_container();
+    blocks[CATALOG][2048] ^= 1;
+    blocks[DATA_A][123] ^= 1;
+    blocks[Z_FORK][100] = b'Y';
+    let mut vol = open_sealed(&blocks);
+    assert!(vol.verify_seal());
+    assert!(vol.list_directory("/").is_err());
+
+    vol.set_verify_seal(false);
+    assert!(!vol.verify_seal());
+    let mut f = expected_f();
+    f[123] ^= 1;
+    assert_eq!(vol.read_file("/f").unwrap(), f);
+    let mut out = Vec::new();
+    vol.read_file_to("/f", &mut out).unwrap();
+    assert_eq!(out, f);
+    let mut streamed = Vec::new();
+    vol.open_file("/f")
+        .unwrap()
+        .read_to_end(&mut streamed)
+        .unwrap();
+    assert_eq!(streamed, f);
+    // `/z`'s fork: table 8 bytes, marker 1, so fork byte 100 is file byte 91.
+    let mut z = expected_z();
+    z[91] = b'Y';
+    assert_eq!(vol.read_file("/z").unwrap(), z);
+
+    vol.set_verify_seal(true);
+    assert!(vol.list_directory("/").is_err());
+}
+
+/// With verification off a data-stream xattr's stored bytes are returned,
+/// and a short file behaves as on an unsealed volume.
+#[test]
+fn verification_off_reads_like_an_unsealed_volume() {
+    let mut vol = open_sealed(&sealed_container());
+    vol.set_verify_seal(false);
+    assert_eq!(vol.get_xattr("/f", RSRC).unwrap(), Some(vec![b'R'; 4096]));
+
+    let err = vol.read_file("/short").err();
+    assert!(matches!(err, Some(ApfsError::CorruptedData(_))), "{err:?}");
+    let mut out = Vec::new();
+    assert_eq!(vol.read_file_to("/short", &mut out).unwrap(), 4096);
+    let mut fork = vol.open_file("/short").unwrap();
+    let err = fork.read_to_end(&mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+/// Checksums of objects with a header still hold with verification off.
+#[test]
+fn verification_off_keeps_fletcher_checksums() {
+    let mut blocks = sealed_container();
+    blocks[FEXT_LEAF][100] ^= 0xFF;
+    let mut vol = open_sealed(&blocks);
+    vol.set_verify_seal(false);
+    let err = vol.read_file("/f").err();
+    assert!(matches!(err, Some(ApfsError::InvalidChecksum)), "{err:?}");
 }
 
 #[test]

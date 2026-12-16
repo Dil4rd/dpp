@@ -611,6 +611,42 @@ impl<R: Read + Seek> ApfsVolume<R> {
         self.max_in_memory = max;
     }
 
+    /// Whether reads from a sealed volume are verified against its seal. On
+    /// by default; no effect on an unsealed volume.
+    ///
+    /// Off is for forensic work on a sealed image that no longer matches its
+    /// seal, damaged or tampered with, or to read the stored bytes of a
+    /// data-stream xattr such as a resource fork. Everything read with it off
+    /// is **unverified**: catalog nodes are not checked against the hash
+    /// chain to the root hash, a broken seal (`APFS_SEAL_BROKEN`) is ignored,
+    /// file contents are not checked against their data hashes, and
+    /// [`Self::get_xattr`] returns data-stream values. Reads then behave as on
+    /// an unsealed volume: [`Self::read_file_to`] returns a short count for a
+    /// file whose extents end early, and holes read as zeros.
+    ///
+    /// Only the seal is skipped. Fletcher checksums of objects that have a
+    /// header (superblocks, object maps, the fext tree, the integrity
+    /// metadata), bounds and structure checks, cycle and depth limits and the
+    /// in-memory limit all still apply.
+    ///
+    /// One switch rather than two: the file data hashes live in the catalog,
+    /// so verifying them while the catalog itself goes unchecked would
+    /// authenticate nothing.
+    pub fn set_verify_seal(&mut self, verify: bool) {
+        if let Some(sealed) = self.sealed.as_deref_mut() {
+            sealed.seal.verify = verify;
+        }
+    }
+
+    /// Whether reads are verified against a seal; see
+    /// [`Self::set_verify_seal`]. Always `true` on an unsealed volume, which
+    /// has no seal to skip.
+    pub fn verify_seal(&self) -> bool {
+        self.sealed
+            .as_deref()
+            .is_none_or(|sealed| sealed.seal.verify)
+    }
+
     /// Get volume metadata
     pub fn volume_info(&self) -> &VolumeInfo {
         &self.info
@@ -711,13 +747,14 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// the catalog, but a data-stream value fails with
     /// [`ApfsError::Unsupported`]: the seal holds no hashes of its stored
     /// bytes. (A resource fork's hashes cover the decompressed file, which
-    /// [`Self::read_file`] verifies.)
+    /// [`Self::read_file`] verifies.) With [`Self::set_verify_seal`]`(false)`
+    /// it is returned, unverified.
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
         let (oid, _inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
         let Some(value) = self.read_xattr(oid, name)? else {
             return Ok(None);
         };
-        if self.sealed.is_some()
+        if self.seal_hash().is_some()
             && let XattrData::Stream(stream) = value.source
         {
             return Err(ApfsError::Unsupported(format!(
@@ -769,9 +806,18 @@ impl<R: Read + Seek> ApfsVolume<R> {
         }
     }
 
-    /// The hash algorithm of a sealed volume's seal; `None` when unsealed.
+    /// The hash algorithm to verify file data with: `None` on an unsealed
+    /// volume, and on a sealed one read with verification off, which then
+    /// takes the unsealed data paths.
     fn seal_hash(&self) -> Option<integrity::HashType> {
-        self.sealed.as_deref().map(|sealed| sealed.seal.hash)
+        // PROVISIONAL(anomaly-channel): with verification off, file data is
+        // read without checking its data hashes, so a mismatch passes without
+        // a word. Read and report once there is somewhere to report to.
+        // Blast radius: the chunk's byte range in this one stream.
+        self.sealed
+            .as_deref()
+            .filter(|sealed| sealed.seal.verify)
+            .map(|sealed| sealed.seal.hash)
     }
 
     /// The validated file data hashes of the sealed data stream `stream`, of

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `--no-verify-seal` reads sealed APFS volumes without seal verification;
+  the output is unverified
 - `hfs info` shows the volume name
 - `--force` on `fs`, `hfs` and `apfs extract` replaces files already in the
   output directory

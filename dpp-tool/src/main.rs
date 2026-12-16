@@ -63,6 +63,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "SIZE", value_parser = SizeLimit::parse)]
     max_payload: Option<SizeLimit>,
 
+    /// Do not verify sealed APFS volumes against their seal. Output is UNVERIFIED:
+    /// for damaged or tampered evidence, or raw resource forks
+    #[arg(long, global = true)]
+    no_verify_seal: bool,
+
     /// Disable colored output
     #[arg(long, global = true)]
     no_color: bool,
@@ -510,6 +515,7 @@ fn main() {
         limits = limits.with_payload(max);
     }
     pipeline::set_limits(limits);
+    pipeline::set_verify_seal(!cli.no_verify_seal);
 
     let mode = if cli.in_memory {
         dpp::ExtractMode::InMemory

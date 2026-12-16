@@ -175,6 +175,24 @@ fn tampered_sealed_catalog_nodes_are_rejected() {
     }
 }
 
+/// The same flipped catalog nodes list with seal verification off.
+#[test]
+#[ignore]
+fn tampered_sealed_catalog_nodes_list_with_verification_off() {
+    for block in [21, 81] {
+        let mut image = std::fs::read(IOS).unwrap();
+        image[block * 4096 + 2048] ^= 0x01;
+        let mut reader = std::io::Cursor::new(image);
+        let index = ApfsVolume::volumes(&mut reader).unwrap()[0].index;
+        let mut vol = ApfsVolume::open_volume(reader, index).unwrap();
+        vol.set_verify_seal(false);
+        assert!(
+            !vol.list_directory("/").unwrap().is_empty(),
+            "block {block}"
+        );
+    }
+}
+
 /// A resource fork's data hashes cover the decompressed file, not its stored
 /// bytes, so `get_xattr` refuses it on a sealed volume rather than return it
 /// unverified. The `com.apple.decmpfs` attribute sits in the hashed catalog
@@ -200,6 +218,13 @@ fn sealed_data_stream_xattrs_are_refused() {
         other => panic!("{path}: {other:?}"),
     }
     assert!(vol.get_xattr(&path, "com.apple.decmpfs").unwrap().is_some());
+
+    vol.set_verify_seal(false);
+    let fork = vol
+        .get_xattr(&path, "com.apple.ResourceFork")
+        .unwrap()
+        .unwrap();
+    assert!(!fork.is_empty());
 }
 
 /// A copy of a fixture in the temp directory, deleted on drop.
@@ -233,10 +258,10 @@ fn tampered_file_fails(image: &str, target: &str, other: &str) {
     drop(vol);
 
     let mut bytes = std::fs::read(image).unwrap();
-    let block = (CHUNK..2 * CHUNK)
+    let (offset, block) = (CHUNK..2 * CHUNK)
         .step_by(BLOCK)
-        .map(|at| &original[at..at + BLOCK])
-        .find_map(|wanted| {
+        .find_map(|at| {
+            let wanted = &original[at..at + BLOCK];
             let mut hits = bytes
                 .as_chunks::<BLOCK>()
                 .0
@@ -245,7 +270,7 @@ fn tampered_file_fails(image: &str, target: &str, other: &str) {
                 .filter(|(_, block)| *block == wanted)
                 .map(|(i, _)| i);
             match (hits.next(), hits.next()) {
-                (Some(i), None) => Some(i),
+                (Some(i), None) => Some((at, i)),
                 _ => None,
             }
         })
@@ -285,6 +310,18 @@ fn tampered_file_fails(image: &str, target: &str, other: &str) {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
 
     assert!(vol.read_file(other).unwrap() == other_bytes);
+
+    // With verification off the tampered file reads, flipped byte and all.
+    vol.set_verify_seal(false);
+    let mut tampered = original;
+    tampered[offset + 100] ^= 0x01;
+    assert!(vol.read_file(target).unwrap() == tampered);
+    let mut streamed = Vec::new();
+    vol.open_file(target)
+        .unwrap()
+        .read_to_end(&mut streamed)
+        .unwrap();
+    assert!(streamed == tampered);
 }
 
 #[test]

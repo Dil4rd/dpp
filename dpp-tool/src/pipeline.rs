@@ -5,6 +5,13 @@ use std::time::Instant;
 use crate::style::*;
 
 static LIMITS: OnceLock<dpp::Limits> = OnceLock::new();
+static VERIFY_SEAL: OnceLock<bool> = OnceLock::new();
+
+/// Set `--no-verify-seal` from the command line. Called once, before any
+/// command.
+pub(crate) fn set_verify_seal(verify: bool) {
+    let _ = VERIFY_SEAL.set(verify);
+}
 
 /// Set the limits from the command line. Called once, before any command.
 pub(crate) fn set_limits(limits: dpp::Limits) {
@@ -40,7 +47,9 @@ pub(crate) fn open_pipeline(
 /// [`open_pipeline`] without progress output, for commands that write data
 /// to stdout.
 pub(crate) fn open_pipeline_quiet(dmg_path: &Path) -> dpp::Result<dpp::DmgPipeline> {
-    dpp::DmgPipeline::open_with_limits(dmg_path, limits())
+    let mut pipeline = dpp::DmgPipeline::open_with_limits(dmg_path, limits())?;
+    pipeline.set_verify_seal(VERIFY_SEAL.get().copied().unwrap_or(true));
+    Ok(pipeline)
 }
 
 /// Parse a size for `--max-in-memory` / `--max-payload`: plain bytes, or a

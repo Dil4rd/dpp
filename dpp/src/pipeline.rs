@@ -138,6 +138,8 @@ impl Seek for PkgSource {
 pub struct DmgPipeline {
     archive: udif::DmgArchive,
     limits: Limits,
+    /// Applied to every APFS volume opened; see [`Self::set_verify_seal`].
+    verify_seal: bool,
 }
 
 impl DmgPipeline {
@@ -150,12 +152,31 @@ impl DmgPipeline {
     /// from the pipeline inherit them.
     pub fn open_with_limits(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
         let archive = udif::DmgArchive::open_with_options(path, limits.dmg_options())?;
-        Ok(DmgPipeline { archive, limits })
+        Ok(DmgPipeline {
+            archive,
+            limits,
+            verify_seal: true,
+        })
     }
 
     /// The limits this pipeline applies.
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Whether APFS volumes opened from this pipeline verify a sealed volume
+    /// against its seal. On by default.
+    ///
+    /// With it off, data read from a sealed volume is **unverified**; see
+    /// [`apfs::ApfsVolume::set_verify_seal`]. Change it on an open handle
+    /// with [`ApfsHandle::set_verify_seal`].
+    pub fn set_verify_seal(&mut self, verify: bool) {
+        self.verify_seal = verify;
+    }
+
+    /// Whether APFS volumes opened from this pipeline verify their seal.
+    pub fn verify_seal(&self) -> bool {
+        self.verify_seal
     }
 
     /// List partitions in the DMG
@@ -231,6 +252,7 @@ impl DmgPipeline {
                 let reader = BufReader::new(tmp);
                 let mut volume = apfs::ApfsVolume::open(reader)?;
                 volume.set_max_in_memory(self.limits.file);
+                volume.set_verify_seal(self.verify_seal);
                 Ok(ApfsHandle {
                     inner: ApfsHandleInner::File(volume),
                     limits: self.limits,
@@ -241,6 +263,7 @@ impl DmgPipeline {
                 let cursor = Cursor::new(partition_data);
                 let mut volume = apfs::ApfsVolume::open(cursor)?;
                 volume.set_max_in_memory(self.limits.file);
+                volume.set_verify_seal(self.verify_seal);
                 Ok(ApfsHandle {
                     inner: ApfsHandleInner::Memory(volume),
                     limits: self.limits,
@@ -488,6 +511,21 @@ impl ApfsHandle {
     /// The limits this handle applies.
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Whether a sealed volume is verified against its seal; see
+    /// [`apfs::ApfsVolume::set_verify_seal`]. With it off, data read is
+    /// **unverified**.
+    pub fn set_verify_seal(&mut self, verify: bool) {
+        dispatch_apfs!(self, set_verify_seal, verify)
+    }
+
+    /// Whether a sealed volume is verified against its seal.
+    pub fn verify_seal(&self) -> bool {
+        match &self.inner {
+            ApfsHandleInner::File(vol) => vol.verify_seal(),
+            ApfsHandleInner::Memory(vol) => vol.verify_seal(),
+        }
     }
 
     /// Get volume information

@@ -448,6 +448,8 @@ mod sealed {
             hash: HashType::from_raw(SPEC_HASH_SHA256).unwrap(),
             base_oid: BASE_OID,
             root_hash: Sha256::digest(root).to_vec(),
+            broken: false,
+            verify: true,
         }
     }
 
@@ -605,5 +607,17 @@ mod sealed {
         assert_eq!(BTREE_HASHED, SPEC_BTREE_HASHED);
         assert_eq!(BTREE_NOHEADER, SPEC_BTREE_NOHEADER);
         assert_eq!(BTREE_PHYSICAL, 0x10);
+    }
+
+    /// With seal verification off the same tampered child is read: the hash
+    /// chain is skipped, the node's structure is still checked.
+    #[test]
+    fn a_tampered_child_is_read_with_verification_off() {
+        let (root, mut leaf) = one_leaf_tree();
+        let mut seal = seal_for(&root);
+        seal.verify = false;
+        leaf[2048] ^= 1;
+        let found = lookup(&[map(), root, leaf], &seal, 5).unwrap();
+        assert_eq!(found.as_deref(), Some(&9u64.to_le_bytes()[..]));
     }
 }

@@ -96,6 +96,43 @@ pub(crate) struct Seal {
     pub(crate) base_oid: u64,
     /// Expected hash of the catalog root node, `hash.size()` bytes.
     pub(crate) root_hash: Vec<u8>,
+    /// The integrity metadata sets `APFS_SEAL_BROKEN`.
+    pub(crate) broken: bool,
+    /// Check catalog nodes against these hashes; see
+    /// [`crate::ApfsVolume::set_verify_seal`]. Every other check holds either
+    /// way.
+    pub(crate) verify: bool,
+}
+
+impl Seal {
+    /// Authenticate the catalog node read from `block` against the hash its
+    /// parent, or for the root the integrity metadata, records for it.
+    ///
+    /// A broken seal is `Unsupported` while verifying: the volume was
+    /// modified after sealing, so its hashes no longer authenticate it, and
+    /// its nodes have no checksum either. With verification off neither the
+    /// broken flag nor a mismatch stops the read.
+    pub(crate) fn check_node(&self, block: u64, data: &[u8], expected: &[u8]) -> Result<()> {
+        if !self.verify {
+            // PROVISIONAL(anomaly-channel): a broken seal or a node that
+            // does not match its hash is read without a word. Read and
+            // report once there is somewhere to report to. Blast radius:
+            // this node and everything found through it.
+            return Ok(());
+        }
+        if self.broken {
+            return Err(ApfsError::Unsupported(
+                "sealed volume whose seal is broken (APFS_SEAL_BROKEN)".into(),
+            ));
+        }
+        if self.hash.digest(data) != expected {
+            return Err(ApfsError::CorruptedData(format!(
+                "sealed node at block {block} does not match its {:?} hash",
+                self.hash
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Read a sealed volume's integrity metadata and build its [`Seal`].
@@ -146,13 +183,9 @@ fn parse_seal(data: &[u8], catalog_oid: u64) -> Result<Seal> {
             "integrity metadata version is INTEGRITY_META_VERSION_INVALID".into(),
         ));
     }
-    // A broken seal means the tree was modified after sealing, so its hashes
-    // no longer authenticate it, and its nodes have no checksum either.
-    if flags & APFS_SEAL_BROKEN != 0 {
-        return Err(ApfsError::Unsupported(
-            "sealed volume whose seal is broken (APFS_SEAL_BROKEN)".into(),
-        ));
-    }
+    // A broken seal fails verified reads, not the open, so the volume can
+    // still be read with verification off; see `Seal::check_node`.
+    let broken = flags & APFS_SEAL_BROKEN != 0;
     let hash = HashType::from_raw(hash_type)?;
     let root_hash = root_hash_offset
         .checked_add(hash.size())
@@ -167,6 +200,8 @@ fn parse_seal(data: &[u8], catalog_oid: u64) -> Result<Seal> {
         hash,
         base_oid: catalog_oid,
         root_hash,
+        broken,
+        verify: true,
     })
 }
 
@@ -229,12 +264,35 @@ mod tests {
         assert_eq!(seal.root_hash, vec![0xAB; 32]);
     }
 
+    /// A broken seal opens, and fails each verified node read instead.
     #[test]
-    fn rejects_broken_invalid_and_out_of_bounds_seals() {
+    fn a_broken_seal_fails_verified_reads_only() {
+        let mut seal = parse_seal(&meta(2, 1, 1, 128), 1).unwrap();
+        assert!(seal.broken);
         assert!(matches!(
-            parse_seal(&meta(2, 1, 1, 128), 1),
+            seal.check_node(7, &[], &[0xAB; 32]),
             Err(ApfsError::Unsupported(_))
         ));
+        seal.verify = false;
+        assert!(seal.check_node(7, &[], &[0xAB; 32]).is_ok());
+    }
+
+    #[test]
+    fn a_node_must_match_its_hash_while_verifying() {
+        let mut seal = parse_seal(&meta(2, 0, 1, 128), 1).unwrap();
+        let data = b"abc";
+        let digest = HashType::Sha256.digest(data);
+        assert!(seal.check_node(7, data, &digest).is_ok());
+        assert!(matches!(
+            seal.check_node(7, b"abd", &digest),
+            Err(ApfsError::CorruptedData(_))
+        ));
+        seal.verify = false;
+        assert!(seal.check_node(7, b"abd", &digest).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_and_out_of_bounds_seals() {
         assert!(matches!(
             parse_seal(&meta(0, 0, 1, 128), 1),
             Err(ApfsError::CorruptedData(_))

@@ -317,6 +317,9 @@ def test_limit_keywords_accepted():
         lambda: dpp.DmgArchive.open("/nonexistent.dmg", max_in_memory=None),
         lambda: dpp.HfsVolume.open("/nonexistent.img", max_in_memory=None),
         lambda: dpp.ApfsVolume.open("/nonexistent.img", max_in_memory=1 << 30),
+        lambda: dpp.ApfsVolume.open("/nonexistent.img", verify_seal=False),
+        lambda: dpp.open("/nonexistent.dmg", verify_seal=False),
+        lambda: dpp.DmgPipeline("/nonexistent.dmg", verify_seal=False),
         lambda: dpp.XarArchive.open("/nonexistent.xar", max_file_size=None),
         lambda: dpp.Archive.open("/nonexistent.pbzx", max_size=None),
     ):
@@ -414,3 +417,24 @@ def test_hfs_volume_name_and_walk_paths():
         assert isinstance(name, str) and name
         for entry in vol.walk()[:50]:
             assert vol.exists(entry.path)
+
+
+CRYPTEX_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "..", "..", "tests", "cryptex-ios16.5-appos.dmg"
+)
+
+
+@pytest.mark.skipif(not os.path.exists(CRYPTEX_FIXTURE), reason="no sealed APFS fixture")
+def test_apfs_verify_seal(tmp_path):
+    """A tampered sealed catalog fails by default and lists with verify_seal=False."""
+    with open(CRYPTEX_FIXTURE, "rb") as f:
+        image = bytearray(f.read())
+    image[21 * 4096 + 2048] ^= 1  # the catalog root, hashed in the seal
+    path = tmp_path / "tampered.raw"
+    path.write_bytes(bytes(image))
+
+    with dpp.ApfsVolume.open(str(path)) as vol:
+        with pytest.raises(dpp.DppError):
+            vol.list_directory("/")
+    with dpp.ApfsVolume.open(str(path), verify_seal=False) as vol:
+        assert vol.list_directory("/")

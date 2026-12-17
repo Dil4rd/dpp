@@ -96,3 +96,23 @@ second independent writer rather than Apple's own.
 cover type 14; see `apfs/tests/sealed.rs`). That is the measurement
 behind the capability gap recorded in `.claude/docs/TODO.md`: no shipped code
 path fails on ordinary input because of it.
+
+The cryptexes do not close the gap either. Across both, counted per inode,
+there are 1,444 type-14 files holding 1,643 blocks, every one an LZBITMAP
+stream, and **no type-13 file and no stored LZBITMAP block**
+(`apple-lzbitmap/tests/fixtures.rs` asserts both). Those two paths are
+covered only by unit tests built from zbitmap's description.
+
+Producing them needs a writer that chooses the decmpfs type itself, since
+`ditto --hfsCompression` does not. Candidates, all **unverified**:
+
+- `afsctool -c -T LZBITMAP` (or a fork with LZBITMAP support): small files
+  should go inline as type 13, and incompressible 64 KiB blocks should be
+  stored.
+- `aa archive` / `aa extract` with an LZBITMAP compression option, if
+  extraction writes decmpfs files rather than plain ones.
+- `compression_tool -encode -a lzbitmap` produces bare streams, not decmpfs
+  files; useful for stream fixtures, not for types 13 and 14.
+
+Capture the result as above, and check the type in the attribute before
+trusting the fixture.

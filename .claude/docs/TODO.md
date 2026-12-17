@@ -307,6 +307,17 @@ Smaller than previously recorded here: the container is written, the codecs
 are present (LZBITMAP now via `apple-lzbitmap`, not yet wired into `pbzx`), and what remains is magic dispatch plus an entry
 parser.
 
+**Next feature, gated on real samples.** Scope:
+- `pbzx` dispatches all four `pbz?` codecs; LZ4 would be a new dependency.
+- An `AA01` entry parser; module or crate to be decided in a design pass.
+- `dpp`/CLI read Apple Archives as they read cpio payloads.
+
+**Do not start until real Mac samples are in hand.** Two sources:
+- Archives written by `aa archive` in each compression (`raw`, `lzma`, `lzfse`, `lzbitmap`, `zlib`, `lz4`), with `aa list -v` / `aa extract` output kept as the oracle.
+- At least one Apple Archive Apple ships, such as an OTA or asset payload, so the parser is tested against real usage and not only against what `aa` writes.
+
+Building from the format description alone is how the sealed-APFS and udif koly bugs got in.
+
 **C. LZBITMAP has no pure-Rust decoder.** Done, via `apple-lzbitmap`;
 `cmpfs` decodes types 13 (provisional layout, no fixture) and 14 (every file on
 both cryptexes). The codec is also what `pbzb` needs, for B.

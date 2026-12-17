@@ -920,14 +920,13 @@ fn test_extract_overwrite_refuses_symlink() {
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 }
 
-/// The seal setting reaches APFS volumes opened from the pipeline, using the
-/// iOS 16.5 app cryptex wrapped in a DMG. A resource fork's stored bytes
-/// have no hashes of their own, so they read only with verification off.
-/// Requires ../tests/cryptex-ios16.5-appos.dmg (a raw APFS container).
-#[test]
-#[ignore]
-fn test_apfs_sealed_verify_seal_flag() {
-    let raw = std::fs::read("../tests/cryptex-ios16.5-appos.dmg").unwrap();
+const IOS_CRYPTEX: &str = "../tests/cryptex-ios16.5-appos.dmg";
+const MACOS_CRYPTEX: &str = "../tests/cryptex-macos14.6-appos.dmg";
+
+/// A raw APFS container (an app cryptex) wrapped in a UDIF DMG, since the
+/// pipeline opens only UDIF.
+fn cryptex_dmg(raw: &str) -> tempfile::NamedTempFile {
+    let raw = std::fs::read(raw).unwrap();
     let mut dmg = Vec::new();
     {
         let mut writer = udif::DmgWriter::new(std::io::Cursor::new(&mut dmg))
@@ -936,7 +935,17 @@ fn test_apfs_sealed_verify_seal_flag() {
         writer.add_partition("Apple_APFS", &raw).unwrap();
         writer.finish().unwrap();
     }
-    let tmp = write_dmg_to_file(&dmg);
+    write_dmg_to_file(&dmg)
+}
+
+/// The seal setting reaches APFS volumes opened from the pipeline, using the
+/// iOS 16.5 app cryptex wrapped in a DMG. A resource fork's stored bytes
+/// have no hashes of their own, so they read only with verification off.
+/// Requires ../tests/cryptex-ios16.5-appos.dmg (a raw APFS container).
+#[test]
+#[ignore]
+fn test_apfs_sealed_verify_seal_flag() {
+    let tmp = cryptex_dmg(IOS_CRYPTEX);
 
     let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
     assert!(pipeline.verify_seal());
@@ -971,4 +980,65 @@ fn test_apfs_sealed_verify_seal_flag() {
             .unwrap()
             .is_some()
     );
+}
+
+/// Extract a whole cryptex through the pipeline, seal verification on, and
+/// compare every file byte for byte with what `apfs` reads from the raw
+/// container. LZBITMAP files (decmpfs 13 and 14) must all be among them.
+/// Returns (files extracted, LZBITMAP files).
+fn extract_cryptex_matches_apfs(raw: &str) -> (u64, usize) {
+    let mut direct = {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(raw).unwrap());
+        let index = apfs::ApfsVolume::volumes(&mut reader).unwrap()[0].index;
+        apfs::ApfsVolume::open_volume(reader, index).unwrap()
+    };
+    assert!(direct.verify_seal());
+    let files: Vec<String> = direct
+        .walk()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.entry.kind == apfs::EntryKind::File)
+        .map(|e| e.path)
+        .collect();
+
+    let tmp = cryptex_dmg(raw);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let stats = fs.extract_all(out.path()).unwrap();
+    assert_eq!(stats.files, files.len() as u64);
+
+    let mut lzbitmap = 0;
+    for path in &files {
+        let expected = direct.read_file(path).unwrap();
+        let host = out.path().join(host_name(path.trim_start_matches('/')));
+        let extracted = std::fs::read(&host).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(extracted == expected, "{path}: extracted bytes differ");
+        let stat = direct.stat(path).unwrap();
+        if stat
+            .compression
+            .is_some_and(|h| matches!(h.compression_type, 13 | 14))
+        {
+            lzbitmap += 1;
+        }
+    }
+    eprintln!(
+        "{raw}: {} files extracted, {lzbitmap} LZBITMAP",
+        stats.files
+    );
+    (stats.files, lzbitmap)
+}
+
+/// Requires ../tests/cryptex-ios16.5-appos.dmg (a raw APFS container).
+#[test]
+#[ignore]
+fn test_extract_ios_cryptex_matches_apfs() {
+    assert_eq!(extract_cryptex_matches_apfs(IOS_CRYPTEX), (884, 564));
+}
+
+/// Requires ../tests/cryptex-macos14.6-appos.dmg (a raw APFS container).
+#[test]
+#[ignore]
+fn test_extract_macos_cryptex_matches_apfs() {
+    assert_eq!(extract_cryptex_matches_apfs(MACOS_CRYPTEX), (2326, 1298));
 }

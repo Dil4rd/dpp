@@ -16,9 +16,13 @@ sha2 = { version = "0.11", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
+# `tests/lzbitmap.rs` finds the slack after an LZBITMAP stream's end chunk.
+apple-lzbitmap = { version = "0.1.0-dev", path = "../apple-lzbitmap" }
 # Also a normal dependency, but `tests/` links only dev-dependencies.
 byteorder = "1.5"
 criterion = { version = "0.7", features = ["html_reports"] }
+# Mach-O CodeDirectory page hashes, the oracle in `tests/lzbitmap.rs`.
+sha1 = { version = "0.11", default-features = false }
 # Also a normal dependency; the sealed container tests hash their catalog.
 sha2 = { version = "0.11", default-features = false }
 

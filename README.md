@@ -232,7 +232,7 @@ dpp-tool  (CLI binary)          dpp-python  (Python bindings)
     ├── hfsplus   HFS+ / HFSX filesystem parser
     ├── apfs      APFS filesystem parser
     ├── cmpfs     decmpfs transparent compression decoder
-    ├── apple-lzbitmap  LZBITMAP decoder (standalone for now)
+    ├── apple-lzbitmap  LZBITMAP decoder (used by cmpfs)
     ├── xara      XAR archive & macOS PKG parser
     └── pbzx      PBZX streaming archive & CPIO parser
 ```

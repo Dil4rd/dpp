@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- LZBITMAP files (decmpfs types 13 and 14) decode, through `cmpfs`
 - `HfsVolume::volume_name` and `catalog::volume_name`: the name in the root
   folder's thread record, decoded strictly (invalid UTF-16 or over 255 units
   is an error)

@@ -99,7 +99,7 @@ cargo test -p dpp --features parallel
 If a change touches a format parser, also run the fixture tests. They are `#[ignore]`d, so neither `cargo test` nor CI runs them — a green pipeline says nothing about whether real images still parse:
 
 ```bash
-cargo test -p apfs -- --ignored     # likewise hfsplus, udif, dpp, cmpfs
+cargo test -p apfs -- --ignored     # likewise hfsplus, udif, dpp, cmpfs, apple-lzbitmap
 ```
 
 `cmpfs`'s fixtures are captured rather than collected, on a Mac. See

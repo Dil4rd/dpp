@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- LZBITMAP files (decmpfs types 13 and 14) read, through `cmpfs`. On both
+  cryptexes every one verifies against its seal data hashes, which confirms
+  that resource-fork hashes cover the decompressed bytes.
 - `ApfsVolume::set_verify_seal` and `verify_seal` (on by default). Off skips
   every seal check, catalog hashes, a broken seal and file data hashes, and
   lets `get_xattr` return data-stream values; such reads are unverified.
@@ -32,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   parent stores, and the root against the integrity metadata's root hash.
   File extents come from the fext tree.
   A broken seal or unknown hash type is `Unsupported`. Checked on real iOS 16.5
-  and macOS 14.6 cryptexes; LZBITMAP files there remain `Unsupported`. New
+  and macOS 14.6 cryptexes, where every file now reads, LZBITMAP included. New
   dependency: `sha2`.
 - File contents on sealed volumes are verified against the seal's per-file
   data hashes before they are returned, in `read_file`, `read_file_to`,

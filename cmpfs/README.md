@@ -54,9 +54,12 @@ let contents = cmpfs::decompress(&decmpfs_attribute, resource_fork.as_deref())?;
 | 10 | stored | resource fork |
 | 11 | LZFSE | attribute |
 | 12 | LZFSE | resource fork |
+| 13 | LZBITMAP or stored | attribute |
+| 14 | LZBITMAP or stored | resource fork |
 
-LZBITMAP (types 13 and 14) has no Rust decoder and reports
-`CmpfsError::Unsupported`. Dataless placeholders (`0x80000001`, `0x80000002`)
+Types 13 and 14 are LZBITMAP, decoded with
+[`apple-lzbitmap`](../apple-lzbitmap). Type 13's layout is provisional: no
+fixture holds one. Dataless placeholders (`0x80000001`, `0x80000002`)
 report `CmpfsError::Dataless` — their contents are not on the volume at all.
 
 ## Telling machinery from user data

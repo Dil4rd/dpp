@@ -176,8 +176,8 @@ fn declared_size_must_match() {
 #[test]
 fn reports_unsupported_and_dataless_apart() {
     assert!(matches!(
-        decompress(&header(13, 0), None),
-        Err(CmpfsError::Unsupported(13))
+        decompress(&header(15, 0), None),
+        Err(CmpfsError::Unsupported(15))
     ));
     assert!(matches!(
         decompress(&header(0x8000_0002, 0), None),
@@ -375,4 +375,169 @@ fn lzvn_expansion_cap_fits_the_densest_stream() {
     let mut attr = header(7, expected.len() as u64);
     attr.extend_from_slice(&stream);
     assert_eq!(decompress(&attr, None).unwrap(), expected);
+}
+
+// --- LZBITMAP, types 13 and 14 ---------------------------------------------
+
+/// A libzbitmap reference stream (MIT; licence beside it) and what it decodes
+/// to.
+const ZBM: &[u8] = include_bytes!("../tests/data/libzbitmap/004-compressed");
+const ZBM_ORIGINAL: &[u8] = include_bytes!("../tests/data/libzbitmap/004-original");
+
+fn zbm_attr(size: u64, payload: &[u8]) -> Vec<u8> {
+    let mut attr = header(13, size);
+    attr.extend_from_slice(payload);
+    attr
+}
+
+#[test]
+fn type_13_inline_lzbitmap() {
+    let attr = zbm_attr(ZBM_ORIGINAL.len() as u64, ZBM);
+    assert_eq!(decompress(&attr, None).unwrap(), ZBM_ORIGINAL);
+}
+
+#[test]
+fn type_13_ignores_slack_after_the_end_chunk() {
+    for slack in [&[0u8; 40][..], &[0xA5; 3], b"ZBM\x09stale"] {
+        let payload = [ZBM, slack].concat();
+        let attr = zbm_attr(ZBM_ORIGINAL.len() as u64, &payload);
+        assert_eq!(decompress(&attr, None).unwrap(), ZBM_ORIGINAL);
+    }
+}
+
+#[test]
+fn type_13_stored_marker() {
+    let attr = zbm_attr(5, b"\xffhello");
+    assert_eq!(decompress(&attr, None).unwrap(), b"hello");
+}
+
+#[test]
+fn type_13_rejects_truncated_stream() {
+    for cut in [1, 6, ZBM.len() / 2, ZBM.len() - 1] {
+        let attr = zbm_attr(ZBM_ORIGINAL.len() as u64, &ZBM[..cut]);
+        assert!(
+            matches!(decompress(&attr, None), Err(CmpfsError::Decompression(_))),
+            "cut at {cut}"
+        );
+    }
+}
+
+#[test]
+fn type_13_rejects_wrong_decoded_size() {
+    let n = ZBM_ORIGINAL.len() as u64;
+    for size in [n + 1, n - 1] {
+        assert!(
+            matches!(
+                decompress(&zbm_attr(size, ZBM), None),
+                Err(CmpfsError::CorruptedData(_))
+            ),
+            "declared {size}"
+        );
+    }
+}
+
+#[test]
+fn type_13_rejects_foreign_payload_oversize_and_empty() {
+    assert!(matches!(
+        decompress(&zbm_attr(4, b"not a stream"), None),
+        Err(CmpfsError::Decompression(_))
+    ));
+    assert!(matches!(
+        decompress(&header(13, BLOCK_SIZE as u64 + 1), None),
+        Err(CmpfsError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        decompress(&header(13, 0), None),
+        Err(CmpfsError::Truncated { .. })
+    ));
+}
+
+#[test]
+fn type_13_huge_declared_size_is_bounded() {
+    assert!(decompress(&zbm_attr(u64::MAX, ZBM), None).is_err());
+}
+
+#[test]
+fn type_14_resource_fork() {
+    // Block 0 is a full 64 KiB stored behind the marker; block 1 is the
+    // compressed reference stream.
+    let full: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+    let block0 = [&[0xff][..], &full].concat();
+    let data = [&full[..], ZBM_ORIGINAL].concat();
+    let attr = header(14, data.len() as u64);
+
+    let fork = offset_fork(&[block0.clone(), ZBM.to_vec()]);
+    assert_eq!(decompress(&attr, Some(&fork)).unwrap(), data);
+
+    // Apple leaves 33 to 614 bytes of slack after every stream, inside the
+    // extent its offset table gives the block; zeros or stale bytes.
+    for slack in [vec![0; 33], (0..614).map(|i| (i * 7) as u8).collect()] {
+        let padded = [ZBM.to_vec(), slack].concat();
+        let fork = offset_fork(&[block0.clone(), padded]);
+        assert_eq!(decompress(&attr, Some(&fork)).unwrap(), data);
+    }
+}
+
+#[test]
+fn type_14_stored_block() {
+    let block = [&[0xff][..], ZBM_ORIGINAL].concat();
+    let attr = header(14, ZBM_ORIGINAL.len() as u64);
+    let fork = offset_fork(&[block]);
+    assert_eq!(decompress(&attr, Some(&fork)).unwrap(), ZBM_ORIGINAL);
+}
+
+#[test]
+fn type_14_rejects_truncated_stream() {
+    let attr = header(14, ZBM_ORIGINAL.len() as u64);
+    let fork = offset_fork(&[ZBM[..ZBM.len() - 3].to_vec()]);
+    assert!(matches!(
+        decompress(&attr, Some(&fork)),
+        Err(CmpfsError::Decompression(_))
+    ));
+}
+
+#[test]
+fn type_14_rejects_wrong_decoded_size() {
+    let n = ZBM_ORIGINAL.len() as u64;
+    for size in [n + 1, n - 1] {
+        let fork = offset_fork(&[ZBM.to_vec()]);
+        assert!(
+            matches!(
+                decompress(&header(14, size), Some(&fork)),
+                Err(CmpfsError::CorruptedData(_))
+            ),
+            "declared {size}"
+        );
+    }
+}
+
+#[test]
+fn type_14_rejects_offsets_out_of_bounds() {
+    let attr = header(14, ZBM_ORIGINAL.len() as u64);
+    let good = offset_fork(&[ZBM.to_vec()]);
+
+    // The last block runs past the end of the fork.
+    assert!(matches!(
+        decompress(&attr, Some(&good[..good.len() - 1])),
+        Err(CmpfsError::TruncatedResourceFork { .. })
+    ));
+    // The end offset points outside the fork.
+    let mut far = good.clone();
+    far[4..8].copy_from_slice(&0x4000u32.to_le_bytes());
+    assert!(matches!(
+        decompress(&attr, Some(&far)),
+        Err(CmpfsError::TruncatedResourceFork { .. })
+    ));
+    // Offsets that run backwards.
+    let mut back = good.clone();
+    back[0..4].copy_from_slice(&0x4000u32.to_le_bytes());
+    assert!(matches!(
+        decompress(&attr, Some(&back)),
+        Err(CmpfsError::CorruptedData(_))
+    ));
+    // A table cut short.
+    assert!(matches!(
+        decompress(&attr, Some(&good[..6])),
+        Err(CmpfsError::Truncated { .. })
+    ));
 }

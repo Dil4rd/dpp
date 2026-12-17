@@ -218,8 +218,19 @@ fn decompress_inline(compression_type: u32, payload: &[u8], size: usize) -> Resu
         // instead of silently shifting the output by one.
         9 => strip_marker(payload, 0xCC),
         11 => decode_lzfse(&mut lzfse_rust::LzfseRingDecoder::default(), payload, size),
-        // LZBITMAP. No Rust decoder exists; reported rather than guessed.
-        13 => Err(CmpfsError::Unsupported(compression_type)),
+        // PROVISIONAL: nothing independent covers type 13's layout. The
+        // stream following the 16-byte header, as one block of at most
+        // `BLOCK_SIZE`, is what zbitmap's `decmpfs.rs` documents after
+        // linux-apfs-rw; no fixture holds a type-13 file, since the cryptexes
+        // keep every LZBITMAP file in its resource fork.
+        13 => {
+            if size > BLOCK_SIZE {
+                return Err(CmpfsError::CorruptedData(format!(
+                    "type 13 declares {size} bytes, more than the one {BLOCK_SIZE}-byte block it holds"
+                )));
+            }
+            decode_lzbitmap(payload, size)
+        }
         other => Err(CmpfsError::Unsupported(other)),
     }
 }
@@ -229,8 +240,11 @@ fn decompress_inline(compression_type: u32, payload: &[u8], size: usize) -> Resu
 fn decompress_resource_fork(compression_type: u32, rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
     match compression_type {
         4 => zlib_resource_fork(rsrc, size),
-        8 | 10 | 12 => offset_table_resource_fork(compression_type, rsrc, size),
-        14 => Err(CmpfsError::Unsupported(compression_type)),
+        // Type 14 shares the layout of 8, 10 and 12: zbitmap's `decmpfs.rs`
+        // and apple-lzbitmap's fixture test both read it as `n + 1` offsets
+        // at the start of the fork, and every type-14 file on the cryptex
+        // fixtures decodes and verifies that way.
+        8 | 10 | 12 | 14 => offset_table_resource_fork(compression_type, rsrc, size),
         other => Err(CmpfsError::Unsupported(other)),
     }
 }
@@ -283,12 +297,13 @@ fn zlib_resource_fork(rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Types 8, 10 and 12: blocks delimited by a table of little-endian offsets at
+/// Types 8, 10, 12 and 14: blocks delimited by a table of little-endian offsets at
 /// the start of the fork, each block running to the next offset.
 ///
 /// PROVISIONAL: apfs-fuse is the only reader covering these, and its own
 /// comments mark types 10 and 12 as assumptions. libarchive implements zlib
-/// only, so there is nothing to cross-check against.
+/// only, so there is nothing to cross-check against. Type 14 is confirmed
+/// against real data instead: all 1,643 blocks of the two cryptex fixtures.
 fn offset_table_resource_fork(compression_type: u32, rsrc: &[u8], size: usize) -> Result<Vec<u8>> {
     let count = block_count(size);
     let mut out = Vec::with_capacity(size.min(MAX_PREALLOC));
@@ -316,7 +331,8 @@ fn offset_table_resource_fork(compression_type: u32, rsrc: &[u8], size: usize) -
             // reference. Stripped without checking its value, as apfs-fuse
             // does, because there is nothing to check it against.
             10 => block.get(1..).unwrap_or_default().to_vec(),
-            _ => decode_lzfse(lzfse.get_or_insert_with(Default::default), block, expected)?,
+            12 => decode_lzfse(lzfse.get_or_insert_with(Default::default), block, expected)?,
+            _ => decode_lzbitmap(block, expected)?,
         };
         if decoded.len() != expected {
             return Err(CmpfsError::CorruptedData(format!(
@@ -393,6 +409,46 @@ fn decode_lzfse(
         .map_err(|e| CmpfsError::Decompression(format!("lzfse: {e}")))?;
     reject_overrun(out.len(), expected)?;
     Ok(out)
+}
+
+/// LZBITMAP, or stored bytes behind a marker, in one decmpfs block.
+///
+/// A block opens with `Z` (`ZBM`, the stream signature) or with a byte whose
+/// low nibble is `0xf`, which marks the rest as stored. That rule is
+/// linux-apfs-rw's `compress.c`, as zbitmap's `decmpfs.rs` reproduces it, and
+/// libarchive has no LZBITMAP; the cryptex fixtures hold no stored block, so it
+/// is PROVISIONAL and unverified on real data.
+///
+/// Apple's writer leaves slack after the stream's end chunk: all 1,643
+/// type-14 blocks in the cryptex fixtures run on 33 to 614 bytes, and the slack
+/// is arbitrary (see `docs/FORMATS.md`), so everything after the end chunk is
+/// ignored. The decoder itself refuses trailing bytes, hence the trim. The
+/// stream is cut at `stream_len` and decoded in full: a stream that ends early
+/// is an error, not a short block.
+fn decode_lzbitmap(data: &[u8], expected: usize) -> Result<Vec<u8>> {
+    let first = *data.first().ok_or(CmpfsError::Truncated {
+        need: 1,
+        have: data.len(),
+    })?;
+    if first & 0x0f == 0x0f {
+        return Ok(data.get(1..).unwrap_or_default().to_vec());
+    }
+    let lzbitmap_err = |e: apple_lzbitmap::Error| match e {
+        // The stream is well formed but longer than declared: the same
+        // disagreement `reject_overrun` reports for the other codecs.
+        apple_lzbitmap::Error::OutputTooLong { .. } => {
+            CmpfsError::CorruptedData(format!("lzbitmap: {e}"))
+        }
+        _ => CmpfsError::Decompression(format!("lzbitmap: {e}")),
+    };
+    let len = apple_lzbitmap::decode::stream_len(data).map_err(lzbitmap_err)?;
+    let stream = data.get(..len).ok_or(CmpfsError::Truncated {
+        need: len,
+        have: data.len(),
+    })?;
+    // Grows chunk by chunk from the input and stops at `expected`, so a
+    // declared size backs no allocation of its own.
+    apple_lzbitmap::decode_to_vec(stream, expected).map_err(lzbitmap_err)
 }
 
 /// How far a streaming decoder may run: one byte past `expected`, so output

@@ -10,7 +10,7 @@ categories = ["parsing", "filesystem"]
 
 [dependencies]
 byteorder = "1.5"
-cmpfs = { version = "0.1.1", path = "../cmpfs" }
+cmpfs = { version = "0.1.2-dev", path = "../cmpfs" }
 thiserror = "2"
 
 [features]

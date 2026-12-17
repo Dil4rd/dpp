@@ -59,7 +59,8 @@ workspace parses.
 | 10 | stored | resource fork | apfs-fuse only, and marked an assumption there |
 | 11 | LZFSE | attribute | |
 | 12 | LZFSE | resource fork | apfs-fuse only, and marked an assumption there |
-| 13, 14 | LZBITMAP | attribute / fork | no Rust decoder; reported unsupported |
+| 13 | LZBITMAP / stored | attribute | layout provisional: no fixture, one source |
+| 14 | LZBITMAP / stored | resource fork | offset table, as 8, 10 and 12 |
 | `0x80000001`, `0x80000002` | — | none | dataless placeholders |
 
 ## Stored blocks
@@ -73,6 +74,27 @@ writers produce. This crate tests the nibble.
 
 For LZVN the marker is `0x06`, the end-of-stream opcode, which no compressed
 block can begin with.
+
+LZBITMAP (types 13 and 14) uses the same marker rule as zlib: a first byte
+with low nibble `0xf` means the rest is stored. A stream opens with `Z`
+(`ZBM`), whose low nibble is `0xa`, so the two cannot be confused. The source
+is linux-apfs-rw `compress.c`, as zbitmap's `decmpfs.rs` reproduces it; no
+fixture holds a stored LZBITMAP block, so this is provisional.
+
+## LZBITMAP slack and type 13
+
+Apple's writer leaves slack after each stream's end chunk, inside the extent
+the offset table gives the block. Measured on the cryptex fixtures: 2,061
+type-14 blocks (hard links counted per inode), slack 33 to 614 bytes, all-zero
+in 60 and non-zero in 2,001, the non-zero ones looking like stale compressor
+output. It is therefore arbitrary, not zero padding, and this crate does not
+check it. The decoder refuses trailing bytes, so each block is cut at
+`apple_lzbitmap::decode::stream_len` (the walk of chunk headers to the end
+chunk) and everything after is slack. A stream that ends early is an error.
+
+Type 13 keeps the stream inline after the 16-byte header, as one block of at
+most 64 KiB. PROVISIONAL: that rests on zbitmap's description alone; the
+fixtures hold no type-13 file.
 
 ## Resource fork, type 4
 
@@ -95,7 +117,7 @@ writes. This crate follows the stored offset.
 
 Each block decompresses to 64 KiB, except the last.
 
-## Resource fork, types 8, 10 and 12
+## Resource fork, types 8, 10, 12 and 14
 
 A different shape: a table of little-endian offsets at the very start of the
 fork, each block running to the next offset. The block count is derived from

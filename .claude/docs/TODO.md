@@ -304,29 +304,12 @@ The `AA01` header is a field table — `41 41 30 31 47 00 54 59 50 31 44 50 41
 54 50 00` is `AA01`, then key `TYP` type `1`, key `PAT` type `P`.
 
 Smaller than previously recorded here: the container is written, the codecs
-are present except LZBITMAP, and what remains is magic dispatch plus an entry
+are present (LZBITMAP now via `apple-lzbitmap`, not yet wired into `pbzx`), and what remains is magic dispatch plus an entry
 parser.
 
-**C. LZBITMAP has no pure-Rust decoder.** `cmpfs` returns `Unsupported` for
-decmpfs types 13 and 14 for this reason. As of Sep 2026 crates.io had only
-FFI bindings to Apple's framework and two placeholder reservations. Since then
-`zbitmap` 0.1.0 (Oct 2026, MIT, decode-only, a port of eafer's black-box
-reverse-engineered `libzbitmap`) and the crush-lz family (`lzbitmap`,
-`crushlz`, Nov 2026, MPL-2.0) have appeared — young, single-author, unaudited
-against our input-hardening rules. So the choice is now depend versus port
-`libzbitmap` (MIT), not reverse-engineer. The codec is shared between decmpfs and Apple
-Archive — `aa archive -a lzbitmap` is accepted and produces `pbzb` — so one
-decoder closes `cmpfs`'s remaining gap and removes the only missing codec in
-B.
-
-**C is a gap, not a defect** `[verified]`. Measured Sep 2026 on macOS 26.3
-arm64: `ditto --hfsCompression` emits type 8 and nothing else, and 13,259
-compressed files under `/usr/share` and `/usr/lib/swift` are type 8 without
-exception. Nothing on that release writes LZBITMAP, so no shipped path fails on
-ordinary input. Recorded in `cmpfs/docs/FIXTURES.md`. The one demand found
-(Dec 2026) is Apple's own image tooling: iOS 16 Cryptex SystemOS images in
-IPSWs store dyld shared caches as type 14 (apfs-fuse issue #168). Needed only
-if IPSW/Cryptex images are in scope.
+**C. LZBITMAP has no pure-Rust decoder.** Done, via `apple-lzbitmap`;
+`cmpfs` decodes types 13 (provisional layout, no fixture) and 14 (every file on
+both cryptexes). The codec is also what `pbzb` needs, for B.
 
 **D. No signature verification for XAR or pkg** `[verified]`. `xara/src/toc.rs`
 does not look at `<signature>` at all, so the toolchain cannot say whether a

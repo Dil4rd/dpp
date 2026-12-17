@@ -1,7 +1,7 @@
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::io::{Cursor, Read, Seek};
 
-use crate::btree;
+use crate::btree::{self, NodeCache};
 use crate::error::{ApfsError, Result};
 use crate::integrity::Seal;
 use crate::{DirEntry, EntryKind};
@@ -354,7 +354,6 @@ fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
 /// separately and read an unsealed catalog, unchanged. `ApfsVolume` uses the
 /// `_in` variants with a [`Seal`] on a sealed volume, so the same record
 /// lookups run over the hashed, headerless tree.
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct CatalogTree<'a> {
     /// Physical block of the root node.
     pub(crate) root_block: u64,
@@ -363,26 +362,39 @@ pub(crate) struct CatalogTree<'a> {
     pub(crate) block_size: u32,
     /// Set on a sealed volume.
     pub(crate) seal: Option<&'a Seal>,
+    /// The volume's node cache; disabled for the one-off public functions.
+    pub(crate) cache: &'a mut NodeCache,
 }
 
 impl CatalogTree<'_> {
-    pub(crate) fn unsealed(root_block: u64, omap_root: u64, block_size: u32) -> Self {
+    pub(crate) fn unsealed<'a>(
+        root_block: u64,
+        omap_root: u64,
+        block_size: u32,
+        cache: &'a mut NodeCache,
+    ) -> CatalogTree<'a> {
         CatalogTree {
             root_block,
             omap_root,
             block_size,
             seal: None,
+            cache,
         }
     }
 
     /// `btree_lookup` with variable-size keys and values.
-    fn lookup<R: Read + Seek, F>(&self, reader: &mut R, compare_fn: &F) -> Result<Option<Vec<u8>>>
+    fn lookup<R: Read + Seek, F>(
+        &mut self,
+        reader: &mut R,
+        compare_fn: &F,
+    ) -> Result<Option<Vec<u8>>>
     where
         F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
     {
         match self.seal {
             None => btree::btree_lookup(
                 reader,
+                self.cache,
                 self.root_block,
                 self.block_size,
                 0,
@@ -392,6 +404,7 @@ impl CatalogTree<'_> {
             ),
             Some(seal) => btree::btree_lookup_sealed(
                 reader,
+                self.cache,
                 self.root_block,
                 self.block_size,
                 compare_fn,
@@ -403,7 +416,7 @@ impl CatalogTree<'_> {
 
     /// `btree_scan` with variable-size keys and values.
     fn scan<R: Read + Seek, F>(
-        &self,
+        &mut self,
         reader: &mut R,
         compare_fn: &F,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>>
@@ -413,6 +426,7 @@ impl CatalogTree<'_> {
         match self.seal {
             None => btree::btree_scan(
                 reader,
+                self.cache,
                 self.root_block,
                 self.block_size,
                 0,
@@ -422,6 +436,7 @@ impl CatalogTree<'_> {
             ),
             Some(seal) => btree::btree_scan_sealed(
                 reader,
+                self.cache,
                 self.root_block,
                 self.block_size,
                 compare_fn,
@@ -443,14 +458,15 @@ pub fn list_directory<R: Read + Seek>(
     block_size: u32,
     parent_oid: u64,
 ) -> Result<Vec<DirEntry>> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    list_directory_in(reader, &tree, parent_oid)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    list_directory_in(reader, tree, parent_oid)
 }
 
 /// [`list_directory`] in `tree`.
 pub(crate) fn list_directory_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     parent_oid: u64,
 ) -> Result<Vec<DirEntry>> {
     let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
@@ -501,14 +517,15 @@ pub fn lookup_inode<R: Read + Seek>(
     block_size: u32,
     oid: u64,
 ) -> Result<InodeVal> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    lookup_inode_in(reader, &tree, oid)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    lookup_inode_in(reader, tree, oid)
 }
 
 /// [`lookup_inode`] in `tree`.
 pub(crate) fn lookup_inode_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     oid: u64,
 ) -> Result<InodeVal> {
     let compare_fn = catalog_key(oid, J_TYPE_INODE);
@@ -528,14 +545,15 @@ pub fn lookup_extents<R: Read + Seek>(
     block_size: u32,
     file_oid: u64,
 ) -> Result<Vec<FileExtentRecord>> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    lookup_extents_in(reader, &tree, file_oid)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    lookup_extents_in(reader, tree, file_oid)
 }
 
 /// [`lookup_extents`] in `tree`.
 pub(crate) fn lookup_extents_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     file_oid: u64,
 ) -> Result<Vec<FileExtentRecord>> {
     let compare_fn = catalog_key(file_oid, J_TYPE_FILE_EXTENT);
@@ -559,7 +577,7 @@ const FILE_INFO_KEY_SIZE: usize = 16;
 /// value)`. Decoding is [`crate::filehash`]'s job.
 pub(crate) fn lookup_file_info_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     obj_id: u64,
 ) -> Result<Vec<(u64, Vec<u8>)>> {
     let compare_fn = catalog_key(obj_id, J_TYPE_FILE_INFO);
@@ -622,14 +640,15 @@ pub fn lookup_xattr<R: Read + Seek>(
     oid: u64,
     name: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    lookup_xattr_in(reader, &tree, oid, name)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    lookup_xattr_in(reader, tree, oid, name)
 }
 
 /// [`lookup_xattr`] in `tree`.
 pub(crate) fn lookup_xattr_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     oid: u64,
     name: &str,
 ) -> Result<Option<Vec<u8>>> {
@@ -652,14 +671,15 @@ pub fn lookup_xattr_value<R: Read + Seek>(
     oid: u64,
     name: &str,
 ) -> Result<Option<XattrValue>> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    lookup_xattr_value_in(reader, &tree, oid, name)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    lookup_xattr_value_in(reader, tree, oid, name)
 }
 
 /// [`lookup_xattr_value`] in `tree`.
 pub(crate) fn lookup_xattr_value_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     oid: u64,
     name: &str,
 ) -> Result<Option<XattrValue>> {
@@ -683,14 +703,15 @@ pub fn list_xattr_names<R: Read + Seek>(
     block_size: u32,
     oid: u64,
 ) -> Result<Vec<String>> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    list_xattr_names_in(reader, &tree, oid)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    list_xattr_names_in(reader, tree, oid)
 }
 
 /// [`list_xattr_names`] in `tree`.
 pub(crate) fn list_xattr_names_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     oid: u64,
 ) -> Result<Vec<String>> {
     let compare_fn = catalog_key(oid, J_TYPE_XATTR);
@@ -776,14 +797,15 @@ pub fn resolve_path<R: Read + Seek>(
     block_size: u32,
     path: &str,
 ) -> Result<(u64, InodeVal)> {
-    let tree = CatalogTree::unsealed(catalog_root, omap_root, block_size);
-    resolve_path_in(reader, &tree, path)
+    let mut cache = NodeCache::disabled();
+    let tree = &mut CatalogTree::unsealed(catalog_root, omap_root, block_size, &mut cache);
+    resolve_path_in(reader, tree, path)
 }
 
 /// [`resolve_path`] in `tree`.
 pub(crate) fn resolve_path_in<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     path: &str,
 ) -> Result<(u64, InodeVal)> {
     let path = path.trim_matches('/');
@@ -821,7 +843,7 @@ pub(crate) fn resolve_path_in<R: Read + Seek>(
 /// Look up a specific directory record by name under a parent OID.
 fn lookup_drec<R: Read + Seek>(
     reader: &mut R,
-    tree: &CatalogTree<'_>,
+    tree: &mut CatalogTree<'_>,
     parent_oid: u64,
     name: &str,
 ) -> Result<DrecVal> {

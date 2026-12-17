@@ -37,7 +37,7 @@ const APFS_SEAL_BROKEN: u32 = 1 << 0;
 const INTEGRITY_META_VERSION_INVALID: u32 = 0;
 
 /// `apfs_hash_type_t`, the algorithms a seal may use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum HashType {
     /// `APFS_HASH_SHA256 = 0x1`, 32 bytes.
     Sha256,
@@ -106,30 +106,54 @@ pub(crate) struct Seal {
 
 impl Seal {
     /// Authenticate the catalog node read from `block` against the hash its
-    /// parent, or for the root the integrity metadata, records for it.
+    /// parent, or for the root the integrity metadata, records for it, and
+    /// return the digest that authenticated it: `None` with verification
+    /// off, when nothing was authenticated.
     ///
     /// A broken seal is `Unsupported` while verifying: the volume was
     /// modified after sealing, so its hashes no longer authenticate it, and
     /// its nodes have no checksum either. With verification off neither the
     /// broken flag nor a mismatch stops the read.
-    pub(crate) fn check_node(&self, block: u64, data: &[u8], expected: &[u8]) -> Result<()> {
+    pub(crate) fn verify_node(
+        &self,
+        block: u64,
+        data: &[u8],
+        expected: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
         if !self.verify {
             // PROVISIONAL(anomaly-channel): a broken seal or a node that
             // does not match its hash is read without a word. Read and
             // report once there is somewhere to report to. Blast radius:
             // this node and everything found through it.
+            return Ok(None);
+        }
+        self.check_broken()?;
+        let digest = self.hash.digest(data);
+        self.check_digest(block, &digest, expected)?;
+        Ok(Some(digest))
+    }
+
+    /// [`Self::verify_node`] for a node whose block is already known to hash
+    /// to `digest`, because a verified read cached it.
+    pub(crate) fn check_digest(&self, block: u64, digest: &[u8], expected: &[u8]) -> Result<()> {
+        if !self.verify {
             return Ok(());
         }
-        if self.broken {
-            return Err(ApfsError::Unsupported(
-                "sealed volume whose seal is broken (APFS_SEAL_BROKEN)".into(),
-            ));
-        }
-        if self.hash.digest(data) != expected {
+        self.check_broken()?;
+        if digest != expected {
             return Err(ApfsError::CorruptedData(format!(
                 "sealed node at block {block} does not match its {:?} hash",
                 self.hash
             )));
+        }
+        Ok(())
+    }
+
+    fn check_broken(&self) -> Result<()> {
+        if self.broken {
+            return Err(ApfsError::Unsupported(
+                "sealed volume whose seal is broken (APFS_SEAL_BROKEN)".into(),
+            ));
         }
         Ok(())
     }
@@ -270,11 +294,11 @@ mod tests {
         let mut seal = parse_seal(&meta(2, 1, 1, 128), 1).unwrap();
         assert!(seal.broken);
         assert!(matches!(
-            seal.check_node(7, &[], &[0xAB; 32]),
+            seal.verify_node(7, &[], &[0xAB; 32]),
             Err(ApfsError::Unsupported(_))
         ));
         seal.verify = false;
-        assert!(seal.check_node(7, &[], &[0xAB; 32]).is_ok());
+        assert!(seal.verify_node(7, &[], &[0xAB; 32]).is_ok());
     }
 
     #[test]
@@ -282,13 +306,18 @@ mod tests {
         let mut seal = parse_seal(&meta(2, 0, 1, 128), 1).unwrap();
         let data = b"abc";
         let digest = HashType::Sha256.digest(data);
-        assert!(seal.check_node(7, data, &digest).is_ok());
+        assert_eq!(
+            seal.verify_node(7, data, &digest).unwrap(),
+            Some(digest.clone())
+        );
         assert!(matches!(
-            seal.check_node(7, b"abd", &digest),
+            seal.verify_node(7, b"abd", &digest),
             Err(ApfsError::CorruptedData(_))
         ));
         seal.verify = false;
-        assert!(seal.check_node(7, b"abd", &digest).is_ok());
+        // Nothing was verified, so there is no digest to cache it under.
+        assert_eq!(seal.verify_node(7, b"abd", &digest).unwrap(), None);
+        assert_eq!(seal.verify_node(7, data, &digest).unwrap(), None);
     }
 
     #[test]

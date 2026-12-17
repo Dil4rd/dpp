@@ -20,6 +20,7 @@ const FEXT_VAL_SIZE: usize = 16;
 /// per-extent encrypted, so it reads as 0, as linux-apfs-rw sets it.
 pub(crate) fn lookup_fext_extents<R: Read + Seek>(
     reader: &mut R,
+    cache: &mut btree::NodeCache,
     fext_root: u64,
     block_size: u32,
     private_id: u64,
@@ -36,6 +37,7 @@ pub(crate) fn lookup_fext_extents<R: Read + Seek>(
     };
     let entries = btree::btree_scan_physical(
         reader,
+        cache,
         fext_root,
         block_size,
         FEXT_KEY_SIZE as u32,

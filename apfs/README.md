@@ -123,6 +123,10 @@ vol.read_file_to("/Applications/Upscayl.app/Contents/Info.plist", &mut out)?;
 read loads. Raise it with `vol.set_max_in_memory(Some(bytes))`, remove it with
 `vol.set_max_in_memory(None)`, or stream with `read_file_to`.
 
+Verified B-tree nodes are cached, up to 64 MiB per volume
+(`DEFAULT_NODE_CACHE_LIMIT`); change it with `vol.set_node_cache_limit(bytes)`,
+or pass 0 to turn the cache off.
+
 ### Walk Entire Filesystem
 
 ```rust

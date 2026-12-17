@@ -11,7 +11,7 @@ const BLOCK_SIZE: u32 = 4096;
 /// Layout: object header (32) | node header (24) | TOC (8) | key area |
 /// ... | value | BTreeInfo (40, root only). One variable-size entry:
 /// key = 8-byte LE u64, value = 8-byte LE u64.
-fn synthetic_root_leaf(key: u64, value: u64) -> Vec<u8> {
+pub(super) fn synthetic_root_leaf(key: u64, value: u64) -> Vec<u8> {
     let mut block = vec![0u8; BLOCK_SIZE as usize];
 
     // Object header: checksum filled last; oid 1, xid 1, type BTREE, subtype 0.
@@ -61,8 +61,17 @@ fn compare_to(search: u64) -> impl Fn(&[u8]) -> Result<std::cmp::Ordering> {
 fn lookup_reads_a_checksummed_node() {
     let block = synthetic_root_leaf(42, 7);
     let mut reader = Cursor::new(block);
-    let found = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
-        .expect("lookup on a valid node");
+    let found = btree_lookup(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(42),
+        None,
+    )
+    .expect("lookup on a valid node");
     assert_eq!(found.as_deref(), Some(&7u64.to_le_bytes()[..]));
 }
 
@@ -71,8 +80,17 @@ fn lookup_rejects_a_corrupt_node() {
     let mut block = synthetic_root_leaf(42, 7);
     block[100] ^= 0xFF;
     let mut reader = Cursor::new(block);
-    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
-        .expect_err("corrupt node must not be traversed");
+    let err = btree_lookup(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(42),
+        None,
+    )
+    .expect_err("corrupt node must not be traversed");
     assert!(matches!(err, ApfsError::InvalidChecksum), "{err:?}");
 }
 
@@ -83,8 +101,17 @@ fn comparator_errors_propagate_instead_of_reading_as_a_miss() {
     let failing = |_key: &[u8]| -> Result<std::cmp::Ordering> {
         Err(ApfsError::CorruptedData("undecodable key".into()))
     };
-    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &failing, None)
-        .expect_err("an undecodable key must fail the lookup, not report a miss");
+    let err = btree_lookup(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &failing,
+        None,
+    )
+    .expect_err("an undecodable key must fail the lookup, not report a miss");
     assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
 }
 
@@ -93,8 +120,17 @@ fn scan_rejects_a_corrupt_node() {
     let mut block = synthetic_root_leaf(42, 7);
     block[100] ^= 0xFF;
     let mut reader = Cursor::new(block);
-    let err = btree_scan(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
-        .expect_err("corrupt node must not be scanned");
+    let err = btree_scan(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(42),
+        None,
+    )
+    .expect_err("corrupt node must not be scanned");
     assert!(matches!(err, ApfsError::InvalidChecksum), "{err:?}");
 }
 
@@ -125,8 +161,17 @@ fn parse_rejects_out_of_range_table_space_off() {
     block[off..off + 2].copy_from_slice(&0xF000u16.to_le_bytes());
     reseal(&mut block);
     let mut reader = Cursor::new(block);
-    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
-        .expect_err("a table space offset past the block must be rejected, not panic");
+    let err = btree_lookup(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(42),
+        None,
+    )
+    .expect_err("a table space offset past the block must be rejected, not panic");
     assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
 }
 
@@ -141,8 +186,17 @@ fn parse_rejects_out_of_range_value_off() {
     block[toc + 4..toc + 6].copy_from_slice(&0xFFFFu16.to_le_bytes());
     reseal(&mut block);
     let mut reader = Cursor::new(block);
-    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
-        .expect_err("a value offset past the value area must be rejected, not panic");
+    let err = btree_lookup(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(42),
+        None,
+    )
+    .expect_err("a value offset past the value area must be rejected, not panic");
     assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
 }
 
@@ -159,8 +213,17 @@ fn parse_rejects_implausible_key_count() {
     reseal(&mut block);
     let mut reader = Cursor::new(block);
     // Must return promptly with an error rather than aborting on a giant alloc.
-    let err = btree_lookup(&mut reader, 0, BLOCK_SIZE, 0, 0, &compare_to(42), None)
-        .expect_err("an implausible key count must be rejected, not over-allocate");
+    let err = btree_lookup(
+        &mut reader,
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &compare_to(42),
+        None,
+    )
+    .expect_err("an implausible key count must be rejected, not over-allocate");
     assert!(
         matches!(err, ApfsError::InvalidBTree(_) | ApfsError::Io(_)),
         "{err:?}"
@@ -224,6 +287,7 @@ fn lookup_descends_a_two_level_tree() {
     let leaf = synthetic_node(BTNODE_LEAF, 0, &[(5, 9)]);
     let found = btree_lookup(
         &mut disk(&[root, leaf]),
+        &mut NodeCache::disabled(),
         0,
         BLOCK_SIZE,
         0,
@@ -243,6 +307,7 @@ fn lookup_rejects_a_node_that_points_at_itself() {
     let root = synthetic_node(BTNODE_ROOT, 1, &[(1, 0)]);
     let err = btree_lookup(
         &mut disk(&[root]),
+        &mut NodeCache::disabled(),
         0,
         BLOCK_SIZE,
         0,
@@ -257,8 +322,17 @@ fn lookup_rejects_a_node_that_points_at_itself() {
 #[test]
 fn scan_rejects_a_node_that_points_at_itself() {
     let root = synthetic_node(BTNODE_ROOT, 1, &[(1, 0)]);
-    let err = btree_scan(&mut disk(&[root]), 0, BLOCK_SIZE, 0, 0, &match_all, None)
-        .expect_err("a self-referencing node must be rejected");
+    let err = btree_scan(
+        &mut disk(&[root]),
+        &mut NodeCache::disabled(),
+        0,
+        BLOCK_SIZE,
+        0,
+        0,
+        &match_all,
+        None,
+    )
+    .expect_err("a self-referencing node must be rejected");
     assert!(matches!(err, ApfsError::InvalidBTree(_)), "{err:?}");
 }
 
@@ -270,6 +344,7 @@ fn scan_rejects_a_subtree_reached_twice() {
     let leaf = synthetic_node(BTNODE_LEAF, 0, &[(1, 7)]);
     let err = btree_scan(
         &mut disk(&[root, leaf]),
+        &mut NodeCache::disabled(),
         0,
         BLOCK_SIZE,
         0,
@@ -286,6 +361,7 @@ fn lookup_rejects_a_leaf_flag_that_disagrees_with_the_level() {
     let root = synthetic_node(BTNODE_ROOT | BTNODE_LEAF, 3, &[(5, 9)]);
     let err = btree_lookup(
         &mut disk(&[root]),
+        &mut NodeCache::disabled(),
         0,
         BLOCK_SIZE,
         0,
@@ -302,6 +378,7 @@ fn lookup_rejects_a_tree_deeper_than_the_limit() {
     let root = synthetic_node(BTNODE_ROOT, MAX_BTREE_DEPTH, &[(1, 1)]);
     let err = btree_lookup(
         &mut disk(&[root]),
+        &mut NodeCache::disabled(),
         0,
         BLOCK_SIZE,
         0,
@@ -321,6 +398,7 @@ fn lookup_rejects_keys_out_of_order() {
     let root = synthetic_node(BTNODE_ROOT | BTNODE_LEAF, 0, &[(5, 1), (1, 2)]);
     let err = btree_lookup(
         &mut disk(&[root]),
+        &mut NodeCache::disabled(),
         0,
         BLOCK_SIZE,
         0,
@@ -463,6 +541,7 @@ mod sealed {
     fn lookup(blocks: &[Vec<u8>], seal: &Seal, key: u64) -> Result<Option<Vec<u8>>> {
         btree_lookup_sealed(
             &mut disk(blocks),
+            &mut NodeCache::disabled(),
             ROOT_BLOCK,
             BLOCK_SIZE,
             &compare_to(key),
@@ -511,6 +590,7 @@ mod sealed {
         let (root, leaf) = one_leaf_tree();
         let err = btree_lookup(
             &mut disk(&[map(), root, leaf]),
+            &mut NodeCache::disabled(),
             ROOT_BLOCK,
             BLOCK_SIZE,
             0,
@@ -532,6 +612,7 @@ mod sealed {
         let blocks = [map(), root, a, b.clone()];
         let found = btree_scan_sealed(
             &mut disk(&blocks),
+            &mut NodeCache::disabled(),
             ROOT_BLOCK,
             BLOCK_SIZE,
             &match_all,
@@ -551,6 +632,7 @@ mod sealed {
         ];
         let err = btree_scan_sealed(
             &mut disk(&blocks),
+            &mut NodeCache::disabled(),
             ROOT_BLOCK,
             BLOCK_SIZE,
             &match_all,
@@ -619,5 +701,90 @@ mod sealed {
         leaf[2048] ^= 1;
         let found = lookup(&[map(), root, leaf], &seal, 5).unwrap();
         assert_eq!(found.as_deref(), Some(&9u64.to_le_bytes()[..]));
+    }
+
+    fn lookup_cached(
+        blocks: &[Vec<u8>],
+        cache: &mut NodeCache,
+        seal: &Seal,
+        key: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        btree_lookup_sealed(
+            &mut disk(blocks),
+            cache,
+            ROOT_BLOCK,
+            BLOCK_SIZE,
+            &compare_to(key),
+            0,
+            seal,
+        )
+    }
+
+    /// A second lookup through the cache reads and hashes nothing.
+    #[test]
+    fn a_cached_node_is_neither_read_nor_hashed_again() {
+        let (root, leaf) = one_leaf_tree();
+        let seal = seal_for(&root);
+        let blocks = [map(), root, leaf];
+        let mut cache = NodeCache::new(1 << 20);
+        lookup_cached(&blocks, &mut cache, &seal, 5).unwrap();
+        crate::stats::reset();
+        let found = lookup_cached(&blocks, &mut cache, &seal, 5).unwrap();
+        assert_eq!(found.as_deref(), Some(&9u64.to_le_bytes()[..]));
+        assert_eq!(crate::stats::node_reads(), 0);
+        assert_eq!(crate::stats::node_hashes(), 0);
+    }
+
+    /// A hit is checked against the hash the reader expects now, not the one
+    /// it matched when cached: a cached node does not satisfy a different
+    /// hash.
+    #[test]
+    fn a_cached_node_is_checked_against_the_expected_hash() {
+        let (root, leaf) = one_leaf_tree();
+        let seal = seal_for(&root);
+        let blocks = [map(), root, leaf];
+        let mut cache = NodeCache::new(1 << 20);
+        lookup_cached(&blocks, &mut cache, &seal, 5).unwrap();
+        let mut other = seal.clone();
+        other.root_hash[0] ^= 1;
+        let err = lookup_cached(&blocks, &mut cache, &other, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+        other.broken = true;
+        other.root_hash = seal.root_hash.clone();
+        let err = lookup_cached(&blocks, &mut cache, &other, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::Unsupported(_)), "{err:?}");
+    }
+
+    /// Nodes read with verification off are not cached, so turning it back
+    /// on finds the tampered child instead of trusting it.
+    #[test]
+    fn nodes_read_unverified_are_never_served_as_verified() {
+        let (root, mut leaf) = one_leaf_tree();
+        leaf[2048] ^= 1;
+        let blocks = [map(), root.clone(), leaf];
+        let mut seal = seal_for(&root);
+        let mut cache = NodeCache::new(1 << 20);
+        seal.verify = false;
+        lookup_cached(&blocks, &mut cache, &seal, 5).unwrap();
+        lookup_cached(&blocks, &mut cache, &seal, 5).unwrap();
+        seal.verify = true;
+        let err = lookup_cached(&blocks, &mut cache, &seal, 5).unwrap_err();
+        assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+    }
+
+    /// A node that failed its hash is not cached: the next read fails too.
+    #[test]
+    fn a_node_that_failed_verification_is_not_cached() {
+        let (root, mut leaf) = one_leaf_tree();
+        leaf[2048] ^= 1;
+        let blocks = [map(), root.clone(), leaf];
+        let seal = seal_for(&root);
+        let mut cache = NodeCache::new(1 << 20);
+        for _ in 0..2 {
+            let err = lookup_cached(&blocks, &mut cache, &seal, 5).unwrap_err();
+            assert!(matches!(err, ApfsError::CorruptedData(_)), "{err:?}");
+        }
+        // Root and omap leaf verified; the tampered leaf never got in.
+        assert_eq!(cache.len(), 2);
     }
 }

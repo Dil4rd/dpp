@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Decode LZBITMAP, decmpfs types 13 and 14, with `apple-lzbitmap`, instead of
+  reporting `Unsupported`. Slack after a stream's end chunk is ignored; a
+  stored block opens with a byte whose low nibble is `0xf`. Type 14 is checked
+  against two real cryptexes; type 13's layout is provisional, no fixture holds
+  one
+
 ## [0.1.1] - 2026-12-04
 
 ### Fixed

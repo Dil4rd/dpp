@@ -92,6 +92,7 @@ Reaching them needs a third-party encoder such as `afsctool`, which in turn
 needs developer tools and a package manager; note that its output would be a
 second independent writer rather than Apple's own.
 
-**LZBITMAP, types 13 and 14, was not produced at all.** That is the measurement
+**LZBITMAP, types 13 and 14, was not produced at all** (the cryptex images
+cover type 14; see `apfs/tests/sealed.rs`). That is the measurement
 behind the capability gap recorded in `.claude/docs/TODO.md`: no shipped code
 path fails on ordinary input because of it.

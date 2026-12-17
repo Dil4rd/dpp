@@ -198,8 +198,6 @@ Container (NXSB)
   `set_verify_seal(false)` turns all of this off for damaged or tampered
   evidence, or raw resource forks: data read that way is **unverified**.
   Fletcher checksums, bounds and limits still apply
-- **No LZBITMAP** — decmpfs types 13 and 14, common on sealed system volumes
-  and cryptexes, fail with `CompressionError::Unsupported`
 
 ## License
 

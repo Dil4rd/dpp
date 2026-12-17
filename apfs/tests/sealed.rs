@@ -5,13 +5,12 @@
 //! `#[ignore]`d like `fixtures.rs`: the images are gitignored. Run with
 //! `cargo test -p apfs -- --ignored`.
 
-use apfs::{ApfsError, ApfsVolume, CompressionError, EntryKind};
+use apfs::{ApfsError, ApfsVolume, EntryKind};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
 
 /// decmpfs LZBITMAP: type 13 inline in the xattr, 14 in the resource fork.
-/// cmpfs does not decode it and reports it as unsupported.
 fn is_lzbitmap(compression_type: u32) -> bool {
     matches!(compression_type, 13 | 14)
 }
@@ -20,7 +19,8 @@ struct Tally {
     files: usize,
     dirs: usize,
     read: usize,
-    unsupported: usize,
+    /// Files stored as LZBITMAP, counted within `read`.
+    lzbitmap: usize,
     /// Files of more than one hashed chunk, also read through `open_file`
     /// and `read_file_to`.
     streamed: usize,
@@ -44,7 +44,7 @@ fn read_everything(vol: &mut ApfsVolume<BufReader<File>>) -> Tally {
         files: 0,
         dirs: 0,
         read: 0,
-        unsupported: 0,
+        lzbitmap: 0,
         streamed: 0,
     };
     for entry in &walk {
@@ -54,21 +54,16 @@ fn read_everything(vol: &mut ApfsVolume<BufReader<File>>) -> Tally {
             EntryKind::File => {
                 tally.files += 1;
                 let stat = vol.stat(&entry.path).unwrap();
-                let lzbitmap = stat
+                // Seal verification is on, so a resource-fork file is also
+                // checked against its data hashes, over the decompressed bytes.
+                // No file may come back as Unsupported.
+                let result = vol.read_file(&entry.path);
+                if stat
                     .compression
                     .as_ref()
-                    .is_some_and(|h| is_lzbitmap(h.compression_type));
-                let result = vol.read_file(&entry.path);
-                if lzbitmap {
-                    // Reported as unsupported, never read as empty or zeros.
-                    match result {
-                        Err(ApfsError::Compression(CompressionError::Unsupported(t))) => {
-                            assert!(is_lzbitmap(t), "{}: type {t}", entry.path)
-                        }
-                        other => panic!("{}: LZBITMAP read as {other:?}", entry.path),
-                    }
-                    tally.unsupported += 1;
-                    continue;
+                    .is_some_and(|h| is_lzbitmap(h.compression_type))
+                {
+                    tally.lzbitmap += 1;
                 }
                 let data = result.unwrap_or_else(|e| panic!("{}: {e}", entry.path));
                 assert_eq!(data.len() as u64, stat.size, "{}", entry.path);
@@ -99,8 +94,8 @@ fn read_everything(vol: &mut ApfsVolume<BufReader<File>>) -> Tally {
         }
     }
     eprintln!(
-        "{} files ({} read, {} also streamed, {} LZBITMAP), {} directories",
-        tally.files, tally.read, tally.streamed, tally.unsupported, tally.dirs
+        "{} files ({} read, {} also streamed, {} LZBITMAP, within the read), {} directories",
+        tally.files, tally.read, tally.streamed, tally.lzbitmap, tally.dirs
     );
     tally
 }
@@ -125,10 +120,10 @@ fn ios_cryptex_reads_every_file() {
             tally.files,
             tally.read,
             tally.streamed,
-            tally.unsupported,
+            tally.lzbitmap,
             tally.dirs
         ),
-        (884, 320, 1, 564, 163)
+        (884, 884, 1, 564, 163)
     );
     assert_plist(&mut vol, IOS_PLIST);
 }
@@ -144,10 +139,10 @@ fn macos_cryptex_reads_every_file() {
             tally.files,
             tally.read,
             tally.streamed,
-            tally.unsupported,
+            tally.lzbitmap,
             tally.dirs
         ),
-        (2326, 1028, 16, 1298, 546)
+        (2326, 2326, 16, 1298, 546)
     );
     assert_plist(&mut vol, MACOS_PLIST);
 }

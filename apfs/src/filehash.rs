@@ -43,11 +43,10 @@
 //! fork's data stream, and they hash the **decompressed** contents, each block
 //! zero-padded past the end (`verify_compressed_dstream_info_hash`:
 //! `apfs_compress_read(...)`, `memset(block + res, 0, ...)`). The cryptexes
-//! agree as far as they can: those records cover the uncompressed size
-//! rounded up to a block, and never match the raw resource fork bytes. But
-//! every such file on them is LZBITMAP, which `cmpfs` cannot decode, so the
-//! decompressed rule itself is apfsck's claim and not yet recomputed here.
-//! PROVISIONAL: confirm on an image with a zlib or LZFSE resource fork.
+//! agree: those records cover the uncompressed size rounded up to a block,
+//! and never match the raw resource fork bytes. Confirmed on real data: every
+//! LZBITMAP resource-fork file on both cryptexes (1,862 inodes) verifies
+//! against the hashes of its decompressed bytes.
 //!
 //! A file whose `com.apple.decmpfs` attribute holds its data inline has no
 //! records on the cryptexes; its bytes come from the catalog leaf, which the

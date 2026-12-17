@@ -236,10 +236,12 @@ mod large_tree {
     }
 
     fn list_counting(cat: &Catalog, dir: u64) -> (Vec<DirEntry>, u64) {
-        let tree = CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE);
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
         let mut reader = cat.disk.reader();
         stats::reset();
-        let entries = list_directory_in(&mut reader, &tree, dir).unwrap();
+        let entries = list_directory_in(&mut reader, tree, dir).unwrap();
         (entries, stats::node_reads())
     }
 

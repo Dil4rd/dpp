@@ -21,11 +21,15 @@
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
+use std::sync::Arc;
 
 use crate::error::{ApfsError, Result};
 use crate::integrity::Seal;
 use crate::object::{self, ObjectHeader};
 use crate::omap;
+
+mod cache;
+pub(crate) use cache::NodeCache;
 
 // B-tree node flags (`btn_flags`), Apple File System Reference 2020-06-22,
 // "B-Tree Node Constants".
@@ -204,10 +208,6 @@ pub struct TocEntry {
 
 /// A parsed APFS B-tree node with extracted key-value pairs.
 pub struct BTreeNode {
-    #[expect(
-        dead_code,
-        reason = "mirrors the on-disk layout; parsed and kept so the struct documents the format"
-    )]
     pub header: ObjectHeader,
     pub node_header: BTreeNodeHeader,
     pub toc: Vec<TocEntry>,
@@ -489,12 +489,19 @@ fn check_node_level(node: &BTreeNode) -> Result<()> {
 /// Read, parse and validate the child `child` of `parent`.
 fn read_child<R: Read + Seek>(
     reader: &mut R,
+    cache: &mut NodeCache,
     parent: &BTreeNode,
     child: &ChildRef<'_>,
     params: &BTreeParams,
-) -> Result<(u64, BTreeNode)> {
-    let child_block = resolve_child_oid(reader, child.oid, params.block_size, params.omap_root)?;
-    let child = read_node(reader, child_block, params, child.hash)?;
+) -> Result<(u64, Arc<BTreeNode>)> {
+    let child_block = resolve_child_oid(
+        reader,
+        cache,
+        child.oid,
+        params.block_size,
+        params.omap_root,
+    )?;
+    let child = read_node(reader, cache, child_block, params, child.hash)?;
     check_node_level(&child)?;
     if child.node_header.btn_level + 1 != parent.node_header.btn_level {
         return Err(ApfsError::InvalidBTree(format!(
@@ -551,26 +558,58 @@ fn count_node_hash() {
 /// this tree." The whole block must match before any of it is parsed. A
 /// sealed node without an expected hash is an internal error, never a reason
 /// to read it unverified.
+///
+/// Verified nodes are served from and added to `cache`; see [`cache`] for why
+/// a hit is checked exactly as a fresh read would be, and why a node read
+/// with seal verification off is never cached.
 fn read_node<R: Read + Seek>(
     reader: &mut R,
+    cache: &mut NodeCache,
     block: u64,
     params: &BTreeParams,
     expected_hash: Option<&[u8]>,
-) -> Result<BTreeNode> {
+) -> Result<Arc<BTreeNode>> {
     if let Some(seal) = params.seal {
         let expected = expected_hash.ok_or_else(|| {
             ApfsError::InvalidBTree(format!("no hash to verify sealed node at block {block}"))
         })?;
+        if let Some((node, digest)) = cache.get_hashed(block, seal.hash) {
+            seal.check_digest(block, digest, expected)?;
+            return Ok(node);
+        }
         let data = object::read_block(reader, block, params.block_size)?;
         count_node_read();
         if seal.verify {
             count_node_hash();
         }
-        seal.check_node(block, &data, expected)?;
-        return BTreeNode::parse(&data);
+        let digest = seal.verify_node(block, &data, expected)?;
+        let node = Arc::new(BTreeNode::parse(&data)?);
+        if let Some(digest) = digest {
+            cache.insert_hashed(block, seal.hash, digest, Arc::clone(&node));
+        }
+        return Ok(node);
     }
-    let (header, data) = object::read_object(reader, block, params.block_size)?;
-    count_node_read();
+    let node = match cache.get_checksummed(block) {
+        Some(node) => node,
+        None => {
+            let (header, data) = object::read_object(reader, block, params.block_size)?;
+            count_node_read();
+            check_subtype(&header, block, params)?;
+            let node = Arc::new(BTreeNode::parse(&data)?);
+            cache.insert_checksummed(block, Arc::clone(&node));
+            node
+        }
+    };
+    // Checked on every use, not only when read: the cache holds a node for
+    // its checksum alone, and one tree's node may be a stray pointer's
+    // target in another.
+    check_subtype(&node.header, block, params)?;
+    Ok(node)
+}
+
+/// With `params.subtype` set, require a physical B-tree node of that subtype;
+/// see [`read_node`].
+fn check_subtype(header: &ObjectHeader, block: u64, params: &BTreeParams) -> Result<()> {
     if let Some(subtype) = params.subtype {
         let ty = header.object_type();
         if !header.is_physical()
@@ -584,7 +623,7 @@ fn read_node<R: Read + Seek>(
             )));
         }
     }
-    BTreeNode::parse(&data)
+    Ok(())
 }
 
 /// Read and check a tree's root node, and settle the fixed key and value
@@ -592,11 +631,12 @@ fn read_node<R: Read + Seek>(
 /// them.
 fn read_root<'a, R: Read + Seek>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     mut params: BTreeParams<'a>,
-) -> Result<(BTreeNode, BTreeParams<'a>)> {
+) -> Result<(Arc<BTreeNode>, BTreeParams<'a>)> {
     let root_hash = params.seal.map(|seal| seal.root_hash.as_slice());
-    let node = read_node(reader, root_block, &params, root_hash)?;
+    let node = read_node(reader, cache, root_block, &params, root_hash)?;
     // Reference, "Sealed Volumes": on a sealed volume "The BTREE_HASHED and
     // BTREE_NOHEADER flags are set on the B-tree object that stores the
     // volume's file system." The root is already authenticated here, so a
@@ -628,12 +668,13 @@ fn read_root<'a, R: Read + Seek>(
 /// If `omap_root` is None, the OID is already a physical block number.
 fn resolve_child_oid<R: Read + Seek>(
     reader: &mut R,
+    cache: &mut NodeCache,
     child_oid: u64,
     block_size: u32,
     omap_root: Option<u64>,
 ) -> Result<u64> {
     match omap_root {
-        Some(omap) => omap::omap_lookup(reader, omap, block_size, child_oid),
+        Some(omap) => omap::omap_lookup_in(reader, cache, omap, block_size, child_oid),
         None => Ok(child_oid),
     }
 }
@@ -658,8 +699,13 @@ fn resolve_child_oid<R: Read + Seek>(
 /// `omap_root`: Some(block) for virtual B-trees (catalog), None for physical (OMAP).
 ///
 /// Returns the raw value bytes if found.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "crate-private; each argument is one property of the tree being read"
+)]
 pub fn btree_lookup<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     block_size: u32,
     fixed_key_size: u32,
@@ -678,8 +724,8 @@ where
         subtype: None,
         seal: None,
     };
-    let (node, params) = read_root(reader, root_block, params)?;
-    btree_lookup_node(reader, &node, &params, compare_fn)
+    let (node, params) = read_root(reader, cache, root_block, params)?;
+    btree_lookup_node(reader, cache, &node, &params, compare_fn)
 }
 
 /// Debug-only check that `compare_fn` agrees with the node's on-disk key order.
@@ -721,6 +767,7 @@ where
 
 fn btree_lookup_node<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     node: &BTreeNode,
     params: &BTreeParams,
     compare_fn: &F,
@@ -765,9 +812,9 @@ where
         };
 
         let child = node.child_ref(child_idx, params.seal)?;
-        let (_, child_node) = read_child(reader, node, &child, params)?;
+        let (_, child_node) = read_child(reader, cache, node, &child, params)?;
 
-        btree_lookup_node(reader, &child_node, params, compare_fn)
+        btree_lookup_node(reader, cache, &child_node, params, compare_fn)
     }
 }
 
@@ -780,8 +827,13 @@ where
 /// silently truncates the results.
 ///
 /// `omap_root`: Some(block) for virtual B-trees, None for physical.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "crate-private; each argument is one property of the tree being read"
+)]
 pub fn btree_scan<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     block_size: u32,
     fixed_key_size: u32,
@@ -800,13 +852,18 @@ where
         subtype: None,
         seal: None,
     };
-    scan_tree(reader, root_block, params, compare_fn)
+    scan_tree(reader, cache, root_block, params, compare_fn)
 }
 
 /// [`btree_scan`] over a physical tree whose every node must be a B-tree node
 /// object of `subtype`. Same comparator contract.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "crate-private; each argument is one property of the tree being read"
+)]
 pub fn btree_scan_physical<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     block_size: u32,
     fixed_key_size: u32,
@@ -825,7 +882,7 @@ where
         subtype: Some(subtype),
         seal: None,
     };
-    scan_tree(reader, root_block, params, compare_fn)
+    scan_tree(reader, cache, root_block, params, compare_fn)
 }
 
 /// Parameters for a sealed volume's catalog: variable-size keys and values,
@@ -846,6 +903,7 @@ fn sealed_params(block_size: u32, omap_root: u64, seal: &Seal) -> BTreeParams<'_
 /// verified by hash; see [`read_node`]. Same comparator contract.
 pub(crate) fn btree_lookup_sealed<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     block_size: u32,
     compare_fn: &F,
@@ -856,14 +914,15 @@ where
     F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
 {
     let params = sealed_params(block_size, omap_root, seal);
-    let (node, params) = read_root(reader, root_block, params)?;
-    btree_lookup_node(reader, &node, &params, compare_fn)
+    let (node, params) = read_root(reader, cache, root_block, params)?;
+    btree_lookup_node(reader, cache, &node, &params, compare_fn)
 }
 
 /// [`btree_scan`] over a sealed volume's catalog, every node visited
 /// verified by hash; see [`read_node`]. Same comparator contract.
 pub(crate) fn btree_scan_sealed<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     block_size: u32,
     compare_fn: &F,
@@ -875,6 +934,7 @@ where
 {
     scan_tree(
         reader,
+        cache,
         root_block,
         sealed_params(block_size, omap_root, seal),
         compare_fn,
@@ -883,6 +943,7 @@ where
 
 fn scan_tree<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     root_block: u64,
     params: BTreeParams,
     compare_fn: &F,
@@ -890,11 +951,12 @@ fn scan_tree<R: Read + Seek, F>(
 where
     F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
 {
-    let (node, params) = read_root(reader, root_block, params)?;
+    let (node, params) = read_root(reader, cache, root_block, params)?;
     let mut results = Vec::new();
     let mut visited = HashSet::from([root_block]);
     btree_scan_node(
         reader,
+        cache,
         &node,
         &params,
         compare_fn,
@@ -906,6 +968,7 @@ where
 
 fn btree_scan_node<R: Read + Seek, F>(
     reader: &mut R,
+    cache: &mut NodeCache,
     node: &BTreeNode,
     params: &BTreeParams,
     compare_fn: &F,
@@ -957,7 +1020,7 @@ where
                 return Ok(false);
             }
             let child = node.child_ref(i, params.seal)?;
-            let (child_block, child_node) = read_child(reader, node, &child, params)?;
+            let (child_block, child_node) = read_child(reader, cache, node, &child, params)?;
             // A valid tree reaches each node once. A node reached twice means
             // several pointers share a subtree, and a scan would collect its
             // records once per pointer: a small crafted tree could multiply a
@@ -968,7 +1031,15 @@ where
                 )));
             }
 
-            if !btree_scan_node(reader, &child_node, params, compare_fn, visited, results)? {
+            if !btree_scan_node(
+                reader,
+                cache,
+                &child_node,
+                params,
+                compare_fn,
+                visited,
+                results,
+            )? {
                 return Ok(false);
             }
         }

@@ -57,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   record instead of reading every node before it, so listing a directory
   costs O(log n + entries) rather than growing with its position in the
   catalog. Walking the iOS 16.5 app cryptex reads 66% fewer nodes.
+- Verified B-tree nodes are cached per volume, so a node is read, and on a
+  sealed volume hashed, once rather than on every visit. Bounded at 64 MiB
+  (`DEFAULT_NODE_CACHE_LIMIT`), changed with
+  `ApfsVolume::set_node_cache_limit`. Nodes read with seal verification off
+  are not cached. Walking the macOS 14.6 app cryptex is 35x faster.
 
 ## [0.5.0] - 2026-12-04
 

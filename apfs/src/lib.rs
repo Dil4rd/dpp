@@ -238,11 +238,12 @@ struct Sealed {
 /// vol.reader` can be passed in the same call.
 macro_rules! catalog_tree {
     ($vol:expr) => {
-        &catalog::CatalogTree {
+        &mut catalog::CatalogTree {
             root_block: $vol.catalog_root_block,
             omap_root: $vol.vol_omap_root_block,
             block_size: $vol.info.block_size,
             seal: $vol.sealed.as_ref().map(|sealed| &sealed.seal),
+            cache: &mut $vol.node_cache,
         }
     };
 }
@@ -263,6 +264,9 @@ pub struct ApfsVolume<R: Read + Seek> {
     /// Largest file [`Self::read_file`] will buffer in memory, and largest
     /// extended attribute any read loads; `None` is unbounded.
     max_in_memory: Option<u64>,
+    /// Verified catalog, object map and fext tree nodes, bounded by
+    /// [`Self::set_node_cache_limit`].
+    node_cache: btree::NodeCache,
 }
 
 /// The in-memory limit a volume starts with: the largest file
@@ -272,10 +276,21 @@ pub struct ApfsVolume<R: Read + Seek> {
 /// [`ApfsVolume::set_max_in_memory`].
 pub const DEFAULT_MAX_IN_MEMORY: u64 = 4 << 30; // 4 GiB
 
+/// The node cache bound a volume starts with; see
+/// [`ApfsVolume::set_node_cache_limit`]. About 14,000 4 KiB nodes: the
+/// catalog of a volume of some tens of thousands of files, or the busy part
+/// of a larger one.
+pub const DEFAULT_NODE_CACHE_LIMIT: u64 = 64 << 20; // 64 MiB
+
 /// Deepest directory nesting [`ApfsVolume::walk`] descends into. Real volumes
 /// are far shallower; the bound keeps a crafted chain of directories from
 /// recursing deep enough to overflow the stack.
 pub const MAX_WALK_DEPTH: usize = 1024;
+
+/// A node cache bound in bytes, saturated to what the platform can address.
+fn cache_limit(bytes: u64) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
 
 /// Check a data-stream xattr's declared size before any of it is read.
 ///
@@ -598,6 +613,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             info,
             max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
             verify_seal: true,
+            node_cache: btree::NodeCache::new(cache_limit(DEFAULT_NODE_CACHE_LIMIT)),
         })
     }
 
@@ -607,6 +623,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
         match self.sealed.as_ref() {
             Some(sealed) => extents::lookup_fext_extents(
                 &mut self.reader,
+                &mut self.node_cache,
                 sealed.fext_root,
                 self.info.block_size,
                 private_id,
@@ -620,6 +637,20 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// [`DEFAULT_MAX_IN_MEMORY`]; `None` removes the bound.
     pub fn set_max_in_memory(&mut self, max: Option<u64>) {
         self.max_in_memory = max;
+    }
+
+    /// Bound the memory the volume spends caching B-tree nodes, in bytes; 0
+    /// turns the cache off. A volume starts at [`DEFAULT_NODE_CACHE_LIMIT`].
+    /// Shrinking evicts at once.
+    ///
+    /// Catalog, object map and fext tree nodes are kept after they are read
+    /// and verified, so a node visited again (an index node on every lookup,
+    /// a leaf shared by neighbouring records) is neither read nor, on a
+    /// sealed volume, hashed again. Only verified nodes are kept: a node read
+    /// with [`Self::set_verify_seal`]`(false)` is not, so turning
+    /// verification back on never trusts a node that was not checked.
+    pub fn set_node_cache_limit(&mut self, bytes: u64) {
+        self.node_cache.set_limit(cache_limit(bytes));
     }
 
     /// Whether reads from a sealed volume are verified against its seal. On

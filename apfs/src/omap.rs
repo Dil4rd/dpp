@@ -1,7 +1,7 @@
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::io::{Cursor, Read, Seek};
 
-use crate::btree;
+use crate::btree::{self, NodeCache};
 use crate::error::{ApfsError, Result};
 use crate::object;
 
@@ -49,6 +49,23 @@ pub fn omap_lookup<R: Read + Seek>(
     block_size: u32,
     target_oid: u64,
 ) -> Result<u64> {
+    omap_lookup_in(
+        reader,
+        &mut NodeCache::disabled(),
+        omap_tree_root,
+        block_size,
+        target_oid,
+    )
+}
+
+/// [`omap_lookup`] reading nodes through `cache`.
+pub(crate) fn omap_lookup_in<R: Read + Seek>(
+    reader: &mut R,
+    cache: &mut NodeCache,
+    omap_tree_root: u64,
+    block_size: u32,
+    target_oid: u64,
+) -> Result<u64> {
     // For the OMAP lookup, we need to find the entry with matching OID.
     // OMAP keys are sorted by (oid, xid). We want the highest xid for our oid.
     //
@@ -78,6 +95,7 @@ pub fn omap_lookup<R: Read + Seek>(
     // OMAP B-trees are physical, so omap_root = None
     let result = btree::btree_lookup(
         reader,
+        cache,
         omap_tree_root,
         block_size,
         OMAP_KEY_SIZE,
@@ -94,6 +112,7 @@ pub fn omap_lookup<R: Read + Seek>(
     // same comparator as a range, so it needs no predicate of its own.
     let entries = btree::btree_scan(
         reader,
+        cache,
         omap_tree_root,
         block_size,
         OMAP_KEY_SIZE,

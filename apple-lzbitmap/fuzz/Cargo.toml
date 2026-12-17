@@ -1,0 +1,33 @@
+[package]
+name = "apple-lzbitmap-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+apple-lzbitmap = { path = ".." }
+libfuzzer-sys = "0.4"
+# The differential oracle. Fuzz-only: nothing outside this directory depends
+# on it, so it never reaches the workspace lockfile or `cargo audit`.
+zbitmap = "=0.1.0"
+
+# Its own workspace, so the parent workspace neither builds nor locks it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "differential"
+path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false

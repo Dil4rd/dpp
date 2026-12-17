@@ -12,6 +12,8 @@ dpp (pipeline library — orchestrates + re-exports all below)
 udif (DMG)   hfsplus (HFS+)   apfs (APFS)   xara (XAR/PKG)   pbzx (PBZX/CPIO)
                   ↓            ↓
                    cmpfs (decmpfs)
+
+apple-lzbitmap (LZBITMAP codec; no dependencies, nothing depends on it yet)
 ```
 
 ## Data Flow
@@ -41,6 +43,7 @@ DMG → decompress partition → mount HFS+ or APFS filesystem → find .pkg →
   `com.apple.ResourceFork` is user data on an uncompressed file, which Darwin
   models the same way in `decmpfs_hides_xattr`.
 
+- **apple-lzbitmap** — LZBITMAP decoder: one stream (`ZBM` + version, chunks, end chunk) in, bytes out. `no_std`, no dependencies, no `unsafe`, and stricter than every other reader: unused literals, distances, masks or selectors, and padding other than Apple's, are refused. Framing streams into files (decmpfs offset table, stored-block marker, slack after the end chunk, trimmed with `decode::stream_len`) is the caller's. Not yet wired into `cmpfs`. Its fixture test uses `apfs` as a path-only dev-dependency, which packaging strips, so `apfs → cmpfs → apple-lzbitmap` will not form a publish cycle.
 - **dpp** — Pipeline library. Chains udif→hfsplus/apfs→xara→pbzx. Provides `DmgPipeline` (with `open_filesystem()` / `open_filesystem_with_mode()`), `FilesystemHandle` (unified HFS+/APFS access), unified types (`FsType`, `FsFileStat`, `FsVolumeInfo`, `FsDirEntry`, `FsWalkEntry`, `FsEntryKind`), `find_packages()`, `extract_pkg_payload()`.
 - **dpp-tool** — CLI tool with subcommands for interactive exploration of each pipeline stage. The `fs` command auto-detects HFS+ or APFS; `hfs` and `apfs` commands target specific filesystems. Global `--in-memory` / `--temp-file` flags control extraction mode.
 - **xtask** — repository automation, not part of the pipeline. `publish = false`, and nothing depends on it. See [Development](DEVELOPMENT.md).

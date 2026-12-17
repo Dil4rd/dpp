@@ -94,6 +94,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-lzbitmap"
+version = "0.1.0-dev"
+dependencies = [
+ "apfs",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

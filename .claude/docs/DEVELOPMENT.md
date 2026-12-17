@@ -4,7 +4,7 @@
 
 ```bash
 cargo build --release              # Build all crates
-cargo build -p <crate>             # Build single crate (pbzx, udif, hfsplus, xara, apfs, cmpfs, dpp, dpp-tool)
+cargo build -p <crate>             # Build single crate (pbzx, udif, hfsplus, xara, apfs, cmpfs, apple-lzbitmap, dpp, dpp-tool)
 cargo test                         # Run all tests except the #[ignore]d fixture ones
 cargo test -p dpp                  # Run one crate's tests
 cargo test <test_name>             # Run a single test by name
@@ -27,7 +27,7 @@ python -c "import dpp; print(dir(dpp))"      # Quick smoke test
 
 Test fixtures live in `tests/` (large binary files: DMGs, raw partitions, PBZX payloads). The directory is gitignored, so the fixtures exist only on a maintainer's machine.
 
-Every test that needs one is marked `#[ignore]`, and they live in `<crate>/tests/` rather than beside the code: driving a real image is integration testing, and keeping them in a separate target means the compiler rejects one that reaches for a private item instead of letting it pin an implementation detail. The file is `fixtures.rs` in `apfs`, `hfsplus` and `udif`; `dpp` uses `integration.rs` and `cmpfs` uses `real_fixtures.rs`. That has two consequences worth knowing:
+Every test that needs one is marked `#[ignore]`, and they live in `<crate>/tests/` rather than beside the code: driving a real image is integration testing, and keeping them in a separate target means the compiler rejects one that reaches for a private item instead of letting it pin an implementation detail. The file is `fixtures.rs` in `apfs`, `hfsplus`, `udif` and `apple-lzbitmap`; `dpp` uses `integration.rs` and `cmpfs` uses `real_fixtures.rs`. That has two consequences worth knowing:
 
 - **`cargo test` does not run them, and neither does CI.** The only tests that exercise the parsers against real images run locally, on request, via `cargo test -p <crate> -- --ignored`. Run them before calling parser work finished; a green CI says nothing about whether an image still parses.
 - **They fail rather than skip when fixtures are absent.** They `.unwrap()` on `File::open`, so `--ignored` on a machine without `tests/` panics. Do not add `--include-ignored` to CI without changing that.

@@ -19,6 +19,7 @@
 //! timed. Prints the median, minimum and maximum wall time. Built with
 //! `RUSTFLAGS="--cfg apfs_stats"` it also prints the B-tree node blocks read
 //! and hashed per run (a separate target dir keeps the timing build clean).
+//!  overrides the node cache bound; 0 turns it off.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -31,7 +32,12 @@ type Volume = ApfsVolume<BufReader<File>>;
 
 fn open(image: &str) -> Volume {
     let file = File::open(image).unwrap_or_else(|e| panic!("open {image}: {e}"));
-    ApfsVolume::open(BufReader::new(file)).unwrap_or_else(|e| panic!("mount {image}: {e}"))
+    let mut vol =
+        ApfsVolume::open(BufReader::new(file)).unwrap_or_else(|e| panic!("mount {image}: {e}"));
+    if let Ok(bytes) = std::env::var("APFS_PERF_CACHE") {
+        vol.set_node_cache_limit(bytes.parse().expect("APFS_PERF_CACHE is a byte count"));
+    }
+    vol
 }
 
 fn kind(kind: EntryKind) -> &'static str {

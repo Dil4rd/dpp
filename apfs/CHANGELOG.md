@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`DEFAULT_NODE_CACHE_LIMIT`), changed with
   `ApfsVolume::set_node_cache_limit`. Nodes read with seal verification off
   are not cached. Walking the macOS 14.6 app cryptex is 35x faster.
+- Listing a directory, `stat` and reading a file fetch an inode and its
+  decmpfs or symlink attribute in one descent, with a cursor that carries on
+  into the next leaf when the attribute is stored there. With the cache off,
+  walking a cryptex reads 40% fewer nodes.
 
 ## [0.5.0] - 2026-12-04
 

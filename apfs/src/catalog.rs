@@ -366,6 +366,31 @@ pub(crate) struct CatalogTree<'a> {
     pub(crate) cache: &'a mut NodeCache,
 }
 
+impl<'a> CatalogTree<'a> {
+    /// A [`btree::RangeCursor`] over this catalog's `compare_fn` range,
+    /// whose least possible key `is_least` recognises.
+    fn cursor<R: Read + Seek, F>(
+        &mut self,
+        reader: &mut R,
+        compare_fn: &F,
+        is_least: &btree::KeyTest,
+    ) -> Result<btree::RangeCursor<'a>>
+    where
+        F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+    {
+        btree::catalog_cursor(
+            reader,
+            self.cache,
+            self.root_block,
+            self.block_size,
+            self.omap_root,
+            self.seal,
+            compare_fn,
+            Some(is_least),
+        )
+    }
+}
+
 impl CatalogTree<'_> {
     pub(crate) fn unsealed<'a>(
         root_block: u64,
@@ -469,6 +494,22 @@ pub(crate) fn list_directory_in<R: Read + Seek>(
     tree: &mut CatalogTree<'_>,
     parent_oid: u64,
 ) -> Result<Vec<DirEntry>> {
+    let records = list_directory_with_xattr_in(reader, tree, parent_oid, |_| None)?;
+    Ok(records.into_iter().map(|(entry, _)| entry).collect())
+}
+
+/// [`list_directory_in`], plus for each entry the xattr `xattr_for` names for
+/// its kind, if the entry has one.
+///
+/// An entry's inode and xattr records sort next to each other — `(oid,
+/// J_TYPE_INODE)` then `(oid, J_TYPE_XATTR, name)` — so both come from one
+/// cursor descent ([`lookup_inode_and_xattr_in`]) instead of two lookups.
+pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    parent_oid: u64,
+    xattr_for: impl Fn(EntryKind) -> Option<&'static str>,
+) -> Result<Vec<(DirEntry, Option<XattrValue>)>> {
     let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
     let entries = tree.scan(reader, &compare_fn)?;
 
@@ -490,23 +531,105 @@ pub(crate) fn list_directory_in<R: Read + Seek>(
             _ => EntryKind::File,
         };
 
-        // Look up the inode for size/timestamps
-        let (size, create_time, modify_time) = match lookup_inode_in(reader, tree, drec.file_id) {
-            Ok(inode) => (inode.size(), inode.create_time, inode.modify_time),
-            Err(_) => (0, 0, 0),
-        };
-
-        dir_entries.push(DirEntry {
-            name,
-            oid: drec.file_id,
-            kind,
-            size,
-            create_time,
-            modify_time,
+        let xattr_name = xattr_for(kind);
+        // The inode, for size and timestamps, and the xattr together. If that
+        // fails, fall back to the separate lookups, which keep their own
+        // error handling: a missing or damaged inode lists as zeros, while a
+        // failed xattr lookup fails the listing.
+        let (inode, xattr) =
+            match lookup_inode_and_xattr_in(reader, tree, drec.file_id, |_| xattr_name) {
+                Ok((inode, xattr)) => (Some(inode), xattr),
+                Err(_) => {
+                    let inode = lookup_inode_in(reader, tree, drec.file_id).ok();
+                    let xattr = match xattr_name {
+                        Some(name) => lookup_xattr_value_in(reader, tree, drec.file_id, name)?,
+                        None => None,
+                    };
+                    (inode, xattr)
+                }
+            };
+        let (size, create_time, modify_time) = inode.map_or((0, 0, 0), |inode| {
+            (inode.size(), inode.create_time, inode.modify_time)
         });
+
+        dir_entries.push((
+            DirEntry {
+                name,
+                oid: drec.file_id,
+                kind,
+                size,
+                create_time,
+                modify_time,
+            },
+            xattr,
+        ));
     }
 
     Ok(dir_entries)
+}
+
+/// Order a catalog key against the range of `oid`'s inode and xattr records:
+/// `(oid, J_TYPE_INODE)` through every `(oid, J_TYPE_XATTR, name)`.
+fn inode_and_xattrs(oid: u64) -> impl Fn(&[u8]) -> Result<std::cmp::Ordering> {
+    move |key| {
+        let (key_oid, key_type) = decode_catalog_key(key)?;
+        Ok(
+            match compare_catalog_keys(key_oid, key_type, oid, J_TYPE_INODE) {
+                std::cmp::Ordering::Less => std::cmp::Ordering::Less,
+                _ => match compare_catalog_keys(key_oid, key_type, oid, J_TYPE_XATTR) {
+                    std::cmp::Ordering::Greater => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                },
+            },
+        )
+    }
+}
+
+/// The inode `oid` and, from the same descent, the xattr `name_for` names for
+/// it, if any and present: what [`lookup_inode_in`] and
+/// [`lookup_xattr_value_in`] return, in one root-to-leaf descent instead of
+/// two.
+///
+/// The xattr may be in a later leaf than the inode; the cursor crosses leaf
+/// boundaries through the parent, so it is found either way.
+pub(crate) fn lookup_inode_and_xattr_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    oid: u64,
+    name_for: impl FnOnce(&InodeVal) -> Option<&'static str>,
+) -> Result<(InodeVal, Option<XattrValue>)> {
+    let compare_fn = inode_and_xattrs(oid);
+    // The inode key is the least key of the range: a leaf that starts with
+    // it needs no look at the leaf before.
+    let is_inode = move |key: &[u8]| Ok(decode_catalog_key(key)? == (oid, J_TYPE_INODE));
+    let mut cursor = tree.cursor(reader, &compare_fn, &is_inode)?;
+    let not_found = || ApfsError::FileNotFound(format!("inode OID {}", oid));
+    let (key, val) = cursor
+        .next(reader, tree.cache, &compare_fn)?
+        .ok_or_else(not_found)?;
+    if decode_catalog_key(&key)?.1 != J_TYPE_INODE {
+        return Err(not_found());
+    }
+    let inode = InodeVal::parse(&val)?;
+    let Some(name) = name_for(&inode) else {
+        return Ok((inode, None));
+    };
+    let mut wanted = Vec::with_capacity(name.len() + 1);
+    wanted.extend_from_slice(name.as_bytes());
+    wanted.push(0);
+    // Xattr records follow in name order, as `compare_xattr_key` orders them.
+    while let Some((key, val)) = cursor.next(reader, tree.cache, &compare_fn)? {
+        match key
+            .get(XATTR_KEY_NAME_OFFSET..)
+            .unwrap_or(&[])
+            .cmp(&wanted[..])
+        {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Equal => return Ok((inode, Some(parse_xattr_value(&val)?))),
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    Ok((inode, None))
 }
 
 /// Look up an inode record in the catalog B-tree.
@@ -624,6 +747,18 @@ pub enum XattrValue {
     DataStream { obj_id: u64, size: u64 },
 }
 
+impl XattrValue {
+    /// The value of an embedded attribute; a data stream is `Unsupported`.
+    pub(crate) fn into_embedded(self) -> Result<Vec<u8>> {
+        match self {
+            XattrValue::Embedded(data) => Ok(data),
+            XattrValue::DataStream { .. } => Err(ApfsError::Unsupported(
+                "xattr is stored as a data stream, not embedded in the record".into(),
+            )),
+        }
+    }
+}
+
 /// Look up an extended attribute value for an inode.
 ///
 /// Xattr catalog keys are `[obj_id_and_type u64][name_len u16][name\0]`, so
@@ -652,13 +787,9 @@ pub(crate) fn lookup_xattr_in<R: Read + Seek>(
     oid: u64,
     name: &str,
 ) -> Result<Option<Vec<u8>>> {
-    match lookup_xattr_value_in(reader, tree, oid, name)? {
-        Some(XattrValue::Embedded(data)) => Ok(Some(data)),
-        Some(XattrValue::DataStream { .. }) => Err(ApfsError::Unsupported(
-            "xattr is stored as a data stream, not embedded in the record".into(),
-        )),
-        None => Ok(None),
-    }
+    lookup_xattr_value_in(reader, tree, oid, name)?
+        .map(XattrValue::into_embedded)
+        .transpose()
 }
 
 /// Look up an extended attribute, reporting whether its value is embedded or
@@ -808,12 +939,41 @@ pub(crate) fn resolve_path_in<R: Read + Seek>(
     tree: &mut CatalogTree<'_>,
     path: &str,
 ) -> Result<(u64, InodeVal)> {
+    let oid = resolve_oid_in(reader, tree, path)?;
+    Ok((oid, lookup_inode_in(reader, tree, oid)?))
+}
+
+/// [`resolve_path_in`], plus the xattr `name_for` names for the inode, from
+/// the same descent; see [`lookup_inode_and_xattr_in`]. If that fails, the
+/// separate lookups run instead, with their own errors.
+pub(crate) fn resolve_path_with_xattr_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    path: &str,
+    name_for: impl Fn(&InodeVal) -> Option<&'static str>,
+) -> Result<(u64, InodeVal, Option<XattrValue>)> {
+    let oid = resolve_oid_in(reader, tree, path)?;
+    if let Ok((inode, xattr)) = lookup_inode_and_xattr_in(reader, tree, oid, &name_for) {
+        return Ok((oid, inode, xattr));
+    }
+    let inode = lookup_inode_in(reader, tree, oid)?;
+    let xattr = match name_for(&inode) {
+        Some(name) => lookup_xattr_value_in(reader, tree, oid, name)?,
+        None => None,
+    };
+    Ok((oid, inode, xattr))
+}
+
+/// The OID `path` names, following its directory records from the root.
+fn resolve_oid_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    path: &str,
+) -> Result<u64> {
     let path = path.trim_matches('/');
 
     if path.is_empty() {
-        // Root directory
-        let inode = lookup_inode_in(reader, tree, ROOT_DIR_RECORD)?;
-        return Ok((ROOT_DIR_RECORD, inode));
+        return Ok(ROOT_DIR_RECORD);
     }
 
     let components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -824,9 +984,7 @@ pub(crate) fn resolve_path_in<R: Read + Seek>(
         let drec = lookup_drec(reader, tree, current_parent, component)?;
 
         if i == components.len() - 1 {
-            // Final component — look up its inode
-            let inode = lookup_inode_in(reader, tree, drec.file_id)?;
-            return Ok((drec.file_id, inode));
+            return Ok(drec.file_id);
         }
 
         // Not the final component — it must be a directory

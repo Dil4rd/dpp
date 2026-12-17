@@ -287,6 +287,40 @@ pub const DEFAULT_NODE_CACHE_LIMIT: u64 = 64 << 20; // 64 MiB
 /// recursing deep enough to overflow the stack.
 pub const MAX_WALK_DEPTH: usize = 1024;
 
+/// The attribute that holds an entry's real size, for a listing to fetch
+/// with its inode: the decmpfs header of a file that may be compressed, the
+/// target of a symlink.
+fn size_xattr(kind: EntryKind) -> Option<&'static str> {
+    match kind {
+        EntryKind::File => Some(cmpfs::XATTR_NAME),
+        EntryKind::Symlink => Some(catalog::SYMLINK_XATTR_NAME),
+        EntryKind::Directory => None,
+    }
+}
+
+/// The attribute a read or `stat` of `inode` needs with it: a symlink's
+/// target, or the decmpfs header of anything else.
+fn inode_xattr(inode: &catalog::InodeVal) -> Option<&'static str> {
+    if inode.kind() == catalog::INODE_SYMLINK_TYPE {
+        Some(catalog::SYMLINK_XATTR_NAME)
+    } else {
+        Some(cmpfs::XATTR_NAME)
+    }
+}
+
+/// A symlink target from its `com.apple.fs.symlink` value, without the
+/// trailing NULs: APFS stores symlink targets in that attribute,
+/// NUL-terminated, not as file data. A value held in a data stream is `Unsupported`.
+fn symlink_target_of(value: Option<catalog::XattrValue>) -> Result<Option<Vec<u8>>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let mut target = value.into_embedded()?;
+    let end = target.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    target.truncate(end);
+    Ok(Some(target))
+}
+
 /// A node cache bound in bytes, saturated to what the platform can address.
 fn cache_limit(bytes: u64) -> usize {
     usize::try_from(bytes).unwrap_or(usize::MAX)
@@ -714,32 +748,48 @@ impl<R: Read + Seek> ApfsVolume<R> {
             oid
         };
 
-        let mut entries =
-            catalog::list_directory_in(&mut self.reader, catalog_tree!(self), parent)?;
-        self.resolve_entry_sizes(&mut entries)?;
-        Ok(entries)
+        self.list_resolved(parent)
+    }
+
+    /// The entries of directory `parent`, sizes resolved as `stat` reports
+    /// them; see [`Self::resolve_entry_sizes`].
+    fn list_resolved(&mut self, parent: u64) -> Result<Vec<DirEntry>> {
+        let records = catalog::list_directory_with_xattr_in(
+            &mut self.reader,
+            catalog_tree!(self),
+            parent,
+            size_xattr,
+        )?;
+        self.resolve_entry_sizes(records)
     }
 
     /// Make listed sizes agree with `stat`. A compressed file's inode records
     /// no size of its own — the real length is in the decmpfs header — and a
-    /// symlink inode reports 0 where `stat` reports the target length.
-    fn resolve_entry_sizes(&mut self, entries: &mut [DirEntry]) -> Result<()> {
-        for entry in entries.iter_mut() {
-            match entry.kind {
-                EntryKind::File => {
-                    if let Some(header) = self.compression(entry.oid)? {
+    /// symlink inode reports 0 where `stat` reports the target length. Each
+    /// entry comes with the attribute [`size_xattr`] names for its kind,
+    /// already looked up with its inode.
+    fn resolve_entry_sizes(
+        &mut self,
+        records: Vec<(DirEntry, Option<catalog::XattrValue>)>,
+    ) -> Result<Vec<DirEntry>> {
+        let mut entries = Vec::with_capacity(records.len());
+        for (mut entry, value) in records {
+            match (entry.kind, value) {
+                (EntryKind::File, value @ Some(_)) => {
+                    if let Some((_, header)) = self.compression_of(value)? {
                         entry.size = header.uncompressed_size;
                     }
                 }
-                EntryKind::Symlink => {
-                    if let Some(target) = self.symlink_target(entry.oid)? {
+                (EntryKind::Symlink, value @ Some(_)) => {
+                    if let Some(target) = symlink_target_of(value)? {
                         entry.size = target.len() as u64;
                     }
                 }
-                EntryKind::Directory => {}
+                _ => {}
             }
+            entries.push(entry);
         }
-        Ok(())
+        Ok(entries)
     }
 
     /// Read an entire file into memory.
@@ -756,27 +806,15 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// tail", so a short buffer is never returned as the file. Holes inside
     /// the size read as zeros.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
-        let (oid, inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
-        let mut buf = Vec::new();
-        self.read_inode(oid, &inode, &mut buf, self.max_in_memory, true)?;
-        Ok(buf)
-    }
-
-    /// Symlink targets on APFS are stored in a "com.apple.fs.symlink"
-    /// extended attribute (NUL-terminated), not as file data. Returns the
-    /// target bytes for symlink inodes, or None when no xattr is present.
-    fn symlink_target(&mut self, oid: u64) -> Result<Option<Vec<u8>>> {
-        let Some(xattr) = catalog::lookup_xattr_in(
+        let (oid, inode, xattr) = catalog::resolve_path_with_xattr_in(
             &mut self.reader,
             catalog_tree!(self),
-            oid,
-            catalog::SYMLINK_XATTR_NAME,
-        )?
-        else {
-            return Ok(None);
-        };
-        let end = xattr.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        Ok(Some(xattr[..end].to_vec()))
+            path,
+            inode_xattr,
+        )?;
+        let mut buf = Vec::new();
+        self.read_inode(oid, &inode, xattr, &mut buf, self.max_in_memory, true)?;
+        Ok(buf)
     }
 
     /// Read an extended attribute, or `None` when the inode has no attribute
@@ -824,14 +862,17 @@ impl<R: Read + Seek> ApfsVolume<R> {
     fn read_xattr(&mut self, oid: u64, name: &str) -> Result<Option<Xattr>> {
         let value =
             catalog::lookup_xattr_value_in(&mut self.reader, catalog_tree!(self), oid, name)?;
+        value.map(|value| self.load_xattr(value)).transpose()
+    }
 
+    /// An attribute's value, read from its data stream if it has one.
+    fn load_xattr(&mut self, value: catalog::XattrValue) -> Result<Xattr> {
         match value {
-            None => Ok(None),
-            Some(catalog::XattrValue::Embedded(data)) => Ok(Some(Xattr {
+            catalog::XattrValue::Embedded(data) => Ok(Xattr {
                 data,
                 source: XattrData::Record,
-            })),
-            Some(catalog::XattrValue::DataStream { obj_id, size }) => {
+            }),
+            catalog::XattrValue::DataStream { obj_id, size } => {
                 let extents = self.file_extents(obj_id)?;
                 let data = read_xattr_stream(
                     &mut self.reader,
@@ -840,10 +881,10 @@ impl<R: Read + Seek> ApfsVolume<R> {
                     size,
                     self.max_in_memory,
                 )?;
-                Ok(Some(Xattr {
+                Ok(Xattr {
                     data,
                     source: XattrData::Stream(obj_id),
-                }))
+                })
             }
         }
     }
@@ -884,9 +925,25 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// The raw `com.apple.decmpfs` attribute and its parsed header, so a read
     /// can size the file and decompress it from one attribute read.
     fn compression_attr(&mut self, oid: u64) -> Result<Option<(Xattr, CompressionHeader)>> {
-        let Some(attr) = self.read_xattr(oid, cmpfs::XATTR_NAME)? else {
+        let value = catalog::lookup_xattr_value_in(
+            &mut self.reader,
+            catalog_tree!(self),
+            oid,
+            cmpfs::XATTR_NAME,
+        )?;
+        self.compression_of(value)
+    }
+
+    /// [`Self::compression_attr`] from a `com.apple.decmpfs` value already
+    /// looked up.
+    fn compression_of(
+        &mut self,
+        value: Option<catalog::XattrValue>,
+    ) -> Result<Option<(Xattr, CompressionHeader)>> {
+        let Some(value) = value else {
             return Ok(None);
         };
+        let attr = self.load_xattr(value)?;
         let header = CompressionHeader::parse(&attr.data)?;
         Ok(Some((attr, header)))
     }
@@ -955,8 +1012,13 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// streamed and the shorter count is returned, so compare it with
     /// [`FileStat::size`] to detect the shortfall.
     pub fn read_file_to<W: Write>(&mut self, path: &str, writer: &mut W) -> Result<u64> {
-        let (oid, inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
-        self.read_inode(oid, &inode, writer, None, false)
+        let (oid, inode, xattr) = catalog::resolve_path_with_xattr_in(
+            &mut self.reader,
+            catalog_tree!(self),
+            path,
+            inode_xattr,
+        )?;
+        self.read_inode(oid, &inode, xattr, writer, None, false)
     }
 
     /// Write a resolved inode's contents to `writer`.
@@ -968,26 +1030,26 @@ impl<R: Read + Seek> ApfsVolume<R> {
     ///
     /// With `complete`, extents that end before the inode's size are
     /// [`ApfsError::CorruptedData`]; without it the short count is returned.
+    ///
+    /// `xattr` is the attribute [`inode_xattr`] names for the inode, already
+    /// looked up with it.
     fn read_inode<W: Write>(
         &mut self,
         oid: u64,
         inode: &catalog::InodeVal,
+        xattr: Option<catalog::XattrValue>,
         writer: &mut W,
         limit: Option<u64>,
         complete: bool,
     ) -> Result<u64> {
         let is_symlink = inode.kind() == catalog::INODE_SYMLINK_TYPE;
-        let compressed = if is_symlink {
-            None
+        let (compressed, target) = if is_symlink {
+            // Symlink inodes carry no extents; the target lives in an xattr.
+            // Images that store it as file data fall through to the extent
+            // read.
+            (None, symlink_target_of(xattr)?)
         } else {
-            self.compression_attr(oid)?
-        };
-        // Symlink inodes carry no extents; the target lives in an xattr.
-        // Images that store it as file data fall through to the extent read.
-        let target = if is_symlink {
-            self.symlink_target(oid)?
-        } else {
-            None
+            (self.compression_of(xattr)?, None)
         };
 
         let size = match (&compressed, &target) {
@@ -1113,17 +1175,21 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
     /// Get metadata for a file or directory
     pub fn stat(&mut self, path: &str) -> Result<FileStat> {
-        let (oid, inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
+        let (oid, inode, xattr) = catalog::resolve_path_with_xattr_in(
+            &mut self.reader,
+            catalog_tree!(self),
+            path,
+            inode_xattr,
+        )?;
 
         // Symlink inodes report size 0; use the xattr target length instead.
         let mut compression = None;
         let size = if inode.kind() == catalog::INODE_SYMLINK_TYPE {
-            self.symlink_target(oid)?
-                .map_or(inode.size(), |t| t.len() as u64)
+            symlink_target_of(xattr)?.map_or(inode.size(), |t| t.len() as u64)
         } else {
             // A compressed inode records no size of its own — the data fork is
             // empty and the real length is in the decmpfs header.
-            compression = self.compression(oid)?;
+            compression = self.compression_of(xattr)?.map(|(_, header)| header);
             compression.map_or_else(|| inode.size(), |h| h.uncompressed_size)
         };
 
@@ -1150,12 +1216,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// Fails with [`ApfsError::CorruptedData`] on a directory cycle, or nesting
     /// deeper than [`MAX_WALK_DEPTH`].
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>> {
-        walk_tree(catalog::ROOT_DIR_RECORD, |oid| {
-            let mut dir_entries =
-                catalog::list_directory_in(&mut self.reader, catalog_tree!(self), oid)?;
-            self.resolve_entry_sizes(&mut dir_entries)?;
-            Ok(dir_entries)
-        })
+        walk_tree(catalog::ROOT_DIR_RECORD, |oid| self.list_resolved(oid))
     }
 
     /// Check if a path exists

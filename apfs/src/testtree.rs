@@ -184,6 +184,19 @@ pub(crate) fn drec(parent: u64, name: &str, file_id: u64, dt: u16) -> Record {
     (key, val)
 }
 
+/// An embedded xattr record.
+pub(crate) fn xattr(oid: u64, name: &str, data: &[u8]) -> Record {
+    let mut key = cat_key(oid, J_TYPE_XATTR);
+    key.extend_from_slice(&(name.len() as u16 + 1).to_le_bytes());
+    key.extend_from_slice(name.as_bytes());
+    key.push(0);
+    let mut val = Vec::new();
+    val.extend_from_slice(&2u16.to_le_bytes()); // XATTR_DATA_EMBEDDED
+    val.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    val.extend_from_slice(data);
+    (key, val)
+}
+
 /// Sort catalog records into on-disk order: OID, then type, then the name
 /// (xattr names compared after their length field, as the crate does).
 pub(crate) fn sort_catalog(records: &mut [Record]) {

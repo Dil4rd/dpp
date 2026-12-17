@@ -951,100 +951,232 @@ fn scan_tree<R: Read + Seek, F>(
 where
     F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
 {
-    let (node, params) = read_root(reader, cache, root_block, params)?;
+    let mut cursor = RangeCursor::seek(reader, cache, root_block, params, compare_fn, None)?;
     let mut results = Vec::new();
-    let mut visited = HashSet::from([root_block]);
-    btree_scan_node(
-        reader,
-        cache,
-        &node,
-        &params,
-        compare_fn,
-        &mut visited,
-        &mut results,
-    )?;
+    while let Some(record) = cursor.next(reader, cache, compare_fn)? {
+        results.push(record);
+    }
     Ok(results)
 }
 
-fn btree_scan_node<R: Read + Seek, F>(
+/// A predicate on a key, for [`RangeCursor::seek`]'s `is_least`.
+pub(crate) type KeyTest = dyn Fn(&[u8]) -> Result<bool>;
+
+/// A cursor over the records a comparator orders `Equal`, in key order.
+///
+/// [`RangeCursor::seek`] makes one root-to-leaf descent, through the child
+/// of the last separator ordering `Less` at each level (a separator ordering
+/// `Equal` may have matching keys just before it, in the previous child), so
+/// no node left of the range is read. [`RangeCursor::next`] then walks
+/// forward. APFS leaves have no sibling pointers, so when a leaf runs out the
+/// cursor unwinds to the nearest ancestor with a child left, steps to that
+/// child and descends its leftmost path. A range that straddles a leaf
+/// boundary, or several, is read whole, never cut short at the end of the
+/// first leaf.
+///
+/// The comparator carries [`btree_lookup`]'s contract, read as a range:
+/// `Less` before it, `Equal` in it, `Greater` past it. The cursor stops at the
+/// first record ordering `Greater`, and does not descend into a child whose
+/// separator already orders `Greater`, so a range costs one descent plus the
+/// nodes holding it.
+pub(crate) struct RangeCursor<'a> {
+    params: BTreeParams<'a>,
+    /// The nodes from the root to the current leaf. In a leaf the index is
+    /// the next record to return; in an index node it is the child the path
+    /// continues through.
+    path: Vec<(Arc<BTreeNode>, usize)>,
+    /// Every node this cursor has entered; see [`RangeCursor::enter`].
+    visited: HashSet<u64>,
+    done: bool,
+}
+
+impl<'a> RangeCursor<'a> {
+    /// Descend from the root to the leaf that can hold the start of the
+    /// range.
+    ///
+    /// `is_least`, when given, recognises the least key the range can hold.
+    /// A separator that is that key starts a child holding the range's first
+    /// record, and everything before it orders `Less`, so the descent goes
+    /// straight there instead of through the previous child. Without it a
+    /// separator ordering `Equal` may have matching keys before it, and the
+    /// previous child has to be read.
+    fn seek<R: Read + Seek, F>(
+        reader: &mut R,
+        cache: &mut NodeCache,
+        root_block: u64,
+        params: BTreeParams<'a>,
+        compare_fn: &F,
+        is_least: Option<&KeyTest>,
+    ) -> Result<Self>
+    where
+        F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+    {
+        let (root, params) = read_root(reader, cache, root_block, params)?;
+        let mut cursor = RangeCursor {
+            params,
+            path: Vec::new(),
+            visited: HashSet::from([root_block]),
+            done: false,
+        };
+        let mut node = root;
+        loop {
+            #[cfg(debug_assertions)]
+            debug_assert_comparator_matches_node_order(&node, &cursor.params, compare_fn)?;
+            if node.node_header.is_leaf() {
+                cursor.path.push((node, 0));
+                return Ok(cursor);
+            }
+            let nkeys = node.node_header.btn_nkeys as usize;
+            let mut first = 0;
+            for i in 0..nkeys {
+                let key = node.key(i, cursor.params.fixed_key_size)?;
+                match compare_fn(key)? {
+                    std::cmp::Ordering::Less => first = i,
+                    _ => {
+                        if i > 0 && is_least.map_or(Ok(false), |is_least| is_least(key))? {
+                            first = i;
+                        }
+                        break;
+                    }
+                }
+            }
+            // No children, or the first is already past the range: nothing
+            // matches.
+            if nkeys == 0
+                || compare_fn(node.key(first, cursor.params.fixed_key_size)?)?
+                    == std::cmp::Ordering::Greater
+            {
+                cursor.done = true;
+                return Ok(cursor);
+            }
+            let child = cursor.enter(reader, cache, &node, first)?;
+            cursor.path.push((node, first));
+            node = child;
+        }
+    }
+
+    /// Read child `index` of `parent`.
+    ///
+    /// A valid tree reaches each node once. A node reached twice means
+    /// several pointers share a subtree, and a scan would collect its records
+    /// once per pointer: a small crafted tree could multiply a leaf into
+    /// gigabytes of results.
+    fn enter<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        cache: &mut NodeCache,
+        parent: &BTreeNode,
+        index: usize,
+    ) -> Result<Arc<BTreeNode>> {
+        let child = parent.child_ref(index, self.params.seal)?;
+        let (child_block, child_node) = read_child(reader, cache, parent, &child, &self.params)?;
+        if !self.visited.insert(child_block) {
+            return Err(ApfsError::InvalidBTree(format!(
+                "node at block {child_block} is reachable from more than one parent"
+            )));
+        }
+        Ok(child_node)
+    }
+
+    /// The next record in the range, or `None` once past it.
+    pub(crate) fn next<R: Read + Seek, F>(
+        &mut self,
+        reader: &mut R,
+        cache: &mut NodeCache,
+        compare_fn: &F,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>>
+    where
+        F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
+    {
+        while !self.done {
+            let Some((node, index)) = self.path.last_mut() else {
+                // Unwound past the root: the tree is exhausted.
+                self.done = true;
+                break;
+            };
+            let node = Arc::clone(node);
+            let nkeys = node.node_header.btn_nkeys as usize;
+            if node.node_header.is_leaf() {
+                if *index >= nkeys {
+                    self.path.pop();
+                    continue;
+                }
+                let i = *index;
+                *index += 1;
+                let key = node.key(i, self.params.fixed_key_size)?;
+                match compare_fn(key)? {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => {
+                        let val = node.value(i, self.params.fixed_val_size)?;
+                        return Ok(Some((key.to_vec(), val.to_vec())));
+                    }
+                    std::cmp::Ordering::Greater => self.done = true,
+                }
+                continue;
+            }
+            // An index node whose current child is finished: step to the
+            // next child, unless there is none or it lies past the range.
+            *index += 1;
+            let i = *index;
+            if i >= nkeys {
+                self.path.pop();
+                continue;
+            }
+            if compare_fn(node.key(i, self.params.fixed_key_size)?)? == std::cmp::Ordering::Greater
+            {
+                self.done = true;
+                continue;
+            }
+            // Descend the new child's leftmost path to a leaf.
+            let mut child = self.enter(reader, cache, &node, i)?;
+            loop {
+                #[cfg(debug_assertions)]
+                debug_assert_comparator_matches_node_order(&child, &self.params, compare_fn)?;
+                if child.node_header.is_leaf() || child.node_header.btn_nkeys == 0 {
+                    self.path.push((child, 0));
+                    break;
+                }
+                let grandchild = self.enter(reader, cache, &child, 0)?;
+                self.path.push((child, 0));
+                child = grandchild;
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A [`RangeCursor`] over a catalog, sealed or not: variable-size keys and
+/// values, child OIDs resolved through `omap_root`. `is_least` is as for
+/// [`RangeCursor::seek`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "crate-private; each argument is one property of the tree being read"
+)]
+pub(crate) fn catalog_cursor<'a, R: Read + Seek, F>(
     reader: &mut R,
     cache: &mut NodeCache,
-    node: &BTreeNode,
-    params: &BTreeParams,
+    root_block: u64,
+    block_size: u32,
+    omap_root: u64,
+    seal: Option<&'a Seal>,
     compare_fn: &F,
-    visited: &mut HashSet<u64>,
-    results: &mut Vec<(Vec<u8>, Vec<u8>)>,
-) -> Result<bool>
-// returns false if scanning should stop
+    is_least: Option<&KeyTest>,
+) -> Result<RangeCursor<'a>>
 where
     F: Fn(&[u8]) -> Result<std::cmp::Ordering>,
 {
-    if node.node_header.is_leaf() {
-        #[cfg(debug_assertions)]
-        debug_assert_comparator_matches_node_order(node, params, compare_fn)?;
-
-        for i in 0..node.node_header.btn_nkeys as usize {
-            let key = node.key(i, params.fixed_key_size)?;
-            match compare_fn(key)? {
-                std::cmp::Ordering::Equal => {
-                    let val = node.value(i, params.fixed_val_size)?;
-                    results.push((key.to_vec(), val.to_vec()));
-                }
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Greater => return Ok(false),
-            }
-        }
-        Ok(true)
-    } else {
-        #[cfg(debug_assertions)]
-        debug_assert_comparator_matches_node_order(node, params, compare_fn)?;
-
-        // Child `i` holds the keys from separator `i` up to separator `i + 1`
-        // (btn_nkeys is the child count). The range can start no earlier
-        // than the child of the last separator ordering `Less`: a separator
-        // ordering `Equal` may have matching keys just before it, in the
-        // previous child. Children before that one are skipped unread, so a
-        // scan costs one descent plus the range, not every node to its left.
-        let nkeys = node.node_header.btn_nkeys as usize;
-        let mut first = 0;
-        for i in 0..nkeys {
-            match compare_fn(node.key(i, params.fixed_key_size)?)? {
-                std::cmp::Ordering::Less => first = i,
-                _ => break,
-            }
-        }
-        for i in first..nkeys {
-            // A child whose smallest key is already past the range holds
-            // nothing in it, and neither does anything after it.
-            if compare_fn(node.key(i, params.fixed_key_size)?)? == std::cmp::Ordering::Greater {
-                return Ok(false);
-            }
-            let child = node.child_ref(i, params.seal)?;
-            let (child_block, child_node) = read_child(reader, cache, node, &child, params)?;
-            // A valid tree reaches each node once. A node reached twice means
-            // several pointers share a subtree, and a scan would collect its
-            // records once per pointer: a small crafted tree could multiply a
-            // leaf into gigabytes of results.
-            if !visited.insert(child_block) {
-                return Err(ApfsError::InvalidBTree(format!(
-                    "node at block {child_block} is reachable from more than one parent"
-                )));
-            }
-
-            if !btree_scan_node(
-                reader,
-                cache,
-                &child_node,
-                params,
-                compare_fn,
-                visited,
-                results,
-            )? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
+    let params = match seal {
+        Some(seal) => sealed_params(block_size, omap_root, seal),
+        None => BTreeParams {
+            block_size,
+            fixed_key_size: 0,
+            fixed_val_size: 0,
+            omap_root: Some(omap_root),
+            subtype: None,
+            seal: None,
+        },
+    };
+    RangeCursor::seek(reader, cache, root_block, params, compare_fn, is_least)
 }
 
 #[cfg(test)]

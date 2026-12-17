@@ -283,3 +283,162 @@ mod large_tree {
         assert_eq!(entries.len(), DIRS as usize);
     }
 }
+
+/// An inode and its xattrs are read in one descent, including when they sit
+/// in different leaves: APFS leaves have no sibling pointers, so reading "a
+/// bit further in this leaf" would silently miss the xattr.
+mod inode_and_xattr {
+    use super::*;
+    use crate::stats;
+    use crate::testtree::{self, Catalog, Record};
+
+    /// Records per leaf. Odd, so inode records (every other record) land at
+    /// every position within a leaf, the last one included.
+    const PER_NODE: usize = 31;
+    const LINKS: u64 = 400;
+
+    fn target(oid: u64) -> Vec<u8> {
+        format!("/target/{oid}\0").into_bytes()
+    }
+
+    /// The root and `LINKS` symlinks under it, each an inode followed by its
+    /// `com.apple.fs.symlink` record. Returns the catalog and the records in
+    /// on-disk order.
+    fn symlinks() -> (Catalog, Vec<Record>) {
+        let mut records = vec![testtree::inode(ROOT_DIR_RECORD, 1, INODE_DIR_TYPE)];
+        for i in 0..LINKS {
+            let oid = 16 + i;
+            records.push(testtree::drec(
+                ROOT_DIR_RECORD,
+                &format!("l{i:04}"),
+                oid,
+                DT_LNK,
+            ));
+            records.push(testtree::inode(oid, ROOT_DIR_RECORD, INODE_SYMLINK_TYPE));
+            records.push(testtree::xattr(oid, SYMLINK_XATTR_NAME, &target(oid)));
+        }
+        testtree::sort_catalog(&mut records);
+        (testtree::catalog(&records, PER_NODE), records)
+    }
+
+    /// An OID whose inode is the last record of its leaf, so its xattr is the
+    /// first record of the next one. `testtree` fills leaves `PER_NODE`
+    /// records at a time, in order.
+    fn straddling(records: &[Record]) -> u64 {
+        (0..records.len() - 1)
+            .find(|&i| {
+                i % PER_NODE == PER_NODE - 1
+                    && decode_catalog_key(&records[i].0).unwrap().1 == J_TYPE_INODE
+                    && decode_catalog_key(&records[i + 1].0).unwrap().1 == J_TYPE_XATTR
+            })
+            .map(|i| decode_catalog_key(&records[i].0).unwrap().0)
+            .expect("some inode ends a leaf")
+    }
+
+    #[test]
+    fn an_xattr_in_the_next_leaf_is_found() {
+        let (cat, records) = symlinks();
+        let oid = straddling(&records);
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
+        let mut reader = cat.disk.reader();
+        let (inode, xattr) =
+            lookup_inode_and_xattr_in(&mut reader, tree, oid, |_| Some(SYMLINK_XATTR_NAME))
+                .unwrap();
+        assert_eq!(inode.kind(), INODE_SYMLINK_TYPE);
+        assert_eq!(xattr, Some(XattrValue::Embedded(target(oid))));
+        // The xattr lookup on its own agrees.
+        let alone = lookup_xattr_value_in(&mut reader, tree, oid, SYMLINK_XATTR_NAME).unwrap();
+        assert_eq!(alone, xattr);
+    }
+
+    #[test]
+    fn every_listed_symlink_comes_with_its_target() {
+        let (cat, _) = symlinks();
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
+        let mut reader = cat.disk.reader();
+        let listed = list_directory_with_xattr_in(&mut reader, tree, ROOT_DIR_RECORD, |kind| {
+            (kind == EntryKind::Symlink).then_some(SYMLINK_XATTR_NAME)
+        })
+        .unwrap();
+        assert_eq!(listed.len(), LINKS as usize);
+        for (entry, xattr) in listed {
+            assert_eq!(entry.kind, EntryKind::Symlink);
+            assert_eq!(
+                xattr,
+                Some(XattrValue::Embedded(target(entry.oid))),
+                "{}",
+                entry.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_xattr_or_inode_is_reported_as_such() {
+        let (cat, _) = symlinks();
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
+        let mut reader = cat.disk.reader();
+        let (_, xattr) =
+            lookup_inode_and_xattr_in(&mut reader, tree, 16, |_| Some("com.apple.decmpfs"))
+                .unwrap();
+        assert_eq!(xattr, None);
+        let err = lookup_inode_and_xattr_in(&mut reader, tree, 16 + LINKS, |_| None).unwrap_err();
+        assert!(matches!(err, ApfsError::FileNotFound(_)), "{err:?}");
+    }
+
+    /// One descent reads fewer nodes than the inode and xattr lookups
+    /// separately.
+    #[test]
+    fn one_descent_reads_fewer_nodes_than_two_lookups() {
+        let (cat, records) = symlinks();
+        let oid = 16 + LINKS / 2;
+        assert_ne!(oid, straddling(&records));
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
+        let mut reader = cat.disk.reader();
+        stats::reset();
+        lookup_inode_and_xattr_in(&mut reader, tree, oid, |_| Some(SYMLINK_XATTR_NAME)).unwrap();
+        let combined = stats::node_reads();
+        stats::reset();
+        lookup_inode_in(&mut reader, tree, oid).unwrap();
+        lookup_xattr_value_in(&mut reader, tree, oid, SYMLINK_XATTR_NAME).unwrap();
+        let separate = stats::node_reads();
+        assert!(
+            combined < separate,
+            "combined {combined}, separate {separate}"
+        );
+    }
+
+    /// An inode that opens a leaf has that leaf's separator for its key. The
+    /// descent goes straight to it, as the inode lookup alone does, rather
+    /// than through the leaf before, where nothing can match.
+    #[test]
+    fn an_inode_opening_a_leaf_costs_no_extra_leaf() {
+        let (cat, records) = symlinks();
+        let oid = (PER_NODE..records.len())
+            .step_by(PER_NODE)
+            .map(|i| decode_catalog_key(&records[i].0).unwrap())
+            .find(|&(_, ty)| ty == J_TYPE_INODE)
+            .map(|(oid, _)| oid)
+            .expect("some leaf opens with an inode");
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
+        let mut reader = cat.disk.reader();
+        stats::reset();
+        lookup_inode_in(&mut reader, tree, oid).unwrap();
+        let alone = stats::node_reads();
+        stats::reset();
+        let (_, xattr) =
+            lookup_inode_and_xattr_in(&mut reader, tree, oid, |_| Some(SYMLINK_XATTR_NAME))
+                .unwrap();
+        assert_eq!(xattr, Some(XattrValue::Embedded(target(oid))));
+        assert_eq!(stats::node_reads(), alone);
+    }
+}

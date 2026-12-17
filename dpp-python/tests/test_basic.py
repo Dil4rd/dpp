@@ -438,3 +438,40 @@ def test_apfs_verify_seal(tmp_path):
             vol.list_directory("/")
     with dpp.ApfsVolume.open(str(path), verify_seal=False) as vol:
         assert vol.list_directory("/")
+
+
+CRYPTEX_DMG_FIXTURE = os.environ.get("DPP_TEST_CRYPTEX")
+
+
+@pytest.mark.skipif(
+    CRYPTEX_DMG_FIXTURE is None,
+    reason="DPP_TEST_CRYPTEX not set (path to cryptex-ios16.5-appos.dmg)",
+)
+def test_pipeline_reads_lzbitmap_file(tmp_path):
+    """An LZBITMAP (decmpfs type 14) file reads through the pipeline, sealed.
+
+    The raw cryptex is wrapped in a UDIF DMG, since the pipeline opens only
+    UDIF. The file is a signed fat Mach-O whose page hashes the apfs oracle
+    test checks, so the pinned digest is of verified bytes.
+    """
+    import hashlib
+
+    with open(CRYPTEX_DMG_FIXTURE, "rb") as f:
+        raw = f.read()
+    dmg_path = str(tmp_path / "cryptex.dmg")
+    builder = dpp.DmgBuilder()
+    builder.compression = "raw"
+    builder.add_partition("Apple_APFS", raw)
+    builder.build(dmg_path)
+
+    path = "/usr/libexec/com.apple.Safari.History"
+    with dpp.open(dmg_path) as dmg:
+        with dmg.filesystem() as fs:
+            assert fs.fs_type == "apfs"
+            assert fs.stat(path).compression_type == 14
+            data = fs.read_file(path)
+    assert len(data) == 137696
+    assert (
+        hashlib.sha256(data).hexdigest()
+        == "162dfe11e50ebf997e4aad69a193fde472faf4670206919b23907eb2e5a252a5"
+    )

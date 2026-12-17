@@ -169,52 +169,55 @@ One bad entry destroys the whole result.
 
 ## Performance
 
-`[verified]` by reading the code; not measured against a large volume — the
-only fixtures are a few hundred entries, too small to show the effect.
+**Done (Dec 2026):** separator-key pruning in B-tree scans, a bounded cache of
+verified nodes (`set_node_cache_limit`, 64 MiB default), and an inode plus its
+decmpfs/symlink xattr read in one cursor descent that crosses leaf boundaries.
+Measured with `apfs/examples/apfs_perf.rs` in release builds: median of 5 runs
+(3 for rootfs), fresh volume per run, node counts from a
+`--cfg apfs_stats` build. Each cell is ms / node reads (/ node hashes on sealed
+images). Golden output (full walk with sizes, SHA-256 of every file) was
+identical after every step on all four images.
 
-**`btree_scan`'s internal-node branch does not prune by separator key**
-(`apfs/src/btree.rs:572-589`). For each internal node it recurses into every
-child unconditionally, relying only on a leaf yielding `Greater` to unwind
-the whole recursion. `btree_lookup_node` does this correctly — it picks the
-one child whose separator key brackets the search key — but `btree_scan`
-does not, so a scan effectively performs a full in-order walk from the start
-of the tree up to the end of the matching range, rather than descending
-directly to it. Cost is closer to O(rank of first match + matches) than
-O(log n + matches).
+| image | workload | baseline | 1: pruning | 2: cache | 3: cursor |
+|---|---|---|---|---|---|
+| iOS 16.5 cryptex (sealed) | walk | 738 / 42,919 / 15,703 | 256 / 14,698 / 6,296 | 7.9 / 94 / 92 | 7.0 / 94 / 92 |
+| | list 20 dirs | 215 / 13,135 / 4,631 | 46 / 2,701 / 1,153 | 2.3 / 41 / 39 | 2.4 / 41 / 39 |
+| | stat 200 | 1,141 / 69,713 / 24,311 | 206 / 11,906 / 5,042 | 8.1 / 91 / 89 | 10.9 / 91 / 89 |
+| | read all | 5,539 / 354,510 / 122,236 | 1,049 / 60,175 / 24,800 | 43 / 101 / 92 | 47 / 101 / 92 |
+| macOS 14.6 cryptex (sealed) | walk | 4,172 / 248,859 / 86,783 | 699 / 40,344 / 17,278 | 19.6 / 233 / 229 | 17.6 / 233 / 229 |
+| | list 20 dirs | 1,230 / 43,085 / 14,581 | 40 / 2,324 / 994 | 2.8 / 66 / 62 | 2.8 / 66 / 62 |
+| | stat 200 | 7,115 / 289,475 / 97,823 | 263 / 14,813 / 6,269 | 15.9 / 226 / 222 | 15.6 / 226 / 222 |
+| | read all | 57,875 / 3,644,193 / 1,225,977 | 3,389 / 190,410 / 78,954 | 179 / 251 / 232 | 195 / 251 / 232 |
+| appfs.raw | walk | 63.7 / 7,601 | 15.3 / 1,833 | 1.2 / 44 | 1.5 / 44 |
+| | list 20 dirs | 24.6 / 3,002 | 6.0 / 700 | 0.7 / 28 | 0.8 / 28 |
+| | stat 200 | 179 / 21,470 | 35 / 4,058 | 2.9 / 44 | 3.6 / 44 |
+| | read all | 860 / 28,065 | 679 / 4,445 | 627 / 44 | 638 / 44 |
+| iOS 16.5 root fs, 141k files (unsealed) | walk | >900 s, timed out | 70.0 s / 8,303,198 | 4.41 s / 129,592 | 5.56 s\* / 113,936 |
+| | list 20 dirs | 62.5 s / 7,378,485 (1 run) | 34 / 3,653 | 7.0 / 336 | 11.6\* / 336 |
+| | stat 200 | 571 s / 68,065,814 (1 run) | 440 / 47,074 | 80 / 2,154 | 139\* / 2,154 |
+| | read all | >900 s, timed out | 443.5 s / 43,031,925 | 116.3 s / 1,407,867 | 172.6 s\* / 1,598,201 |
 
-This is not new: `catalog::list_directory` already calls `btree_scan` for a
-directory's own children, so `walk()` already pays this on every real
-volume, independent of anything in the decmpfs/xattr work above. A
-late-created directory (large `parent_oid`, sorting near the end of the
-catalog tree) would be the worst case. Invisible on the current fixtures —
-small enough that "scan the prefix" and "scan the whole tree" cost about the
-same — so this needs a synthetic large tree to demonstrate, not a fixture
-measurement.
+\* Taken while other jobs held two of the four cores; the node counts are
+unaffected. The fixture step-3 times are from a quiet run.
 
-Fixing it means giving `btree_scan_node`'s internal-node branch the same
-child-selection logic `btree_lookup_node` uses, then continuing to scan
-across the following children once inside the matching range instead of
-visiting every child from index 0. Do this before relying on `btree_scan` (or
-building a combined-lookup on top of it, see below) for anything performance
-sensitive on real-sized volumes.
+Step 3 is invisible with the cache on, since the catalog is already cached.
+With the cache off (`APFS_PERF_CACHE=0`) it isolates against step 1: walk
+reads 8,591 nodes instead of 14,698 on the iOS cryptex, 24,173 instead of
+40,344 on macOS, and 1,433 instead of 1,833 on appfs.raw.
 
-**Combining `lookup_inode` and the decmpfs/symlink xattr lookup into one
-descent is possible but not implemented.** Both already use the efficient
-`btree_lookup` (not the scan above), and their keys —
-`(oid, J_TYPE_INODE=3)` and `(oid, J_TYPE_XATTR=4)` — sort adjacently for the
-same oid, so one descent to `(oid, J_TYPE_INODE)` followed by a bounded
-forward read within the same leaf could return both instead of doing two
-independent root-to-leaf descents from `list_directory`/`resolve_entry_sizes`.
+The root fs `read all` row is cache-bound: its catalog is larger than the
+64 MiB default, so CLOCK churns, and steps 2 and 3 differ by eviction luck.
+With a 512 MiB cache, step 3 reads 34,904 nodes in 113.6 s, the rest being
+decompression. A synthetic 42,001-record catalog test (CI, counts not times)
+pins the pruning: listing the newest directory reads 213 nodes, against 4,548
+before.
 
-Not done because APFS b-tree leaves carry no forward/sibling pointer, so if
-an oid's xattr record falls just past a leaf boundary, "read a bit further
-in this leaf" silently misses it — exactly the silent-loss shape this
-codebase exists to avoid. Doing this correctly needs real cursor logic
-(unwind to the parent and descend into the next child when a leaf runs out),
-which nothing here has today, plus a synthetic test that deliberately
-straddles a leaf boundary. The two-lookup cost paid today is two efficient
-`O(log n)` descents, not a regression class with the scan issue above — worth
-fixing, not worth rushing.
+Left: `lookup_drec` still scans every record of a parent to find one name,
+because hashed drec keys need the name hash (normalised CRC-32C) to seek. That
+cost now dominates `stat` and path resolution in large directories. Index and
+leaf searches are linear in the keys of a node; binary search would cut
+comparisons further but was not needed to reach these numbers. Object map
+lookups were not memoised: with the node cache, their nodes are hits.
 
 ## Tests and infrastructure
 

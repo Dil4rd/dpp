@@ -1,0 +1,22 @@
+[package]
+name = "apple-lzbitmap"
+version = "0.1.0-dev"
+edition = "2024"
+description = "Strict, dependency-free decoder for Apple's LZBITMAP compression"
+license = "MIT"
+repository = "https://github.com/Dil4rd/dpp"
+keywords = ["lzbitmap", "apple", "decmpfs", "compression", "apfs"]
+categories = ["compression", "no-std", "parsing"]
+# The fuzz crate and the fixture-driven test stay out of the package. That
+# test needs `apfs`, a path-only dev-dependency that packaging strips, so
+# shipping it would hand consumers a test target that cannot build.
+exclude = ["fuzz/", "tests/fixtures.rs"]
+
+[lib]
+name = "apple_lzbitmap"
+
+# Path-only on purpose: cargo drops a dev-dependency without a version from
+# the packaged manifest, so it never reaches crates.io and cannot form a
+# publish cycle once `cmpfs`, and through it `apfs`, depends on this crate.
+[dev-dependencies]
+apfs = { path = "../apfs" }

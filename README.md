@@ -232,6 +232,7 @@ dpp-tool  (CLI binary)          dpp-python  (Python bindings)
     ├── hfsplus   HFS+ / HFSX filesystem parser
     ├── apfs      APFS filesystem parser
     ├── cmpfs     decmpfs transparent compression decoder
+    ├── apple-lzbitmap  LZBITMAP decoder (standalone for now)
     ├── xara      XAR archive & macOS PKG parser
     └── pbzx      PBZX streaming archive & CPIO parser
 ```
@@ -246,6 +247,7 @@ Each crate is published independently and can be used on its own:
 | [`pbzx`](pbzx/) | PBZX streaming archives — chunked XZ decompression, CPIO read/write |
 | [`apfs`](apfs/) | APFS containers and volumes — checksums, object maps, catalog B-trees, xattrs |
 | [`cmpfs`](cmpfs/) | decmpfs transparent compression — zlib, LZVN, LZFSE, stored blocks |
+| [`apple-lzbitmap`](apple-lzbitmap/) | Apple LZBITMAP decoder — strict, `no_std`, zero dependencies |
 | [`dpp`](dpp/) | Pipeline library chaining all of the above |
 | [`dpp-python`](dpp-python/) | Python bindings via PyO3 + maturin |
 

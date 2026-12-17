@@ -241,7 +241,7 @@ fn ios_tampered_lzbitmap_resource_fork() {
             }
         }
     }
-    assert_eq!(failed, [target.path.clone()]);
+    assert_eq!(failed, std::slice::from_ref(&target.path));
     eprintln!("{} files read, 1 failed", paths.len() - 1);
 
     vol.set_verify_seal(false);

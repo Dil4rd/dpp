@@ -16,6 +16,9 @@ pub mod omap;
 #[doc(hidden)]
 pub mod stats;
 pub mod superblock;
+// Multi-level B-tree and catalog builder for unit tests.
+#[cfg(test)]
+mod testtree;
 
 pub use error::{ApfsError, Result};
 

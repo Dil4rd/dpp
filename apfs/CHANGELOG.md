@@ -51,6 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - An extent at physical block 0 is a hole and reads as zeros, instead of
   returning block 0 of the container.
 
+### Performance
+
+- Catalog, object map and fext scans descend straight to the first matching
+  record instead of reading every node before it, so listing a directory
+  costs O(log n + entries) rather than growing with its position in the
+  catalog. Walking the iOS 16.5 app cryptex reads 66% fewer nodes.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

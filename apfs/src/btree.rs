@@ -933,11 +933,29 @@ where
         }
         Ok(true)
     } else {
-        // For non-leaf nodes, visit each child subtree
-        // The number of children is btn_nkeys (each key has an associated child pointer)
-        // Plus there may be one more child than keys (rightmost child).
-        // In APFS B-trees, btn_nkeys IS the number of children for internal nodes.
-        for i in 0..node.node_header.btn_nkeys as usize {
+        #[cfg(debug_assertions)]
+        debug_assert_comparator_matches_node_order(node, params, compare_fn)?;
+
+        // Child `i` holds the keys from separator `i` up to separator `i + 1`
+        // (btn_nkeys is the child count). The range can start no earlier
+        // than the child of the last separator ordering `Less`: a separator
+        // ordering `Equal` may have matching keys just before it, in the
+        // previous child. Children before that one are skipped unread, so a
+        // scan costs one descent plus the range, not every node to its left.
+        let nkeys = node.node_header.btn_nkeys as usize;
+        let mut first = 0;
+        for i in 0..nkeys {
+            match compare_fn(node.key(i, params.fixed_key_size)?)? {
+                std::cmp::Ordering::Less => first = i,
+                _ => break,
+            }
+        }
+        for i in first..nkeys {
+            // A child whose smallest key is already past the range holds
+            // nothing in it, and neither does anything after it.
+            if compare_fn(node.key(i, params.fixed_key_size)?)? == std::cmp::Ordering::Greater {
+                return Ok(false);
+            }
             let child = node.child_ref(i, params.seal)?;
             let (child_block, child_node) = read_child(reader, node, &child, params)?;
             // A valid tree reaches each node once. A node reached twice means

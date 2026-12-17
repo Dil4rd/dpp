@@ -194,3 +194,90 @@ fn test_file_extent_key_too_short_is_rejected() {
         Err(ApfsError::CorruptedData(_))
     ));
 }
+
+mod large_tree {
+    use super::*;
+    use crate::stats;
+    use crate::testtree::{self, Catalog, Record};
+
+    const DIRS: u64 = 1000;
+    const FILES_PER_DIR: u64 = 20;
+
+    /// Root plus `DIRS` directories of `FILES_PER_DIR` files each, created in
+    /// order, so the last directory's records sort near the end of the
+    /// catalog: 42,001 records.
+    fn large_catalog() -> (Catalog, u64, u64) {
+        let mut records: Vec<Record> = vec![testtree::inode(ROOT_DIR_RECORD, 1, INODE_DIR_TYPE)];
+        let mut next = 16;
+        let (mut first, mut last) = (0, 0);
+        for d in 0..DIRS {
+            let dir = next;
+            next += 1;
+            if d == 0 {
+                first = dir;
+            }
+            last = dir;
+            records.push(testtree::drec(
+                ROOT_DIR_RECORD,
+                &format!("d{d:04}"),
+                dir,
+                DT_DIR,
+            ));
+            records.push(testtree::inode(dir, ROOT_DIR_RECORD, INODE_DIR_TYPE));
+            for f in 0..FILES_PER_DIR {
+                let file = next;
+                next += 1;
+                records.push(testtree::drec(dir, &format!("f{f:02}"), file, DT_REG));
+                records.push(testtree::inode(file, dir, INODE_FILE_TYPE));
+            }
+        }
+        testtree::sort_catalog(&mut records);
+        (testtree::catalog(&records, 30), first, last)
+    }
+
+    fn list_counting(cat: &Catalog, dir: u64) -> (Vec<DirEntry>, u64) {
+        let tree = CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE);
+        let mut reader = cat.disk.reader();
+        stats::reset();
+        let entries = list_directory_in(&mut reader, &tree, dir).unwrap();
+        (entries, stats::node_reads())
+    }
+
+    /// Listing a directory costs a descent per record it reads, whatever the
+    /// directory's position in the catalog: the scan used to read every node
+    /// to the left of the range, so the newest directory cost the whole tree.
+    #[test]
+    fn listing_a_late_directory_reads_logarithmically_many_nodes() {
+        let (cat, first, last) = large_catalog();
+        let (first_entries, first_reads) = list_counting(&cat, first);
+        let (last_entries, last_reads) = list_counting(&cat, last);
+        assert_eq!(first_entries.len(), FILES_PER_DIR as usize);
+        assert_eq!(last_entries.len(), FILES_PER_DIR as usize);
+        assert!(last_entries.iter().all(|e| e.size > last));
+        eprintln!(
+            "{} catalog nodes; first directory {first_reads} reads, last {last_reads}",
+            cat.nodes
+        );
+        // One scan plus FILES_PER_DIR inode lookups, each a root-to-leaf
+        // descent of a 3-level catalog with a 2-level object map behind every
+        // child pointer: on the order of 150 reads, against thousands for a
+        // scan that walks the catalog from its start.
+        assert!(
+            last_reads <= 2 * first_reads,
+            "late directory: {last_reads} reads, first: {first_reads}"
+        );
+        assert!(
+            (last_reads as usize) < cat.nodes / 4,
+            "late directory: {last_reads} reads of a {}-node catalog",
+            cat.nodes
+        );
+    }
+
+    /// The root's records sort first; every directory must still be found.
+    #[test]
+    fn a_large_root_lists_every_directory() {
+        let (cat, _, _) = large_catalog();
+        let (entries, _) = list_counting(&cat, ROOT_DIR_RECORD);
+        assert_eq!(entries.len(), DIRS as usize);
+    }
+}

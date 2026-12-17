@@ -1,0 +1,53 @@
+name: Fuzz
+
+# Weekly fuzzing of apple-lzbitmap's decoder, five minutes per target. Not a
+# pull request check: a finding is a new input, not a regression the change
+# under review introduced, so it reports here rather than blocking a merge.
+#
+# apple-lzbitmap/fuzz is its own workspace, outside the root one, so no other
+# workflow builds it, and apple-lzbitmap's `exclude` keeps it out of the
+# published crate.
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # `decode` must never panic or overrun; `differential` checks every
+        # stream it accepts decodes as zbitmap decodes it.
+        target: [decode, differential]
+    defaults:
+      run:
+        working-directory: apple-lzbitmap/fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # libFuzzer's sanitizer flags need nightly. `rust-toolchain.toml` pins
+      # stable for the whole tree, so every cargo call below names `+nightly`.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: nightly
+      - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: apple-lzbitmap/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

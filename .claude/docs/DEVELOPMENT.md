@@ -67,6 +67,7 @@ extra test commands for it in [CLAUDE.md](../../CLAUDE.md).
 | `dependencies.yml` | `cargo machete`, wheel licence notices | PR on `main`/`dev` |
 | `immutability.yml` | refuses a change to an already-published version | PR on `main`/`dev` |
 | `release-readiness.yml` | stale dependencies and action pins, past cooldown | PR into `main`, weekly |
+| `fuzz.yml` | `apple-lzbitmap` fuzz targets, 5 min each; crash inputs as artifacts | weekly, manual; never blocks a PR |
 
 There is no tag step: **merging to `main` publishes.**
 

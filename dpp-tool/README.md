@@ -48,8 +48,8 @@ dpp-tool payload cat Kernel_Debug_Kit.dmg /KernelDebugKit.pkg com.apple.pkg.KDK 
 
 | Flag | Description |
 |------|-------------|
-| `--temp-file` | Extract partitions via temp file **(default)** — the partition stays on disk; 165–240 MB peak RSS measured on 243 MB to 1 GB images |
-| `--in-memory` | Buffer partitions in memory — faster for small DMGs; 0.8–0.9 GB peak RSS measured on two of them |
+| `--temp-file` | Extract partitions via temp file **(default)** — the partition stays on disk; 57–89 MB peak RSS measured on 243 MB to 1 GB images |
+| `--in-memory` | Buffer partitions in memory — faster for small DMGs; 0.7–0.8 GB peak RSS measured on two of them |
 | `--max-in-memory <SIZE\|none>` | Largest partition or file held in memory (default 4 GiB) |
 | `--max-payload <SIZE\|none>` | Largest payload decompressed in memory (default 2 GiB) |
 | `--no-verify-seal` | Skip sealed-APFS seal verification; output is **unverified** (damaged or tampered evidence, raw resource forks) |

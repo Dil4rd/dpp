@@ -24,7 +24,7 @@ DMG → decompress partition → mount HFS+ or APFS filesystem → find .pkg →
 
 - **Generic I/O:** All filesystem/archive types are generic over `R: Read + Seek` (works with files, memory cursors, network streams). No trait objects — fully monomorphized.
 - **Type erasure via macro:** `dpp/src/pipeline.rs` uses a `dispatch!` macro on `HfsHandle` to avoid `dyn` while supporting both `TempFile` and `InMemory` extraction modes.
-- **Extraction modes:** `ExtractMode::TempFile` (default, partition kept on disk; 165–240 MB peak RSS measured on 243 MB to 1 GB DMGs) vs `ExtractMode::InMemory` (fast, loads the partition into a `Vec<u8>`; 0.8–0.9 GB on two of them). All `open_*()` methods have `_with_mode()` variants. CLI exposes this via `--temp-file` / `--in-memory` global flags.
+- **Extraction modes:** `ExtractMode::TempFile` (default, partition kept on disk; 57–89 MB peak RSS measured on 243 MB to 1 GB DMGs) vs `ExtractMode::InMemory` (fast, loads the partition into a `Vec<u8>`; 0.7–0.8 GB on two of them). All `open_*()` methods have `_with_mode()` variants. CLI exposes this via `--temp-file` / `--in-memory` global flags.
 - **Error aggregation:** `dpp::DppError` uses `#[from]` to unify the error type of every sub-crate it chains, plus `io::Error`.
 - **Zero unsafe code** in hfsplus and apfs crates.
 

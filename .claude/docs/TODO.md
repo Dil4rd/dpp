@@ -219,10 +219,33 @@ leaf searches are linear in the keys of a node; binary search would cut
 comparisons further but was not needed to reach these numbers. Object map
 lookups were not memoised: with the node cache, their nodes are hits.
 
-**Open: temp-file mode memory.** It peaked at 165-240 MB RSS, measured
-2026-12-18 on 243 MB to 1 GB images (`fs tree`, `fs extract`, `pkg ls`), against
-0.8-0.9 GB with `--in-memory` and ~5 MB for header-only commands. Suspected
-source: parallel chunk-decode batching. Unverified; investigate and document.
+**Memory: batch size done; the rest open.** Investigated 2026-12-18 with a
+counting allocator (heaptrack/valgrind were not available):
+- Temp-file mode peaked at 165-255 MB. Almost all of it was udif's parallel
+  decode batching (`PARALLEL_BATCH_BYTES`, then 64 MiB): the streaming loop in
+  `decompress_partition_to_parallel` holds the batch being read, the batch
+  being decoded and its decoded output at once. Thread count barely mattered
+  (137-193 MB at 1 thread). The walk, plist and catalog were under 1 MB.
+  Decoder state was about 1 MB for zlib and about 16 MB for LZMA.
+- In-memory mode's floor is the decompressed partition, allocated once and
+  moved into the `Cursor` without a copy. The 170-210 MB on top was the same
+  batches.
+- **Done:** the batch is 16 MiB. Temp-file peaks dropped to 57-89 MB at the
+  same or better speed (`pkg ls` on the KDK: 241 MB / 6.0 s became 85 MB /
+  4.0 s), and in-memory to 743/836 MB. 4 MiB lost parallelism on the 4 MiB
+  LZMA blocks of googlechrome.dmg (14.7 s).
+
+**Further memory work (later):**
+1. Size batches by thread count, e.g. about two blocks per thread with a
+   floor. Expected 30-60 MB.
+2. Stop double-buffering. Drop each block's stored bytes once decoded, or
+   decode into reused per-thread buffers. A further ~20-30 MB (inferred).
+3. One block of up to `MAX_BLOCK_BYTES` (64 MiB) still overshoots the batch
+   cap, because the loop adds a block before checking.
+4. glibc arenas and thread stacks account for 30-45 MB of RSS over heap
+   (inferred, not measured).
+5. A build without `parallel` peaks at 7-23 MB but runs 1.5-3.5x slower. A
+   documented "low memory" option could be worth offering.
 
 ## Tests and infrastructure
 

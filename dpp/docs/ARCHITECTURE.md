@@ -73,8 +73,8 @@ Unified types bridge the two filesystem APIs:
 
 | Mode | How it works | Memory | Speed |
 |------|-------------|--------|-------|
-| `TempFile` | Streams decompressed partition to a temp file, then opens it | 165–240 MB peak RSS measured | Normal |
-| `InMemory` | Decompresses entire partition into a `Vec<u8>` | 0.8–0.9 GB peak RSS measured | Faster |
+| `TempFile` | Streams decompressed partition to a temp file, then opens it | 57–89 MB peak RSS measured | Normal |
+| `InMemory` | Decompresses entire partition into a `Vec<u8>` | 0.7–0.8 GB peak RSS measured | Faster |
 
 TempFile is the default and recommended for production use. InMemory is useful for small DMGs (< 500 MB) or when you know the partition is small.
 

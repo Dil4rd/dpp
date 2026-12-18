@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The parallel decoder batches 16 MiB of stored data, not 64 MiB, cutting
+  peak memory by a third to a half at the same speed
 - **Breaking:** `KolyHeader::reserved` is `[u8; 120]`, not `[u8; 64]`. Struct
   literals must change. New `KOLY_RESERVED_SIZE` and `koly_offset` document
   the layout.

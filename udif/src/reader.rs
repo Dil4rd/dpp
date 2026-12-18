@@ -944,8 +944,12 @@ struct ReadBlock {
 ///
 /// Reading every run before decoding held the whole compressed partition in
 /// memory next to the output buffer; batching bounds that to about this much.
+/// The streaming path holds up to three batches at once (the one being read,
+/// the one being decoded and its output), so this sets most of its peak.
+/// 16 MiB measured the same speed as 64 MiB on the fixtures at a third to a
+/// half of the memory; 4 MiB lost parallelism on 4 MiB LZMA blocks.
 #[cfg(feature = "parallel")]
-const PARALLEL_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+const PARALLEL_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Decode a batch of blocks in parallel, each into its own output slice.
 #[cfg(feature = "parallel")]

@@ -44,8 +44,8 @@ hint: drop --in-memory to stream the payload, or pass --max-payload 4GiB (or --m
 ```
 
 Without `--in-memory`, a Kernel Debug Kit's 4 GiB payload streams through a
-temp file in about 250 MB of memory (`pkg ls` on a 1 GB KDK DMG peaked at
-241 MB RSS, measured 2026-12-18). Streaming output is bounded at 64 GiB.
+temp file in under 100 MB of memory (`pkg ls` on a 1 GB KDK DMG peaked at
+85 MB RSS, measured 2026-12-18). Streaming output is bounded at 64 GiB.
 
 ### Overview Commands
 

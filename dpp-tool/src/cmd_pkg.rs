@@ -156,10 +156,10 @@ fn info(
                 String::new()
             };
 
-            println!("  {d}{connector}{r} {name}{payload_info}");
+            outln!("  {d}{connector}{r} {name}{payload_info}");
         }
     }
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -203,10 +203,10 @@ fn ls(
             xara::XarFileType::Symlink => cn,
             xara::XarFileType::File => "",
         };
-        println!("  {type_color}{:<50}{r} {:>12}", file.path, size_str);
+        outln!("  {type_color}{:<50}{r} {:>12}", file.path, size_str);
     }
 
-    println!();
+    outln!();
     let file_count = sorted
         .iter()
         .filter(|f| f.file_type == xara::XarFileType::File)
@@ -215,11 +215,12 @@ fn ls(
         .iter()
         .filter(|f| f.file_type == xara::XarFileType::Directory)
         .count();
-    println!(
+    outln!(
         "  {d}{} file(s), {} directory(ies){r}",
-        file_count, dir_count
+        file_count,
+        dir_count
     );
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -273,9 +274,9 @@ fn find(
 
     let (d, r) = (dim(), reset());
     let (bl, cn, w) = (blue(), cyan(), white());
-    println!();
+    outln!();
     if matches.is_empty() {
-        println!("  {d}No matches found{r}");
+        outln!("  {d}No matches found{r}");
     } else {
         for file in &matches {
             let type_color = match file.file_type {
@@ -292,12 +293,12 @@ fn find(
                 Some(data) => format!("  {d}{}{r}", format_size(data.size)),
                 None => String::new(),
             };
-            println!("  {d}{icon}{r} {type_color}{}{r}{size_str}", file.path,);
+            outln!("  {d}{icon}{r} {type_color}{}{r}{size_str}", file.path,);
         }
-        println!();
-        println!("  {d}{} match(es){r}", matches.len());
+        outln!();
+        outln!("  {d}{} match(es){r}", matches.len());
     }
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -357,7 +358,7 @@ fn extract(
     }
 
     let (d, r) = (dim(), reset());
-    println!();
+    outln!();
     section("Extraction Summary");
     kv("Output", &output.display().to_string());
     kv("Directories", &format_commas(stats.dirs));
@@ -373,7 +374,7 @@ fn extract(
             format_commas(stats.bytes)
         ),
     );
-    println!();
+    outln!();
 
     Ok(())
 }

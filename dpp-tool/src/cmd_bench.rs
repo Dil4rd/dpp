@@ -213,9 +213,9 @@ pub(crate) fn run(
                 stages.push((payload_label, t));
             }
             let total: Duration = stages.iter().map(|(_, t)| *t).sum();
-            println!();
-            println!("  {d}Stage{r}                        {d}Time{r}          {d}%{r}");
-            println!("  {d}{}{r}", "-".repeat(50));
+            outln!();
+            outln!("  {d}Stage{r}                        {d}Time{r}          {d}%{r}");
+            outln!("  {d}{}{r}", "-".repeat(50));
 
             let bar_total = 40;
             for (name, time) in &stages {
@@ -229,25 +229,25 @@ pub(crate) fn run(
                 } else {
                     g
                 };
-                println!(
+                outln!(
                     "  {:<25} {:>10}  {color}{:>5.1}%{r}  {color}{bar}{r}",
                     name,
                     format_duration(*time),
                     pct,
                 );
             }
-            println!("  {d}{}{r}", "-".repeat(50));
-            println!("  {b}{:<25}{r} {:>10}", "Total", format_duration(total),);
-            println!();
+            outln!("  {d}{}{r}", "-".repeat(50));
+            outln!("  {b}{:<25}{r} {:>10}", "Total", format_duration(total),);
+            outln!();
         }
         Err(dpp::DppError::NoFilesystemPartition) => {
-            println!("  {y}No HFS+ or APFS partition found. Skipping filesystem stages.{r}");
+            outln!("  {y}No HFS+ or APFS partition found. Skipping filesystem stages.{r}");
 
             section("Pipeline Summary");
-            println!();
+            outln!();
             kv("DMG open", &format_duration(dmg_time));
-            println!("  {d}(Filesystem stages skipped — no compatible partition){r}");
-            println!();
+            outln!("  {d}(Filesystem stages skipped — no compatible partition){r}");
+            outln!();
         }
         Err(e) => return Err(e.into()),
     }

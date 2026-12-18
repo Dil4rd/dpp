@@ -41,7 +41,7 @@ fn info(dmg_path: &Path, mode: dpp::ExtractMode) -> Result<(), Box<dyn std::erro
     kv_highlight("Files", &format_commas(vi.num_files));
     kv_highlight("Directories", &format_commas(vi.num_directories));
     kv("Symlinks", &format_commas(vi.num_symlinks));
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -64,9 +64,9 @@ fn ls(
 
     let (d, r) = (dim(), reset());
     header(&format!("{dmg_str}:{path}"));
-    println!();
-    println!("  {d}{:<5} {:>12}  Name{r}", "Kind", "Size");
-    println!("  {d}{}{r}", "-".repeat(56));
+    outln!();
+    outln!("  {d}{:<5} {:>12}  Name{r}", "Kind", "Size");
+    outln!("  {d}{}{r}", "-".repeat(56));
 
     for entry in &entries {
         let color = apfs_kind_color(entry.kind);
@@ -77,13 +77,14 @@ fn ls(
             "-".to_string()
         };
 
-        println!(
+        outln!(
             "  {d}{icon}{r}   {:>12}  {color}{}{r}",
-            size_str, entry.name
+            size_str,
+            entry.name
         );
     }
 
-    println!();
+    outln!();
     let file_count = entries
         .iter()
         .filter(|e| e.kind == apfs::EntryKind::File)
@@ -92,11 +93,12 @@ fn ls(
         .iter()
         .filter(|e| e.kind == apfs::EntryKind::Directory)
         .count();
-    println!(
+    outln!(
         "  {d}{} file(s), {} directory(ies){r}",
-        file_count, dir_count
+        file_count,
+        dir_count
     );
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -114,10 +116,10 @@ fn tree(
     let mut apfs = open_apfs(&mut pipeline, mode)?;
 
     header(&format!("Tree: {dmg_str}:{base_path}"));
-    println!();
+    outln!();
 
     print_tree(&mut apfs, base_path, "", 0, max_depth)?;
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -132,7 +134,7 @@ fn print_tree(
     let (d, r, b) = (dim(), reset(), bold());
 
     if depth > max_depth {
-        println!("  {prefix}{d}{TEE} ...{r}");
+        outln!("  {prefix}{d}{TEE} ...{r}");
         return Ok(());
     }
 
@@ -159,7 +161,7 @@ fn print_tree(
             String::new()
         };
 
-        println!(
+        outln!(
             "  {prefix}{d}{connector}{r} {color}{b}{}{r}{size_str}",
             entry.name
         );
@@ -232,7 +234,7 @@ fn stat(
         "Modified",
         &format!("{} {d}(APFS nanosecond timestamp){r}", stat.modify_time),
     );
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -253,7 +255,7 @@ fn extract_cmd(
     let mut fs = dpp::FilesystemHandle::Apfs(Box::new(apfs));
 
     let stats = extract::extract_filesystem(&mut fs, base_path, output, force)?;
-    extract::print_extract_summary(&stats, output);
+    extract::print_extract_summary(&stats, output)?;
 
     Ok(())
 }
@@ -305,9 +307,9 @@ fn find(
         .collect();
 
     let (d, r) = (dim(), reset());
-    println!();
+    outln!();
     if matches.is_empty() {
-        println!("  {d}No matches found{r}");
+        outln!("  {d}No matches found{r}");
     } else {
         for entry in &matches {
             let color = apfs_kind_color(entry.entry.kind);
@@ -316,16 +318,16 @@ fn find(
             } else {
                 String::new()
             };
-            println!(
+            outln!(
                 "  {d}{}{r} {color}{}{r}{size_str}",
                 apfs_kind_icon(entry.entry.kind),
                 entry.path,
             );
         }
-        println!();
-        println!("  {d}{} match(es){r}", matches.len());
+        outln!();
+        outln!("  {d}{} match(es){r}", matches.len());
     }
-    println!();
+    outln!();
 
     Ok(())
 }

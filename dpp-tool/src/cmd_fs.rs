@@ -69,7 +69,7 @@ fn info(dmg_path: &Path, mode: dpp::ExtractMode) -> Result<(), Box<dyn std::erro
     if let Some(symlinks) = vi.symlink_count {
         kv("Symlinks", &format_commas(symlinks));
     }
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -92,9 +92,9 @@ fn ls(
 
     let (d, r) = (dim(), reset());
     header(&format!("{dmg_str}:{path}"));
-    println!();
-    println!("  {d}{:<5} {:>12}  Name{r}", "Kind", "Size");
-    println!("  {d}{}{r}", "-".repeat(56));
+    outln!();
+    outln!("  {d}{:<5} {:>12}  Name{r}", "Kind", "Size");
+    outln!("  {d}{}{r}", "-".repeat(56));
 
     for entry in &entries {
         let color = fs_kind_color(entry.kind);
@@ -105,13 +105,14 @@ fn ls(
             "-".to_string()
         };
 
-        println!(
+        outln!(
             "  {d}{icon}{r}   {:>12}  {color}{}{r}",
-            size_str, entry.name
+            size_str,
+            entry.name
         );
     }
 
-    println!();
+    outln!();
     let file_count = entries
         .iter()
         .filter(|e| e.kind == dpp::FsEntryKind::File)
@@ -120,11 +121,12 @@ fn ls(
         .iter()
         .filter(|e| e.kind == dpp::FsEntryKind::Directory)
         .count();
-    println!(
+    outln!(
         "  {d}{} file(s), {} directory(ies){r}",
-        file_count, dir_count
+        file_count,
+        dir_count
     );
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -142,10 +144,10 @@ fn tree(
     let mut fs = open_filesystem(&mut pipeline, mode)?;
 
     header(&format!("Tree: {dmg_str}:{base_path}"));
-    println!();
+    outln!();
 
     print_tree(&mut fs, base_path, "", 0, max_depth)?;
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -160,7 +162,7 @@ fn print_tree(
     let (d, r, b) = (dim(), reset(), bold());
 
     if depth > max_depth {
-        println!("  {prefix}{d}{TEE} ...{r}");
+        outln!("  {prefix}{d}{TEE} ...{r}");
         return Ok(());
     }
 
@@ -187,7 +189,7 @@ fn print_tree(
             String::new()
         };
 
-        println!(
+        outln!(
             "  {prefix}{d}{connector}{r} {color}{b}{}{r}{size_str}",
             entry.name
         );
@@ -242,8 +244,8 @@ fn xattr(
         let attrs = fs.list_xattrs(path)?;
         header(&format!("xattrs: {path}"));
         if attrs.is_empty() {
-            println!();
-            println!("  {}no extended attributes{}", dim(), reset());
+            outln!();
+            outln!("  {}no extended attributes{}", dim(), reset());
         } else {
             let (d, r) = (dim(), reset());
             section("Attributes");
@@ -260,7 +262,7 @@ fn xattr(
                 kv(&attr.name, &format!("{}{note}", format_size(size as u64)));
             }
         }
-        println!();
+        outln!();
         return Ok(());
     };
 
@@ -327,7 +329,7 @@ fn stat(
         "Modified",
         &format!("{} {d}({time_label}){r}", stat.modify_time),
     );
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -373,9 +375,9 @@ fn find(
         .collect();
 
     let (d, r) = (dim(), reset());
-    println!();
+    outln!();
     if matches.is_empty() {
-        println!("  {d}No matches found{r}");
+        outln!("  {d}No matches found{r}");
     } else {
         for entry in &matches {
             let color = fs_kind_color(entry.entry.kind);
@@ -384,16 +386,16 @@ fn find(
             } else {
                 String::new()
             };
-            println!(
+            outln!(
                 "  {d}{}{r} {color}{}{r}{size_str}",
                 fs_kind_icon(entry.entry.kind),
                 entry.path,
             );
         }
-        println!();
-        println!("  {d}{} match(es){r}", matches.len());
+        outln!();
+        outln!("  {d}{} match(es){r}", matches.len());
     }
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -413,7 +415,7 @@ fn extract_cmd(
     let mut fs = open_filesystem(&mut pipeline, mode)?;
 
     let stats = extract::extract_filesystem(&mut fs, base_path, output, force)?;
-    extract::print_extract_summary(&stats, output);
+    extract::print_extract_summary(&stats, output)?;
 
     Ok(())
 }

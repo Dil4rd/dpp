@@ -63,12 +63,15 @@ pub(crate) fn run(
 
     // Partition table
     let (d, r, g) = (dim(), reset(), green());
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  {d}{:>4}  {:>12}  {:>12}  {:>7}  Name{r}",
-        "ID", "Sectors", "Size", "Ratio"
+        "ID",
+        "Sectors",
+        "Size",
+        "Ratio"
     );
-    println!("  {d}{}{r}", "-".repeat(58));
+    outln!("  {d}{}{r}", "-".repeat(58));
     for p in &partitions {
         let ratio = if p.size > 0 {
             format!(
@@ -83,7 +86,7 @@ pub(crate) fn run(
         } else {
             ""
         };
-        println!(
+        outln!(
             "  {:>4}  {:>12}  {:>12}  {:>7}  {name_color}{}{r}",
             p.id,
             p.sectors,
@@ -149,11 +152,11 @@ pub(crate) fn run(
             let b = bold();
             section("Packages");
             if pkg_files.is_empty() {
-                println!("  {d}No .pkg files found{r}");
+                outln!("  {d}No .pkg files found{r}");
             } else {
                 for (i, pkg) in pkg_files.iter().enumerate() {
                     let connector = if i == pkg_files.len() - 1 { ELBOW } else { TEE };
-                    println!(
+                    outln!(
                         "  {d}{connector}{r} {b}{}{r}  {d}{}{r}",
                         pkg.path,
                         format_size(pkg.entry.size),
@@ -184,13 +187,13 @@ pub(crate) fn run(
         Err(e) => {
             let y = yellow();
             section("Filesystem");
-            println!("  {y}No HFS+ or APFS partition found in this DMG: {e}{r}");
+            outln!("  {y}No HFS+ or APFS partition found in this DMG: {e}{r}");
         }
     }
 
     section("Timing");
     kv("Pipeline time", &format_duration(t_total.elapsed()));
-    println!();
+    outln!();
 
     Ok(())
 }

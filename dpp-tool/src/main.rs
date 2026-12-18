@@ -3,6 +3,31 @@
 //! A cross-platform tool to explore DMG disk images end-to-end:
 //! DMG → HFS+/APFS → PKG → PBZX → files
 
+/// `println!` that returns write errors instead of panicking, so a closed
+/// output pipe (`dpp-tool ... | head`) ends the command through `main`'s
+/// broken-pipe check rather than a panic. Needs an enclosing function that
+/// returns a `Result` whose error converts from `std::io::Error`.
+macro_rules! outln {
+    () => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout())?;
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout(), $($arg)*)?;
+    }};
+}
+
+/// `println!` for the formatting helpers in `style`, which return nothing: a
+/// write error is dropped rather than panicking. The next [`outln!`] in the
+/// calling command reports it, so the command still stops.
+macro_rules! outln_lossy {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 mod cmd_apfs;
 mod cmd_bench;
 mod cmd_dmg;
@@ -501,6 +526,22 @@ impl SizeLimit {
     }
 }
 
+/// Whether `e`, or anything in its source chain, is a broken pipe: the reader
+/// of our output went away (`dpp-tool ... | head`), which is not a failure.
+fn is_broken_pipe(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -540,6 +581,9 @@ fn main() {
     };
 
     if let Err(e) = result {
+        if is_broken_pipe(e.as_ref()) {
+            return;
+        }
         eprintln!("{}error:{} {e}", style::red(), style::reset());
         if let Some((size, _, is_payload)) = pipeline::limit_of(e.as_ref()) {
             // Round up to whole GiB for the suggestion.

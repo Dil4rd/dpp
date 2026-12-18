@@ -63,7 +63,7 @@ fn info(dmg_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !block_types.is_empty() {
         kv("Block types", &block_types.join(", "));
     }
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -74,14 +74,18 @@ fn ls(dmg_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let partitions = pipeline.partitions();
 
     header(&format!("Partitions: {dmg_str}"));
-    println!();
+    outln!();
     let (d, r) = (dim(), reset());
     let g = green();
-    println!(
+    outln!(
         "  {d}{:>4}  {:>12}  {:>12}  {:>12}  {:>7}  Name{r}",
-        "ID", "Sectors", "Size", "Compressed", "Ratio"
+        "ID",
+        "Sectors",
+        "Size",
+        "Compressed",
+        "Ratio"
     );
-    println!("  {d}{}{r}", "-".repeat(72));
+    outln!("  {d}{}{r}", "-".repeat(72));
 
     for p in &partitions {
         let ratio = if p.size > 0 {
@@ -97,7 +101,7 @@ fn ls(dmg_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        println!(
+        outln!(
             "  {:>4}  {:>12}  {:>12}  {:>12}  {:>7}  {name_color}{}{r}",
             p.id,
             p.sectors,
@@ -108,9 +112,9 @@ fn ls(dmg_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    println!();
-    println!("  {d}{} partition(s){r}", partitions.len());
-    println!();
+    outln!();
+    outln!("  {d}{} partition(s){r}", partitions.len());
+    outln!();
 
     Ok(())
 }

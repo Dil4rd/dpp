@@ -199,7 +199,7 @@ fn info(
         kv("Symlinks", &format_commas(symlink_count as u64));
     }
     kv("Total file size", &format_size(total_size));
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -243,9 +243,9 @@ fn ls(
     let (d, r) = (dim(), reset());
     let display_dir = if dir.is_empty() { "/" } else { dir_arg };
     header(&format!("Payload: {component} — {display_dir}"));
-    println!();
-    println!("  {d}{:<5} {:>12}  Name{r}", "Kind", "Size");
-    println!("  {d}{}{r}", "-".repeat(56));
+    outln!();
+    outln!("  {d}{:<5} {:>12}  Name{r}", "Kind", "Size");
+    outln!("  {d}{}{r}", "-".repeat(56));
 
     for entry in &children {
         let np = normalize_cpio(&entry.path);
@@ -257,20 +257,20 @@ fn ls(
             format_size(entry.size)
         };
         let suffix = symlink_suffix(entry);
-        println!(
+        outln!(
             "  {d}{icon}{r}   {:>12}  {color}{name}{r}{suffix}",
             size_str,
         );
     }
 
-    println!();
+    outln!();
     let fc = children
         .iter()
         .filter(|e| !e.is_dir && !e.is_symlink)
         .count();
     let dc = children.iter().filter(|e| e.is_dir).count();
-    println!("  {d}{fc} file(s), {dc} directory(ies){r}");
-    println!();
+    outln!("  {d}{fc} file(s), {dc} directory(ies){r}");
+    outln!();
 
     Ok(())
 }
@@ -313,10 +313,10 @@ fn tree(
 
     let display_base = if base.is_empty() { "/" } else { base_arg };
     header(&format!("Tree: {component} — {display_base}"));
-    println!();
+    outln!();
 
-    print_tree(&children_map, &base, "", 0, max_depth);
-    println!();
+    print_tree(&children_map, &base, "", 0, max_depth)?;
+    outln!();
 
     Ok(())
 }
@@ -327,17 +327,17 @@ fn print_tree(
     prefix: &str,
     depth: usize,
     max_depth: usize,
-) {
+) -> std::io::Result<()> {
     let (d, r, b) = (dim(), reset(), bold());
 
     if depth > max_depth {
-        println!("  {prefix}{d}{TEE} ...{r}");
-        return;
+        outln!("  {prefix}{d}{TEE} ...{r}");
+        return Ok(());
     }
 
     let entries = match children_map.get(dir) {
         Some(v) => v,
-        None => return,
+        None => return Ok(()),
     };
 
     for (i, entry) in entries.iter().enumerate() {
@@ -359,12 +359,13 @@ fn print_tree(
         };
         let suffix = symlink_suffix(entry);
 
-        println!("  {prefix}{d}{connector}{r} {color}{b}{name}{r}{suffix}{size_str}",);
+        outln!("  {prefix}{d}{connector}{r} {color}{b}{name}{r}{suffix}{size_str}",);
 
         if entry.is_dir {
-            print_tree(children_map, &np, &child_prefix, depth + 1, max_depth);
+            print_tree(children_map, &np, &child_prefix, depth + 1, max_depth)?;
         }
     }
+    Ok(())
 }
 
 // ── find ────────────────────────────────────────────────────────────────
@@ -416,9 +417,9 @@ fn find(
         .collect();
 
     let (d, r) = (dim(), reset());
-    println!();
+    outln!();
     if matches.is_empty() {
-        println!("  {d}No matches found{r}");
+        outln!("  {d}No matches found{r}");
     } else {
         for entry in &matches {
             let np = normalize_cpio(&entry.path);
@@ -428,12 +429,12 @@ fn find(
             } else {
                 String::new()
             };
-            println!("  {d}{icon}{r} {color}/{np}{r}{size_str}",);
+            outln!("  {d}{icon}{r} {color}/{np}{r}{size_str}",);
         }
-        println!();
-        println!("  {d}{} match(es){r}", matches.len());
+        outln!();
+        outln!("  {d}{} match(es){r}", matches.len());
     }
-    println!();
+    outln!();
 
     Ok(())
 }
@@ -495,7 +496,7 @@ fn extract(
     }
 
     let (d, r) = (dim(), reset());
-    println!();
+    outln!();
     section("Extraction Summary");
     kv("Output", &output.display().to_string());
     kv("Directories", &format_commas(stats.dirs));
@@ -511,7 +512,7 @@ fn extract(
             format_commas(stats.bytes)
         ),
     );
-    println!();
+    outln!();
 
     Ok(())
 }

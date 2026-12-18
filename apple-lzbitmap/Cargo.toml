@@ -1,6 +1,6 @@
 [package]
 name = "apple-lzbitmap"
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 description = "Strict, dependency-free decoder for Apple's LZBITMAP compression"
 license = "MIT"

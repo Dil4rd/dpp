@@ -1,6 +1,6 @@
 [package]
 name = "apfs"
-version = "0.5.1-dev"
+version = "0.5.1"
 edition = "2024"
 description = "Read-only APFS (Apple File System) parser"
 license = "MIT"
@@ -10,14 +10,14 @@ categories = ["parsing", "filesystem"]
 
 [dependencies]
 byteorder = "1.5"
-cmpfs = { version = "0.1.2-dev", path = "../cmpfs" }
+cmpfs = { version = "0.1.2", path = "../cmpfs" }
 # Sealed-volume node hashes (`apfs_hash_type_t`).
 sha2 = { version = "0.11", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
 # `tests/lzbitmap.rs` finds the slack after an LZBITMAP stream's end chunk.
-apple-lzbitmap = { version = "0.1.0-dev", path = "../apple-lzbitmap" }
+apple-lzbitmap = { version = "0.1.0", path = "../apple-lzbitmap" }
 # Also a normal dependency, but `tests/` links only dev-dependencies.
 byteorder = "1.5"
 criterion = { version = "0.7", features = ["html_reports"] }

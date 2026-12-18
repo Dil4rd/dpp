@@ -1,6 +1,6 @@
 [package]
 name = "cmpfs"
-version = "0.1.2-dev"
+version = "0.1.2"
 edition = "2024"
 description = "Read-only decoder for Apple decmpfs transparent filesystem compression"
 license = "MIT"
@@ -9,7 +9,7 @@ keywords = ["decmpfs", "apple", "macos", "compression", "hfs"]
 categories = ["compression", "parsing"]
 
 [dependencies]
-apple-lzbitmap = { version = "0.1.0-dev", path = "../apple-lzbitmap" }
+apple-lzbitmap = { version = "0.1.0", path = "../apple-lzbitmap" }
 flate2 = "1.0"
 lzfse_rust = "0.2"
 # Declared under its lib name rather than its package name. The package is

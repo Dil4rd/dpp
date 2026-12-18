@@ -342,11 +342,14 @@ and what remains is magic dispatch plus an entry parser.
 - An `AA01` entry parser; module or crate to be decided in a design pass.
 - `dpp`/CLI read Apple Archives as they read cpio payloads.
 
-**Do not start until real Mac samples are in hand.** Two sources:
-- Archives written by `aa archive` in each compression (`raw`, `lzma`, `lzfse`, `lzbitmap`, `zlib`, `lz4`), with `aa list -v` / `aa extract` output kept as the oracle.
-- At least one Apple Archive Apple ships, such as an OTA or asset payload, so the parser is tested against real usage and not only against what `aa` writes.
+**Sample gate met (2026-12-18).** `tests/apple-archive/` (gitignored; see its README) holds:
+- `aa archive` output for every codec, with `aa list -v` text and json as the oracle.
+- Two Apple-shipped iOS 17.7.11 OTA `payloadv2` chunks with their `aa list` output.
 
-Building from the format description alone is how the sealed-APFS and udif koly bugs got in.
+Findings the parser must handle, from the real samples:
+- **OTA payloads are `pbzx` around a `YAA1` stream, not `AA01`.**
+- The `.ecc` companion opens with an `M` (metadata) entry carrying `YAF`, the list of archive fields.
+Design pass next, then implementation.
 
 **C. LZBITMAP has no pure-Rust decoder.** Done, via `apple-lzbitmap`;
 `cmpfs` decodes types 13 (provisional layout, no fixture) and 14 (every file on
@@ -398,6 +401,22 @@ enumeration (`volumes`, `open_volume`), hfsplus `volume_name()` and `/`-in-name
 handling. Deferred to hfsplus 0.6 (breaking for
 struct literals): Finder info on catalog records. Once those ship, offer each
 project an upgrade.
+
+## From the dependent upgrade drafts (Dec 2026)
+
+Drafts are in `tools/dependent-prs/`. They were written against the 2026-12-18 release and have not been opened.
+- hfsplus does not expose Finder info (type, creator, flags), so systemless keeps its raw catalog parse. Adding it is breaking for struct literals, so it goes in a minor release.
+- `HfsVolume` has no resource-fork reader.
+- `HfsVolume::open` always reads the extents-overflow header. It may fail when the extents file has zero blocks, as on small classic images. Unverified; check with a synthetic image.
+- wasm32: it is unknown whether `cmpfs` and `lzfse_rust` build there. systemless targets the browser. Check with `cargo check --target wasm32-unknown-unknown -p cmpfs`.
+- No crate declares `rust-version`. The effective floors are apfs 1.88 (`sha2` 0.11), xara 1.86, and hfsplus and cmpfs 1.85.
+
+## Next cmpfs change: carry these along
+
+When cmpfs next takes a `-dev` bump, include these. They change packaged files, so they cascade to the apfs, hfsplus and dpp pins.
+- Remove the `PROVISIONAL` markers on the type-13 inline layout and on stored LZBITMAP blocks. Both are confirmed by `tests/decmpfs-lzbitmap/`: 10 real files from macOS 26.3, 6 of them type 13 (3 stored) and 4 type 14, all decoding.
+- Point `tests/real_fixtures.rs` at `tests/decmpfs-lzbitmap/` as well as `tests/decmpfs/`.
+- `docs/FIXTURES.md`: `aa extract -afsc lzbitmap -afsc-all` produces LZBITMAP decmpfs files with no extra tools, replacing the unverified `afsctool`/`compression_tool` note. Capture scripts are in `tools/mini-scripts/`.
 
 ## Open in xara
 

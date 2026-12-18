@@ -41,7 +41,7 @@ Read, write, and manipulate Apple DMG files on any platform.
 | **List partitions** | Parse DMG structure, show partition table |
 | **Extract data** | Decompress partitions to raw disk images |
 | **Create DMG** | Build DMG files with multiple compression options |
-| **Checksum verification** | CRC32 integrity validation on read and write |
+| **Checksum verification** | CRC32 of the data fork, each partition and the master checksum, verified on open and extraction, written by the builder |
 | **Cross-platform** | Works on Windows, Linux, and macOS |
 
 ### Compression Support

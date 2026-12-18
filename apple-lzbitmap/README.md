@@ -62,6 +62,9 @@ Each rule, and where it comes from, is in [`docs/FORMATS.md`](docs/FORMATS.md).
 The decoder reproduces zbitmap's output for all 1,643 LZBITMAP streams in
 two Apple cryptex images, and accepts every stream in libzbitmap's test suite.
 
+Speed, on those 1,643 blocks (19.2 MB), measured on one machine: about
+230-270 MB/s, against zbitmap's 162 MB/s.
+
 ## Encoding
 
 Decode only. An encoder is planned, as an `encode` module behind an

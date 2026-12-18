@@ -113,7 +113,7 @@ let mut vol = ApfsVolume::open_volume(&mut reader, 1)?;
 // Read into memory
 let data = vol.read_file("/Applications/Upscayl.app/Contents/Info.plist")?;
 
-// Or stream to a writer (low memory)
+// Or stream to a writer, without holding the file in memory
 let mut out = File::create("Info.plist")?;
 vol.read_file_to("/Applications/Upscayl.app/Contents/Info.plist", &mut out)?;
 ```
@@ -126,6 +126,23 @@ read loads. Raise it with `vol.set_max_in_memory(Some(bytes))`, remove it with
 Verified B-tree nodes are cached, up to 64 MiB per volume
 (`DEFAULT_NODE_CACHE_LIMIT`); change it with `vol.set_node_cache_limit(bytes)`,
 or pass 0 to turn the cache off.
+
+### Performance
+
+B-tree scans descend to the first matching record, and verified nodes are
+cached. Release builds, median of 5 runs on a fresh volume; each cell is
+time / B-tree node reads, which does not depend on the machine:
+
+| Image | Workload | Before | After |
+|---|---|---|---|
+| iOS 16.5 cryptex (sealed) | walk | 738 ms / 42,919 | 7 ms / 94 |
+| macOS 14.6 cryptex (sealed) | read every file | 57.9 s / 3,644,193 | 0.2 s / 251 |
+| iOS 16.5 root fs, 141k files | list 20 directories | 62.5 s / 7,378,485 | ~12 ms / 336 |
+
+Reproduce with the `apfs/examples/apfs_perf.rs` harness (`golden`, `select`
+and `run` commands, usage in its header); build with
+`RUSTFLAGS="--cfg apfs_stats"` for node counts. The node cache holds at most 64 MiB per volume;
+`APFS_PERF_CACHE=<bytes>` overrides it in the harness.
 
 ### Walk Entire Filesystem
 

@@ -19,7 +19,7 @@
 //! timed. Prints the median, minimum and maximum wall time. Built with
 //! `RUSTFLAGS="--cfg apfs_stats"` it also prints the B-tree node blocks read
 //! and hashed per run (a separate target dir keeps the timing build clean).
-//!  overrides the node cache bound; 0 turns it off.
+//! `APFS_PERF_CACHE=<bytes>` overrides the node cache bound; 0 turns it off.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};

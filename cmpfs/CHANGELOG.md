@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- The type-13 layout and inline stored LZBITMAP blocks are confirmed against
+  files macOS 26.3 wrote; their PROVISIONAL notes are lifted
+
 ## [0.1.2] - 2026-12-18
 
 ### Added

@@ -93,8 +93,9 @@ check it. The decoder refuses trailing bytes, so each block is cut at
 chunk) and everything after is slack. A stream that ends early is an error.
 
 Type 13 keeps the stream inline after the 16-byte header, as one block of at
-most 64 KiB. PROVISIONAL: that rests on zbitmap's description alone; the
-fixtures hold no type-13 file.
+most 64 KiB, as zbitmap describes. Six type-13 files written by macOS 26.3
+confirm it, three of them stored (first byte `0xff`); see
+[`FIXTURES.md`](FIXTURES.md).
 
 ## Resource fork, type 4
 

@@ -48,10 +48,16 @@ dpp-tool payload cat Kernel_Debug_Kit.dmg /KernelDebugKit.pkg com.apple.pkg.KDK 
 
 | Flag | Description |
 |------|-------------|
-| `--temp-file` | Extract partitions via temp file **(default)** — low memory (~4 KB) |
-| `--in-memory` | Buffer partitions in memory — faster for small DMGs |
+| `--temp-file` | Extract partitions via temp file **(default)** — the partition stays on disk; 165–240 MB peak RSS measured on 243 MB to 1 GB images |
+| `--in-memory` | Buffer partitions in memory — faster for small DMGs; 0.8–0.9 GB peak RSS measured on two of them |
+| `--max-in-memory <SIZE\|none>` | Largest partition or file held in memory (default 4 GiB) |
+| `--max-payload <SIZE\|none>` | Largest payload decompressed in memory (default 2 GiB) |
 | `--no-verify-seal` | Skip sealed-APFS seal verification; output is **unverified** (damaged or tampered evidence, raw resource forks) |
 | `--no-color` | Disable colored output (auto-detected when stdout is not a terminal) |
+
+Header-only commands (`dmg info`, `dmg ls`) took 0.06 s and about 5 MB on a
+385 MB image. Measured numbers for the other commands are in the
+[root README](../README.md#memory-and-time).
 
 ```bash
 # Use in-memory mode for a small DMG
@@ -78,6 +84,7 @@ dpp-tool --temp-file info large.dmg
 | `dpp-tool fs cat <dmg> <path>` | Extract file to stdout |
 | `dpp-tool fs stat <dmg> <path>` | File metadata |
 | `dpp-tool fs find <dmg> [opts]` | Find files by name/type |
+| `dpp-tool fs extract <dmg> [path] -o <dir> [--force]` | Extract files; never overwrites unless `--force` |
 | **hfs** | |
 | `dpp-tool hfs info <dmg>` | HFS+ volume header |
 | `dpp-tool hfs ls <dmg> <path>` | List directory |

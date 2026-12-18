@@ -38,10 +38,9 @@ let files = dpp::extract_pkg_payload("image.dmg", "/path/to.pkg", "component")?;
 | Single API call | ✓ | ❌ (4+ tools) |
 | HFS+ and APFS support | ✓ | partial |
 | Auto-detect filesystem | ✓ | ❌ |
-| Memory-efficient streaming | ✓ | ❌ (temp files) |
 | Type-safe error handling | ✓ | ❌ (string errors) |
 | Cross-platform | ✓ | partial |
-| Low memory mode | ✓ | ❌ |
+| Temp-file mode for large partitions | ✓ | manual |
 
 ## Features
 
@@ -54,7 +53,7 @@ let files = dpp::extract_pkg_payload("image.dmg", "/path/to.pkg", "component")?;
 | **Extract PKG** | Open `.pkg` installers found on the volume |
 | **Unpack payloads** | Decompress PBZX (XZ) and gzip payloads, read bare CPIO, and parse CPIO archives |
 | **Find packages** | Auto-discover all `.pkg` files in a DMG |
-| **Low memory** | Stream through temp files instead of buffering in RAM |
+| **Bounded memory** | Temp-file mode keeps the partition on disk instead of in RAM |
 
 ### Pipeline
 
@@ -74,8 +73,12 @@ let files = dpp::extract_pkg_payload("image.dmg", "/path/to.pkg", "component")?;
 
 | Mode | Memory | Speed | Best for |
 |------|--------|-------|----------|
-| `TempFile` (default) | Low (~4 KB) | Normal | Large DMGs (1+ GB) |
-| `InMemory` | High (partition size) | Fast | Small DMGs (< 500 MB) |
+| `TempFile` (default) | 165–240 MB peak RSS measured | Normal | Large DMGs (1+ GB) |
+| `InMemory` | 0.8–0.9 GB peak RSS measured | Fast | Small DMGs (< 500 MB) |
+
+Measured 2026-12-18 on 243 MB to 1 GB images with `dpp-tool` built with
+`parallel`; the [root README](../README.md#memory-and-time) has the table.
+`InMemory` reads are bounded by `Limits`.
 
 ## Quick Start
 
@@ -113,7 +116,7 @@ use dpp::{DmgPipeline, ExtractMode};
 let mut pipeline = DmgPipeline::open("small.dmg")?;
 let mut fs = pipeline.open_filesystem_with_mode(ExtractMode::InMemory)?;
 
-// Temp-file mode (default): low memory for large DMGs
+// Temp-file mode (default): the partition stays on disk
 let mut pipeline = DmgPipeline::open("large.dmg")?;
 let mut fs = pipeline.open_filesystem_with_mode(ExtractMode::TempFile)?;
 ```
@@ -197,7 +200,7 @@ for entry in archive.list()? {
 }
 ```
 
-### Low-Memory Streaming
+### Streaming
 
 ```rust
 // Use TempFile mode for large DMGs (default)
@@ -293,7 +296,7 @@ There is no equivalent single-crate solution in Rust. The closest approach is to
 **Choose dpp if you need:**
 - End-to-end DMG → files extraction on any platform
 - Single Rust dependency for the entire pipeline
-- Memory-efficient streaming for large disk images
+- Temp-file streaming for large disk images
 - Programmatic access to macOS installer contents
 
 ## License

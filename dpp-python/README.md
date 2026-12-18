@@ -113,7 +113,7 @@ with dpp.open("installer.dmg") as dmg:
 with dpp.open("small.dmg") as dmg:
     fs = dmg.filesystem(mode="in_memory")
 
-# Temp-file mode (default): low memory for large DMGs
+# Temp-file mode (default): the partition stays on disk, for large DMGs
 with dpp.open("large.dmg") as dmg:
     fs = dmg.filesystem(mode="temp_file")
 ```
@@ -183,6 +183,11 @@ with dpp.open("installer.dmg") as dmg:
         stats = fs.extract_path("/System/Library/Extensions", "/tmp/kexts")
         print(f"{stats.files} files, {stats.dirs} dirs")
 ```
+
+Extraction never overwrites: a file already at the destination, or two entries
+that map to one host name, raise an error. `overwrite=True` on
+`FilesystemHandle.extract_all` and `extract_path` replaces files already in the
+destination; entries that collide with each other still fail.
 
 ### One-Call Extraction
 
@@ -288,8 +293,8 @@ with dpp.ApfsVolume.open("apfs_partition.img") as vol:
 | `stat(path)` | File metadata, returns `FileStat` |
 | `walk()` | Walk all entries, returns `list[WalkEntry]` |
 | `exists(path)` | Check if path exists |
-| `extract_all(dest)` | Extract all files to directory, returns `ExtractStats` |
-| `extract_path(base_path, dest)` | Extract files under base path (prefix stripped), returns `ExtractStats` |
+| `extract_all(dest, *, overwrite=False)` | Extract all files to directory, returns `ExtractStats` |
+| `extract_path(base_path, dest, *, overwrite=False)` | Extract files under base path (prefix stripped), returns `ExtractStats` |
 | `open_pkg(path, streaming=False)` | Open a .pkg file, returns `PkgReader` |
 
 ### DMG Classes
@@ -380,6 +385,7 @@ with dpp.ApfsVolume.open("apfs_partition.img") as vol:
 | `stat(path)` | File metadata |
 | `walk()` | Walk all entries |
 | `exists(path)` | Check path existence |
+| `volume_name()` | Volume name (`HfsVolume` only; `ApfsVolume` has `volume_info`) |
 
 ### Data Types
 
@@ -408,7 +414,8 @@ DppError (base)
 ├── InvalidFormatError    # bad magic, corrupt data, invalid headers
 ├── FileNotFoundError     # file or partition not found
 ├── DecompressionError    # decompression failures
-└── UnsupportedError      # unsupported features/formats
+├── UnsupportedError      # unsupported features/formats
+└── LimitExceededError    # a size limit refused the read
 ```
 
 ## Example Output

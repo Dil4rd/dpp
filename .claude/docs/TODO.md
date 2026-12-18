@@ -411,13 +411,6 @@ Drafts are in `tools/dependent-prs/`. They were written against the 2026-12-18 r
 - wasm32: it is unknown whether `cmpfs` and `lzfse_rust` build there. systemless targets the browser. Check with `cargo check --target wasm32-unknown-unknown -p cmpfs`.
 - No crate declares `rust-version`. The effective floors are apfs 1.88 (`sha2` 0.11), xara 1.86, and hfsplus and cmpfs 1.85.
 
-## Next cmpfs change: carry these along
-
-When cmpfs next takes a `-dev` bump, include these. They change packaged files, so they cascade to the apfs, hfsplus and dpp pins.
-- Remove the `PROVISIONAL` markers on the type-13 inline layout and on stored LZBITMAP blocks. Both are confirmed by `tests/decmpfs-lzbitmap/`: 10 real files from macOS 26.3, 6 of them type 13 (3 stored) and 4 type 14, all decoding.
-- Point `tests/real_fixtures.rs` at `tests/decmpfs-lzbitmap/` as well as `tests/decmpfs/`.
-- `docs/FIXTURES.md`: `aa extract -afsc lzbitmap -afsc-all` produces LZBITMAP decmpfs files with no extra tools, replacing the unverified `afsctool`/`compression_tool` note. Capture scripts are in `tools/mini-scripts/`.
-
 ## Open in xara
 
 Four behaviours agreed for a follow-up and not yet done as of xara 0.4.0.

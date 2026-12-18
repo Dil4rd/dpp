@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Extraction fails with `CorruptedData` on a file shorter than its size,
+  and removes it, instead of counting the short file as extracted
 - `udif` 0.6: DMG sector counts and master checksums are read correctly, and a
   corrupt master checksum is now an error
 - On Windows, extraction maps characters NTFS forbids to the Services for

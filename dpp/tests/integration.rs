@@ -1042,3 +1042,39 @@ fn test_extract_ios_cryptex_matches_apfs() {
 fn test_extract_macos_cryptex_matches_apfs() {
     assert_eq!(extract_cryptex_matches_apfs(MACOS_CRYPTEX), (2326, 1298));
 }
+
+/// A file whose extents end before its size must fail extraction, not pass
+/// as complete, and must not be left behind short.
+#[test]
+fn test_extract_refuses_a_short_file() {
+    let mut builder = hfsplus::testutil::HfsPlusImageBuilder::new();
+    builder.add_file("ok", b"complete", 0o644);
+    builder.add_file_with_declared_size("short", &[7u8; 4096], 0o644, 3 * 4096);
+    let hfs_image = builder.build();
+    let mut dmg_bytes = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut dmg_bytes);
+        let mut writer = udif::DmgWriter::new(cursor)
+            .compression(udif::CompressionMethod::Raw)
+            .skip_checksums(true);
+        writer.add_partition("Apple_HFSX", &hfs_image).unwrap();
+        writer.finish().unwrap();
+    }
+    let tmp = write_dmg_to_file(&dmg_bytes);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let err = fs.extract_all(out.path()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            dpp::DppError::Hfs(hfsplus::HfsPlusError::CorruptedData(_))
+        ),
+        "{err:?}"
+    );
+    assert!(
+        !out.path().join("short").exists(),
+        "no short file left behind"
+    );
+}

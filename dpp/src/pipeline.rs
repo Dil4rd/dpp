@@ -1070,26 +1070,33 @@ impl FilesystemHandle {
             b.trim_end_matches('/').to_string()
         };
 
-        // (path, kind, HFS+ CNID). HFS+ files are read by CNID rather than by
-        // re-resolving the path, so the bytes always belong to the entry the
-        // walk reported.
-        let entries: Vec<(String, FsEntryKind, Option<u32>)> = match self {
+        // (path, kind, size, HFS+ CNID). HFS+ files are read by CNID rather
+        // than by re-resolving the path, so the bytes always belong to the
+        // entry the walk reported. The size is the one `stat` reports, which
+        // each extracted file is checked against.
+        let entries: Vec<(String, FsEntryKind, u64, Option<u32>)> = match self {
             FilesystemHandle::Hfs(h) => h
                 .walk()?
                 .into_iter()
-                .map(|e| (e.path, e.entry.kind.into(), Some(e.entry.cnid)))
+                .map(|e| {
+                    let size = e.entry.size;
+                    (e.path, e.entry.kind.into(), size, Some(e.entry.cnid))
+                })
                 .collect(),
             FilesystemHandle::Apfs(h) => h
                 .walk()?
                 .into_iter()
-                .map(|e| (e.path, e.entry.kind.into(), None))
+                .map(|e| {
+                    let size = e.entry.size;
+                    (e.path, e.entry.kind.into(), size, None)
+                })
                 .collect(),
         };
 
         // Filter entries to those under base_path
         let matching: Vec<_> = entries
             .into_iter()
-            .filter(|(path, _, _)| {
+            .filter(|(path, _, _, _)| {
                 if is_root {
                     return true;
                 }
@@ -1110,7 +1117,7 @@ impl FilesystemHandle {
         let host = crate::host_path::HostOs::current();
         let mut created = CreatedSet::default();
 
-        for (path, kind, cnid) in &matching {
+        for (path, kind, size, cnid) in &matching {
             let rel = path.strip_prefix('/').unwrap_or(path);
             if rel.is_empty() {
                 continue;
@@ -1192,11 +1199,33 @@ impl FilesystemHandle {
                         Err(e) => return Err(taken(e)),
                     };
                     created.insert(&dest_path)?;
-                    let n = match (&mut *self, cnid) {
+                    let read = match (&mut *self, cnid) {
                         (FilesystemHandle::Hfs(h), Some(cnid)) => {
-                            h.read_file_to_by_id(*cnid, &mut file)?
+                            h.read_file_to_by_id(*cnid, &mut file)
                         }
-                        _ => self.read_file_to(path, &mut file)?,
+                        _ => self.read_file_to(path, &mut file),
+                    };
+                    // `read_file_to` returns what it recovered, which is short
+                    // when a file's extents end early. A short file must not
+                    // pass as extracted, nor stay behind looking complete.
+                    let n = match read {
+                        Ok(n) if n == *size => n,
+                        outcome => {
+                            drop(file);
+                            let _ = std::fs::remove_file(&dest_path);
+                            let n = outcome?;
+                            let msg = format!(
+                                "{path}: recovered {n} of {size} bytes; extraction stopped"
+                            );
+                            return Err(match self {
+                                FilesystemHandle::Hfs(_) => {
+                                    hfsplus::HfsPlusError::CorruptedData(msg).into()
+                                }
+                                FilesystemHandle::Apfs(_) => {
+                                    apfs::ApfsError::CorruptedData(msg).into()
+                                }
+                            });
+                        }
                     };
                     stats.bytes += n;
                     stats.files += 1;

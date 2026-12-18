@@ -136,12 +136,12 @@ Koly Header Fields:
   segment_number + segment_count + segment_id     = 24 bytes
   data_checksum_type + size + checksum            = 136 bytes
   plist_offset + plist_length                     = 16 bytes
-  reserved                                        = 64 bytes
+  reserved                                        = 120 bytes
   master_checksum_type + size + checksum          = 136 bytes
   image_variant + sector_count                    = 12 bytes
   ────────────────────────────────────────────────────────────
-  Subtotal                                        = 444 bytes
-  Padding needed                                  = 68 bytes
+  Subtotal                                        = 500 bytes
+  Padding needed                                  = 12 bytes
   ────────────────────────────────────────────────────────────
   Total                                           = 512 bytes
 ```

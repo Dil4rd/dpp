@@ -3,7 +3,8 @@
 Findings from the Sep 2026 audit, ordered by what is safe to do next. Reasoning
 and criteria live in [Forensic Direction](FORENSIC-DIRECTION.md).
 
-Line numbers were correct as of the Sep 2026 audit. Severity is about what
+Sites are named by file and construct, not line: the Sep 2026 line numbers
+drifted, so find each with `rg`. Severity is about what
 reaches the caller: **high** = wrong data returned as if it were right;
 **med** = silent omission; **low** = cosmetic or unreachable.
 
@@ -87,7 +88,7 @@ degrade-and-report, not a new abort:
 **7. hfsplus `read_fork_data` reports a short read as success** `[verified]`
 — med, and waiting on the anomaly channel by design.
 
-`read_fork_data` (`hfsplus/src/extents.rs:128`) ends `Ok(bytes_written)` with
+`read_fork_data` (`hfsplus/src/extents.rs`) ends `Ok(bytes_written)` with
 no check that it reached `total_bytes`, so a fork whose extents end early
 returns a byte count the caller must compare against `logical_size` itself.
 
@@ -106,15 +107,14 @@ recovered count, and a test pins that asymmetry so it is not "fixed" by
 symmetry.
 
 **8. hfsplus `ForkReader` cannot see overflow extents** `[verified]` — med.
-`ForkReader::new` (`hfsplus/src/extents.rs:18`) takes only `reader, fork,
+`ForkReader::new` (`hfsplus/src/extents.rs`) takes only `reader, fork,
 block_size` — no B-tree — so it maps just the eight inline descriptors in
 `fork.extents`. Its `Read` impl still uses the full `logical_size`, so reading
 past the eighth extent fails `logical_to_physical` and returns
 `UnexpectedEof("logical offset beyond extent map")`.
 
 Correction to the earlier audit note: this is a loud error, not a silent short
-read. `open_file` is affected; `read_file` is not, because `read_fork_data`
-(`extents.rs:165`) does consult the overflow tree. Fixing it means threading
+read. `open_file` is affected; `read_file` is not, because `read_fork_data` does consult the overflow tree. Fixing it means threading
 the extents B-tree into the constructor — closer to feature work than a fix.
 
 ## Tier 2: silent data modification
@@ -122,47 +122,47 @@ the extents B-tree into the constructor — closer to feature work than a fix.
 Needs the type changes from step 2 of the sequencing, and the
 `#[non_exhaustive]` decision first.
 
-- `apfs/src/catalog.rs:355` — `Err(_) => (0, 0, 0)` fabricates size and both
+- `apfs/src/catalog.rs`, `inode.map_or((0, 0, 0), ...)` — fabricates size and both
   timestamps; the entry is still returned and is indistinguishable from a real
   zero-length, epoch-stamped file. **The worst single site in apfs.**
-- `apfs/src/catalog.rs:348`, `apfs/src/lib.rs:295` — `_ => EntryKind::File`
+- `apfs/src/catalog.rs`, `apfs/src/lib.rs` — `_ => EntryKind::File`
   reports FIFOs, sockets and devices as regular files
-- `apfs/src/catalog.rs:307` — `from_utf8_lossy` plus truncation at the first
+- `apfs/src/catalog.rs` — `from_utf8_lossy` plus truncation at the first
   embedded NUL
-- `apfs/src/catalog.rs:499` — xattr length clamp returns a short buffer as
+- `apfs/src/catalog.rs` — xattr length clamp (`value.len().min(4 + data_len)`) returns a short buffer as
   complete
 - `apfs/src/superblock.rs` — `max_file_systems` above 100 is clamped
   without a report (marked `PROVISIONAL(anomaly-channel)`; the on-disk array
   has 100 slots, so no volume is hidden); lossy volume name
-- `apfs/src/lib.rs:203` — symlink target strips *all* trailing zeros
-- `apfs/src/lib.rs:242-244` — walk joins raw names, so a crafted `/` in an
+- `apfs/src/lib.rs` — symlink target strips *all* trailing zeros
+- `apfs/src/lib.rs` `walk_level` — walk joins raw names, so a crafted `/` in an
   APFS name yields an ambiguous path; dpp extraction then makes a stray
   directory (the bug hfsplus 0.6 fixed)
-- `hfsplus/src/unicode.rs:400` — `from_utf16_lossy` on every filename the crate
-  emits; `:389` odd-length name loses its trailing byte
-- `udif/src/reader.rs:854-870` — partition `ID`/`Name`/`Attributes` default to
+- `hfsplus/src/unicode.rs` — `from_utf16_lossy` on every filename the crate
+  emits; an odd-length name loses its trailing byte
+- `udif/src/reader.rs` — partition `ID`/`Name`/`Attributes` default to
   `0`/`""`, and `0` collides with a real partition 0
-- `pbzx/src/cpio.rs:263` — `check: 0` for odc conflates "format has no
+- `pbzx/src/cpio.rs` — `check: 0` for odc conflates "format has no
   checksum" with "checksum is zero"
 
 ## Tier 3: fail-safe
 
 One bad entry destroys the whole result.
 
-- `apfs/src/lib.rs:359` + `btree.rs` — one corrupt node kills the entire
+- `apfs/src/lib.rs` (`walk_level`) + `btree.rs` — one corrupt node kills the entire
   `walk()`
-- `apfs/src/catalog.rs:337,342` — `Err(_) => continue` drops entries with no
+- `apfs/src/catalog.rs` — `Err(_) => continue` drops entries with no
   counter
-- `apfs/src/superblock.rs:293-320` — five silent `continue`s; a fully corrupt
+- `apfs/src/superblock.rs` — silent `continue`s; a fully corrupt
   checkpoint area falls back to the block-0 superblock and the caller sees a
   successful open on stale metadata
-- `hfsplus/src/catalog.rs:410` — `?` aborts the listing and discards entries
-  already collected; `:399-404` a non-leaf forward link truncates the listing
+- `hfsplus/src/catalog.rs` — `?` aborts the listing and discards entries
+  already collected; a non-leaf forward link truncates the listing
   and returns `Ok`
-- `hfsplus/src/lib.rs:266` — one unreadable subdirectory aborts the whole walk
-- `udif/src/reader.rs:459-461` — out-of-bounds block runs dropped with a bare
+- `hfsplus/src/lib.rs` (`walk`) — one unreadable subdirectory aborts the whole walk
+- `udif/src/reader.rs` — out-of-bounds block runs dropped with a bare
   `continue`
-- `pbzx/src/cpio.rs:548` — device nodes, FIFOs and sockets silently consumed
+- `pbzx/src/cpio.rs` — device nodes, FIFOs and sockets silently consumed
   and not counted
 - `pbzx/src/cpio.rs` `peek_format` guards — a garbage archive lists as empty
   rather than erroring
@@ -219,6 +219,11 @@ leaf searches are linear in the keys of a node; binary search would cut
 comparisons further but was not needed to reach these numbers. Object map
 lookups were not memoised: with the node cache, their nodes are hits.
 
+**Open: temp-file mode memory.** It peaked at 165-240 MB RSS, measured
+2026-12-18 on 243 MB to 1 GB images (`fs tree`, `fs extract`, `pkg ls`), against
+0.8-0.9 GB with `--in-memory` and ~5 MB for header-only commands. Suspected
+source: parallel chunk-decode batching. Unverified; investigate and document.
+
 ## Tests and infrastructure
 
 - **No real-image decmpfs coverage, and none possible from `tests/`.** Measured
@@ -228,7 +233,9 @@ lookups were not memoised: with the node cache, their nodes are hits.
   values over seven names, all resolving) but **not one compressed file** on
   either volume. So decompression itself is proved only by `cmpfs`'s unit tests
   and the synthetic `hfsplus` ones. A fixture containing a macOS system volume
-  would close both gaps at once; nothing in `tests/` can.
+  would close both gaps at once; nothing in `tests/` can. Dec 2026: the real
+  iOS and macOS cryptex fixtures in `apfs/tests` now cover APFS type-14
+  (LZBITMAP) files; the rest of this item was not re-checked.
 - Thin real-image XAR coverage. The only XAR fixture, `KernelDebugKit.pkg` in
   `tests/kdk.dmg`, has no symlinks and no `<ea>` blocks, so fixture tests are
   structurally blind to that bug class. It does carry a real RSA signature and
@@ -304,8 +311,8 @@ The `AA01` header is a field table — `41 41 30 31 47 00 54 59 50 31 44 50 41
 54 50 00` is `AA01`, then key `TYP` type `1`, key `PAT` type `P`.
 
 Smaller than previously recorded here: the container is written, the codecs
-are present (LZBITMAP now via `apple-lzbitmap`, not yet wired into `pbzx`), and what remains is magic dispatch plus an entry
-parser.
+are present (LZBITMAP now via `apple-lzbitmap`, not yet wired into `pbzx`),
+and what remains is magic dispatch plus an entry parser.
 
 **Next feature, gated on real samples.** Scope:
 - `pbzx` dispatches all four `pbz?` codecs; LZ4 would be a new dependency.
@@ -363,8 +370,9 @@ line that predates the input-hardening releases.
 
 The 0.3.3 backport (`release/xara-0.3`, refreshed on
 `release/xara-0.3.3-refresh`) will **not** be published: archmeld gets an
-upgrade to the current xara line instead. In progress: apfs volume enumeration, hfsplus
-`volume_name()` and `/`-in-name handling. Deferred to hfsplus 0.6 (breaking for
+upgrade to the current xara line instead. Landed on dev, unreleased: apfs volume
+enumeration (`volumes`, `open_volume`), hfsplus `volume_name()` and `/`-in-name
+handling. Deferred to hfsplus 0.6 (breaking for
 struct literals): Finder info on catalog records. Once those ship, offer each
 project an upgrade.
 

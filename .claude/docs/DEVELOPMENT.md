@@ -15,6 +15,7 @@ cargo run -p dpp-tool -- --in-memory fs info <dmg>  # In-memory extraction mode
 cargo run -p pbzx --example pbzx-tool --release -- <file>   # Run pbzx example
 cargo run -p udif --example udif-tool --release -- <cmd>    # Run udif example
 cargo bench -p apfs                # Run APFS benchmarks (criterion)
+cargo run --release -p apfs --example apfs_perf -- <golden|select|run> <raw image> ...  # B-tree read timing; usage in the file header
 
 # Python bindings (requires maturin + Python 3.10+)
 cd dpp-python && maturin develop            # Build and install into current venv

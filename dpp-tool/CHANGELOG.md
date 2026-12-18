@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- No panic when output goes to a closed pipe (`... | head`); output is
+  written with `writeln!` and a broken pipe exits quietly
 - `dmg info` shows the image's real sector count, not 0, through `udif` 0.6
 - HFS+ names containing `/` appear with `:` in paths, through `dpp` 0.8, so
   `tree`, `find`, `cat` and `extract` reach them. `extract` created a stray

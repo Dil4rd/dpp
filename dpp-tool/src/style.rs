@@ -201,23 +201,23 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 // ── UI output ────────────────────────────────────────────────────────────
 
 pub(crate) fn header(title: &str) {
-    println!();
-    println!("  {}{title}{}", bold(), reset());
-    println!("  {}{DOUBLE_LINE}{}", dim(), reset());
+    outln_lossy!();
+    outln_lossy!("  {}{title}{}", bold(), reset());
+    outln_lossy!("  {}{DOUBLE_LINE}{}", dim(), reset());
 }
 
 pub(crate) fn section(title: &str) {
-    println!();
-    println!("  {}{}{title}{}", cyan(), bold(), reset());
-    println!("  {}{DASH_LINE}{}", dim(), reset());
+    outln_lossy!();
+    outln_lossy!("  {}{}{title}{}", cyan(), bold(), reset());
+    outln_lossy!("  {}{DASH_LINE}{}", dim(), reset());
 }
 
 pub(crate) fn kv(key: &str, value: &str) {
-    println!("  {}{key:<24}{} {value}", dim(), reset());
+    outln_lossy!("  {}{key:<24}{} {value}", dim(), reset());
 }
 
 pub(crate) fn kv_highlight(key: &str, value: &str) {
-    println!(
+    outln_lossy!(
         "  {}{key:<24}{} {}{}{value}{}",
         dim(),
         reset(),

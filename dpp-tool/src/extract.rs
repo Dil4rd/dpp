@@ -30,9 +30,12 @@ pub(crate) fn extract_filesystem(
 }
 
 /// Print a summary of extraction statistics.
-pub(crate) fn print_extract_summary(stats: &dpp::ExtractStats, output: &Path) {
+pub(crate) fn print_extract_summary(
+    stats: &dpp::ExtractStats,
+    output: &Path,
+) -> std::io::Result<()> {
     let (d, r) = (dim(), reset());
-    println!();
+    outln!();
     section("Extraction Summary");
     kv("Output", &output.display().to_string());
     kv("Directories", &format_commas(stats.dirs));
@@ -48,5 +51,6 @@ pub(crate) fn print_extract_summary(stats: &dpp::ExtractStats, output: &Path) {
             format_commas(stats.bytes)
         ),
     );
-    println!();
+    outln!();
+    Ok(())
 }

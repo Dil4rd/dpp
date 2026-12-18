@@ -85,9 +85,17 @@ cargo run --example cpio-compare --release -p pbzx -- Payload
 
 ## Memory Usage
 
-| Mode | Peak memory | Notes |
-|------|-------------|-------|
-| TempFile (default) | ~50 MB | Streams through 64 KB buffers |
-| InMemory | ~1.2 GB | Buffers entire partition in RAM |
+Peak RSS and time of `dpp-tool` (release, `parallel`), measured 2026-12-18:
 
-The TempFile mode is recommended for production use — it uses temporary files for intermediate data and keeps memory usage low regardless of DMG size.
+| Command | Mode | Time | Peak RSS |
+|---------|------|-----:|---------:|
+| `dmg info` / `dmg ls`, 385 MB APFS DMG | header only | 0.06 s | ~5 MB |
+| `fs tree`, 243 MB HFS+ DMG | TempFile (default) | 6.8 s | 165 MB |
+| `fs tree`, 385 MB APFS DMG | TempFile (default) | 3.0 s | 187 MB |
+| `fs extract`, same APFS DMG (763 MB written) | TempFile (default) | 3.5 s | 187 MB |
+| `pkg ls`, KDK pkg in a 1 GB DMG | TempFile (default) | 6.0 s | 241 MB |
+| `fs tree`, HFS+ / APFS DMGs above | InMemory | 6.0 s / 1.7 s | 820 MB / 920 MB |
+
+TempFile keeps the partition on disk, but it is not constant-memory: it peaked
+at 165-240 MB on these images. Where that goes has not been measured. The
+other tables in this file were not re-measured for this one.

@@ -52,8 +52,8 @@ This avoids `dyn Read + Seek` (which requires object safety) and keeps everythin
 
 ```rust
 enum FilesystemHandle {
-    Hfs(HfsHandle),
-    Apfs(ApfsHandle),
+    Hfs(Box<HfsHandle>),
+    Apfs(Box<ApfsHandle>),
 }
 ```
 
@@ -73,14 +73,14 @@ Unified types bridge the two filesystem APIs:
 
 | Mode | How it works | Memory | Speed |
 |------|-------------|--------|-------|
-| `TempFile` | Streams decompressed partition to a temp file, then opens it | ~4 KB buffer | Normal |
-| `InMemory` | Decompresses entire partition into a `Vec<u8>` | Partition size | Faster |
+| `TempFile` | Streams decompressed partition to a temp file, then opens it | 165–240 MB peak RSS measured | Normal |
+| `InMemory` | Decompresses entire partition into a `Vec<u8>` | 0.8–0.9 GB peak RSS measured | Faster |
 
 TempFile is the default and recommended for production use. InMemory is useful for small DMGs (< 500 MB) or when you know the partition is small.
 
 ## Error Propagation
 
-`DppError` wraps all five crate error types using `#[from]`:
+`DppError` wraps the five format crates' error types using `#[from]`:
 
 ```rust
 pub enum DppError {
@@ -94,6 +94,9 @@ pub enum DppError {
     NoHfsPartition,
     NoApfsPartition,
     NoFilesystemPartition,
+    InvalidPath(String),
+    NoEntriesFound(String),
+    LimitExceeded { what: &'static str, size: u64, limit: u64 },
 }
 ```
 
@@ -101,7 +104,7 @@ This gives callers a single error type for the entire pipeline while preserving 
 
 ## Streaming Design
 
-The pipeline supports two streaming strategies to minimize memory usage. Both work identically for HFS+ and APFS volumes (and through `FilesystemHandle`):
+The pipeline supports two streaming strategies to avoid holding whole files in memory. Both work identically for HFS+ and APFS volumes (and through `FilesystemHandle`):
 
 ### PKG extraction via temp file
 

@@ -29,6 +29,7 @@ Commands are organized by pipeline layer with consistent verbs across layers:
 | `--in-memory` | Hold partitions, packages and payloads in memory |
 | `--max-in-memory <SIZE>` | Largest partition or file held in memory (default `4GiB`) |
 | `--max-payload <SIZE>` | Largest payload decompressed in memory with `--in-memory` (default `2GiB`) |
+| `--no-verify-seal` | Read sealed APFS volumes without verifying the seal; output is **unverified** |
 | `--no-color` | Disable colored output |
 
 Every size in an image is declared by the image itself, so reads are bounded
@@ -43,7 +44,8 @@ hint: drop --in-memory to stream the payload, or pass --max-payload 4GiB (or --m
 ```
 
 Without `--in-memory`, a Kernel Debug Kit's 4 GiB payload streams through a
-temp file in about 250 MB of memory. Streaming output is bounded at 64 GiB.
+temp file in about 250 MB of memory (`pkg ls` on a 1 GB KDK DMG peaked at
+241 MB RSS, measured 2026-12-18). Streaming output is bounded at 64 GiB.
 
 ### Overview Commands
 
@@ -70,7 +72,14 @@ dpp-tool fs tree <dmg> [path]        # Browse filesystem tree
 dpp-tool fs cat <dmg> <path>         # File to stdout
 dpp-tool fs stat <dmg> <path>        # File metadata (adapts labels to detected FS)
 dpp-tool fs find <dmg> [opts]        # Find files by name/type
+dpp-tool fs xattr <dmg> <path> [name] # List extended attributes, or dump one
+dpp-tool fs extract <dmg> [path] -o <dir> [--force]  # Extract to a directory
 ```
+
+`fs`, `hfs` and `apfs` `extract` never overwrite: a
+file already at the destination, or two entries that map to one host name, fail.
+`--force` replaces files already in the destination; colliding entries still
+fail.
 
 ### hfs — HFS+ Filesystem
 

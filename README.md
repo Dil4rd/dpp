@@ -20,7 +20,7 @@ DMG (UDIF) → HFS+ or APFS filesystem → PKG installer (XAR) → Payload (PBZX
 - **Cross-platform** — works on Linux, macOS, and Windows
 - **All Apple compression formats** — LZFSE, LZVN, LZBITMAP, XZ, Zlib, Bzip2
 - **Transparent compression** — `decmpfs` files on HFS+ and APFS read as their contents, not as nothing
-- **Bounded memory** — the default temp-file mode keeps the partition on disk and peaked at 165–240 MB RSS on the images measured (0.8–0.9 GB with `--in-memory`); header-only commands stay near 5 MB. See [Memory and Time](#memory-and-time)
+- **Bounded memory** — the default temp-file mode keeps the partition on disk and peaked at 57–89 MB RSS on the images measured (0.7–0.8 GB with `--in-memory`); header-only commands stay near 5 MB. See [Memory and Time](#memory-and-time)
 - **Sealed APFS** — macOS System volumes and cryptexes are read and verified against their seal (`--no-verify-seal` to skip); the `apfs` crate lists and opens every volume in a container
 - **Pure Rust** — zero `unsafe` in filesystem crates, minimal dependencies
 - **Modular** — use the full pipeline or individual crates standalone
@@ -183,14 +183,14 @@ Measured 2026-12-18 with a release `dpp-tool` built with `parallel`, as shipped:
 | Command | Mode | Time | Peak RSS |
 |---------|------|-----:|---------:|
 | `dmg info` / `dmg ls`, 385 MB APFS DMG | header only | 0.06 s | ~5 MB |
-| `fs tree`, 243 MB HFS+ DMG | temp-file (default) | 6.8 s | 165 MB |
-| `fs tree`, same 385 MB APFS DMG | temp-file (default) | 3.0 s | 187 MB |
-| `fs extract`, same APFS DMG (763 MB written) | temp-file (default) | 3.5 s | 187 MB |
-| `pkg ls`, KDK pkg in a 1 GB DMG | temp-file (default) | 6.0 s | 241 MB |
-| `fs tree`, HFS+ / APFS DMGs above | `--in-memory` | 6.0 s / 1.7 s | 820 MB / 920 MB |
+| `fs tree`, 243 MB HFS+ DMG | temp-file (default) | 6.3 s | 80 MB |
+| `fs tree`, same 385 MB APFS DMG | temp-file (default) | 2.2 s | 57 MB |
+| `fs extract`, same APFS DMG (763 MB written) | temp-file (default) | 3.4 s | 57 MB |
+| `pkg ls`, KDK pkg in a 1 GB DMG | temp-file (default) | 4.0 s | 85 MB |
+| `fs tree`, HFS+ / APFS DMGs above | `--in-memory` | 6.1 s / 1.7 s | 743 MB / 836 MB |
 
-Temp-file mode is not constant-memory: it peaked at 165–240 MB here, against
-0.8–0.9 GB in memory. Every in-memory read is bounded by the limits above.
+Temp-file mode is not constant-memory: it peaked at 57–89 MB here, against
+0.7–0.8 GB in memory. Every in-memory read is bounded by the limits above.
 APFS read speed is in [`apfs/`](apfs/#performance).
 
 ## CLI Commands

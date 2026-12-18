@@ -73,8 +73,8 @@ let files = dpp::extract_pkg_payload("image.dmg", "/path/to.pkg", "component")?;
 
 | Mode | Memory | Speed | Best for |
 |------|--------|-------|----------|
-| `TempFile` (default) | 165–240 MB peak RSS measured | Normal | Large DMGs (1+ GB) |
-| `InMemory` | 0.8–0.9 GB peak RSS measured | Fast | Small DMGs (< 500 MB) |
+| `TempFile` (default) | 57–89 MB peak RSS measured | Normal | Large DMGs (1+ GB) |
+| `InMemory` | 0.7–0.8 GB peak RSS measured | Fast | Small DMGs (< 500 MB) |
 
 Measured 2026-12-18 on 243 MB to 1 GB images with `dpp-tool` built with
 `parallel`; the [root README](../README.md#memory-and-time) has the table.

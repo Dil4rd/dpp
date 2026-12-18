@@ -90,12 +90,14 @@ Peak RSS and time of `dpp-tool` (release, `parallel`), measured 2026-12-18:
 | Command | Mode | Time | Peak RSS |
 |---------|------|-----:|---------:|
 | `dmg info` / `dmg ls`, 385 MB APFS DMG | header only | 0.06 s | ~5 MB |
-| `fs tree`, 243 MB HFS+ DMG | TempFile (default) | 6.8 s | 165 MB |
-| `fs tree`, 385 MB APFS DMG | TempFile (default) | 3.0 s | 187 MB |
-| `fs extract`, same APFS DMG (763 MB written) | TempFile (default) | 3.5 s | 187 MB |
-| `pkg ls`, KDK pkg in a 1 GB DMG | TempFile (default) | 6.0 s | 241 MB |
-| `fs tree`, HFS+ / APFS DMGs above | InMemory | 6.0 s / 1.7 s | 820 MB / 920 MB |
+| `fs tree`, 243 MB HFS+ DMG | TempFile (default) | 6.3 s | 80 MB |
+| `fs tree`, 385 MB APFS DMG | TempFile (default) | 2.2 s | 57 MB |
+| `fs extract`, same APFS DMG (763 MB written) | TempFile (default) | 3.4 s | 57 MB |
+| `pkg ls`, KDK pkg in a 1 GB DMG | TempFile (default) | 4.0 s | 85 MB |
+| `fs tree`, HFS+ / APFS DMGs above | InMemory | 6.1 s / 1.7 s | 743 MB / 836 MB |
 
 TempFile keeps the partition on disk, but it is not constant-memory: it peaked
-at 165-240 MB on these images. Where that goes has not been measured. The
+at 57-89 MB on these images, most of it udif's parallel decode batches
+(`PARALLEL_BATCH_BYTES`, 16 MiB; up to three are live at once). A build
+without `parallel` peaked at 7-23 MB, 1.5-3.5x slower. The
 other tables in this file were not re-measured for this one.

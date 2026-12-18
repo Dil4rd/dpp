@@ -1,6 +1,6 @@
 [package]
 name = "apfs"
-version = "0.5.1"
+version = "0.5.2-dev"
 edition = "2024"
 description = "Read-only APFS (Apple File System) parser"
 license = "MIT"
@@ -10,7 +10,7 @@ categories = ["parsing", "filesystem"]
 
 [dependencies]
 byteorder = "1.5"
-cmpfs = { version = "0.1.2", path = "../cmpfs" }
+cmpfs = { version = "0.1.3-dev", path = "../cmpfs" }
 # Sealed-volume node hashes (`apfs_hash_type_t`).
 sha2 = { version = "0.11", default-features = false }
 thiserror = "2"

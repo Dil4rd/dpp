@@ -1078,7 +1078,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [apple-lzbitmap 0.1.0](https://github.com/Dil4rd/dpp)
-- [cmpfs 0.1.2](https://github.com/Dil4rd/dpp)
+- [cmpfs 0.1.3-dev](https://github.com/Dil4rd/dpp)
 
 ```
 Copyright (c) 2022 Corellium LLC
@@ -1385,12 +1385,12 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [apfs 0.5.1](https://github.com/Dil4rd/dpp)
+- [apfs 0.5.2-dev](https://github.com/Dil4rd/dpp)
 - [apple-lzbitmap 0.1.0](https://github.com/Dil4rd/dpp)
-- [cmpfs 0.1.2](https://github.com/Dil4rd/dpp)
-- [dpp 0.8.0](https://github.com/Dil4rd/dpp)
-- [dpp-python 0.6.0](https://crates.io/crates/dpp-python)
-- [hfsplus 0.6.0](https://github.com/Dil4rd/dpp)
+- [cmpfs 0.1.3-dev](https://github.com/Dil4rd/dpp)
+- [dpp 0.8.1-dev](https://github.com/Dil4rd/dpp)
+- [dpp-python 0.6.1-dev](https://crates.io/crates/dpp-python)
+- [hfsplus 0.6.1-dev](https://github.com/Dil4rd/dpp)
 - [pbzx 0.5.3](https://github.com/Dil4rd/dpp)
 - [udif 0.6.0](https://github.com/Dil4rd/dpp)
 - [xara 0.5.0](https://github.com/Dil4rd/dpp)

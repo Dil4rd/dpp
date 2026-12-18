@@ -33,6 +33,9 @@
 use std::path::{Path, PathBuf};
 
 const DIR: &str = "../tests/decmpfs";
+/// LZBITMAP files (types 13 and 14) macOS wrote via `aa extract -afsc
+/// lzbitmap`, in the same layout. See `docs/FIXTURES.md`.
+const LZBITMAP_DIR: &str = "../tests/decmpfs-lzbitmap";
 
 struct Fixture {
     name: String,
@@ -45,7 +48,11 @@ struct Fixture {
 /// Parse the manifest the minting script writes. Tab-separated so `cmpfs`
 /// needs no dev-dependency to read it.
 fn manifest() -> Vec<Fixture> {
-    let path = PathBuf::from(DIR).join("manifest.tsv");
+    manifest_in(DIR)
+}
+
+fn manifest_in(dir: &str) -> Vec<Fixture> {
+    let path = PathBuf::from(dir).join("manifest.tsv");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "{}: {e}\ngenerate the fixtures on a Mac; see this file's header",
@@ -69,23 +76,40 @@ fn manifest() -> Vec<Fixture> {
         .collect()
 }
 
-fn read(name: &str) -> Option<Vec<u8>> {
-    let path = Path::new(DIR).join(name);
+fn read_in(dir: &str, name: &str) -> Option<Vec<u8>> {
+    let path = Path::new(dir).join(name);
     std::fs::read(&path).ok()
 }
 
 #[test]
 #[ignore]
 fn decodes_every_payload_macos_wrote() {
-    let fixtures = manifest();
+    decode_all(DIR);
+}
+
+/// The LZBITMAP set: inline type 13 (including stored blocks) and type 14.
+#[test]
+#[ignore]
+fn decodes_every_lzbitmap_payload_macos_wrote() {
+    let fixtures = decode_all(LZBITMAP_DIR);
+    for t in [13, 14] {
+        assert!(
+            fixtures.iter().any(|f| f.compression_type == t),
+            "no type {t} fixture in {LZBITMAP_DIR}"
+        );
+    }
+}
+
+fn decode_all(dir: &str) -> Vec<Fixture> {
+    let fixtures = manifest_in(dir);
     assert!(!fixtures.is_empty(), "manifest is empty");
 
     for f in &fixtures {
-        let attr = read(&format!("{}.decmpfs", f.name))
+        let attr = read_in(dir, &format!("{}.decmpfs", f.name))
             .unwrap_or_else(|| panic!("{}: missing .decmpfs", f.name));
-        let expected = read(&format!("{}.expected", f.name))
+        let expected = read_in(dir, &format!("{}.expected", f.name))
             .unwrap_or_else(|| panic!("{}: missing .expected", f.name));
-        let rsrc = read(&format!("{}.rsrc", f.name));
+        let rsrc = read_in(dir, &format!("{}.rsrc", f.name));
 
         // The manifest must agree with the attribute, or the fixture set and
         // the manifest have drifted apart.
@@ -128,7 +152,11 @@ fn decodes_every_payload_macos_wrote() {
     let mut types: Vec<u32> = fixtures.iter().map(|f| f.compression_type).collect();
     types.sort_unstable();
     types.dedup();
-    eprintln!("{} fixtures, compression types {types:?}", fixtures.len());
+    eprintln!(
+        "{dir}: {} fixtures, compression types {types:?}",
+        fixtures.len()
+    );
+    fixtures
 }
 
 /// The fixtures are only worth keeping if they reach the paths that no second

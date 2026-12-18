@@ -218,11 +218,10 @@ fn decompress_inline(compression_type: u32, payload: &[u8], size: usize) -> Resu
         // instead of silently shifting the output by one.
         9 => strip_marker(payload, 0xCC),
         11 => decode_lzfse(&mut lzfse_rust::LzfseRingDecoder::default(), payload, size),
-        // PROVISIONAL: nothing independent covers type 13's layout. The
-        // stream following the 16-byte header, as one block of at most
-        // `BLOCK_SIZE`, is what zbitmap's `decmpfs.rs` documents after
-        // linux-apfs-rw; no fixture holds a type-13 file, since the cryptexes
-        // keep every LZBITMAP file in its resource fork.
+        // The stream follows the 16-byte header, as one block of at most
+        // `BLOCK_SIZE`: zbitmap's `decmpfs.rs` after linux-apfs-rw, and
+        // confirmed by six type-13 files macOS 26.3 wrote (`aa extract -afsc
+        // lzbitmap`), all decoding to their original bytes.
         13 => {
             if size > BLOCK_SIZE {
                 return Err(CmpfsError::CorruptedData(format!(
@@ -416,8 +415,9 @@ fn decode_lzfse(
 /// A block opens with `Z` (`ZBM`, the stream signature) or with a byte whose
 /// low nibble is `0xf`, which marks the rest as stored. That rule is
 /// linux-apfs-rw's `compress.c`, as zbitmap's `decmpfs.rs` reproduces it, and
-/// libarchive has no LZBITMAP; the cryptex fixtures hold no stored block, so it
-/// is PROVISIONAL and unverified on real data.
+/// libarchive has no LZBITMAP. Confirmed for inline blocks: three type-13 files
+/// macOS 26.3 wrote open with `0xff` and decode. PROVISIONAL for resource-fork
+/// blocks: no fixture is known to hold a stored type-14 block.
 ///
 /// Apple's writer leaves slack after the stream's end chunk: all 1,643
 /// type-14 blocks in the cryptex fixtures run on 33 to 614 bytes, and the slack

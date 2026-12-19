@@ -475,3 +475,98 @@ def test_pipeline_reads_lzbitmap_file(tmp_path):
         hashlib.sha256(data).hexdigest()
         == "162dfe11e50ebf997e4aad69a193fde472faf4670206919b23907eb2e5a252a5"
     )
+
+
+# ── Apple Archive ───────────────────────────────────────────────────────
+
+
+def _aa_entry(fields, blobs=b""):
+    """An AA01 entry: magic, u16 LE header size, fields, blobs."""
+    return b"AA01" + (6 + len(fields)).to_bytes(2, "little") + fields + blobs
+
+
+def _aa_file(path, data, sha256):
+    p = path.encode()
+    fields = b"TYP1F" + b"PATP" + len(p).to_bytes(2, "little") + p
+    fields += b"SH2H" + sha256 + b"DATA" + len(data).to_bytes(2, "little")
+    return _aa_entry(fields, data)
+
+
+def _write_aar(tmp_path, *entries):
+    path = tmp_path / "synthetic.aar"
+    path.write_bytes(b"".join(entries))
+    return str(path)
+
+
+def test_apple_archive_synthetic(tmp_path):
+    """Extraction verifies digests, refuses to overwrite, counts symlinks."""
+    import hashlib
+
+    good = hashlib.sha256(b"abc").digest()
+    link = _aa_entry(b"TYP1L" + b"PATP\x04\x00link")
+    path = _write_aar(tmp_path, _aa_file("a", b"abc", good), link)
+    with dpp.AppleArchive.open(path) as aar:
+        assert aar.codec is None
+        assert aar.magic == "AA01"
+        assert [e.path for e in aar.list()] == ["a", "link"]
+        assert aar.list_lines()[1] == "L PAT=link"
+        assert aar.extract_file("a") == b"abc"
+        out = tmp_path / "out"
+        stats = aar.extract_all(str(out))
+        assert (stats.files, stats.symlinks_skipped) == (1, 1)
+        assert not (out / "link").exists()
+        with pytest.raises(dpp.InvalidFormatError):
+            aar.extract_all(str(out))
+        assert aar.extract_all(str(out), overwrite=True).files == 1
+
+    bad = _write_aar(tmp_path, _aa_file("bad", b"abd", good))
+    with dpp.AppleArchive.open(bad) as aar:
+        with pytest.raises(dpp.InvalidFormatError, match="bad"):
+            aar.extract_all(str(tmp_path / "bad-out"))
+    assert not (tmp_path / "bad-out" / "bad").exists()
+
+
+def test_apple_archive_max_size(tmp_path):
+    import hashlib
+
+    path = _write_aar(tmp_path, _aa_file("a", b"abc", hashlib.sha256(b"abc").digest()))
+    with dpp.AppleArchive.open(path, max_size=2) as aar:
+        with pytest.raises(dpp.LimitExceededError):
+            aar.extract_file("a")
+
+
+APPLE_ARCHIVE_FIXTURE = os.environ.get("DPP_TEST_APPLE_ARCHIVE")
+
+
+@pytest.mark.skipif(
+    APPLE_ARCHIVE_FIXTURE is None,
+    reason="DPP_TEST_APPLE_ARCHIVE not set (path to tests/apple-archive)",
+)
+def test_apple_archive_fixtures(tmp_path):
+    """list_lines matches `aa list -v`; extraction reproduces src.sha256."""
+    import hashlib
+
+    root = APPLE_ARCHIVE_FIXTURE
+    with open(os.path.join(root, "src.sha256")) as f:
+        want = {
+            line.split("  ", 1)[1].strip().removeprefix("./"): line.split("  ", 1)[0]
+            for line in f
+        }
+    for name in ["default", "raw", "lzma", "lzfse", "lzbitmap", "zlib", "lz4"]:
+        with dpp.AppleArchive.open(os.path.join(root, f"{name}.aar")) as aar:
+            with open(os.path.join(root, "list", f"{name}.txt")) as f:
+                assert aar.list_lines() == f.read().splitlines(), name
+            out = tmp_path / name
+            stats = aar.extract_all(str(out))
+            assert stats.symlinks_skipped == 2
+            assert stats.files == len(want)
+            for rel, digest in want.items():
+                assert hashlib.sha256((out / rel).read_bytes()).hexdigest() == digest
+
+    with dpp.AppleArchive.open(os.path.join(root, "ota", "payload.005")) as aar:
+        assert (aar.codec, aar.magic) == ("lzma", "YAA1")
+        with open(os.path.join(root, "ota", "payload.005.list.txt")) as f:
+            assert aar.list_lines() == f.read().splitlines()
+
+    with pytest.raises(dpp.UnsupportedError):
+        dpp.AppleArchive.open(os.path.join(root, "aea", "key.aea"))

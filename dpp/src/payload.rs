@@ -201,7 +201,7 @@ fn gzip_capacity_hint(data: &[u8], limit: Option<u64>) -> u64 {
 ///
 /// Takes the payload by value so a bare CPIO one is adopted as it is, and a
 /// gzip one is dropped as soon as it has been decoded.
-fn payload_archive(data: Vec<u8>, limit: Option<u64>) -> Result<pbzx::Archive> {
+pub(crate) fn payload_archive(data: Vec<u8>, limit: Option<u64>) -> Result<pbzx::Archive> {
     match sniff(&mut Cursor::new(&data[..]))? {
         Encoding::Pbzx => pbzx_archive(Cursor::new(data), limit),
         Encoding::Cpio => {

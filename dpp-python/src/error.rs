@@ -91,6 +91,9 @@ pub fn to_pyerr(err: dpp::DppError) -> PyErr {
 
         // PBZX sub-errors
         E::Pbzx(pbzx_err) => pbzx_to_pyerr(pbzx_err, &err),
+
+        // Apple Archive sub-errors
+        E::AppleArchive { source, .. } => aar_to_pyerr(source, &err),
     }
 }
 
@@ -186,5 +189,27 @@ fn pbzx_to_pyerr(pbzx_err: &dpp::pbzx::PbzxError, top: &dpp::DppError) -> PyErr 
         P::Decompression(_) | P::Compression(_) => DecompressionError::new_err(top.to_string()),
         P::UnexpectedEof(_) => IoError::new_err(top.to_string()),
         P::Unsupported(_) => UnsupportedError::new_err(top.to_string()),
+    }
+}
+
+/// Apple Archive failures. Exhaustive on purpose: `apple_aar::Error` is not
+/// `#[non_exhaustive]`, so a new variant fails this build until it is mapped.
+fn aar_to_pyerr(aar_err: &dpp::apple_aar::Error, top: &dpp::DppError) -> PyErr {
+    use dpp::apple_aar::Error as A;
+    match aar_err {
+        A::Io(_) => IoError::new_err(top.to_string()),
+        A::Pbzx(p) => pbzx_to_pyerr(p, top),
+        A::BadMagic { .. }
+        | A::HeaderTooSmall { .. }
+        | A::UnknownFieldType { .. }
+        | A::FieldOverrun { .. }
+        | A::DuplicateField { .. }
+        | A::Truncated { .. }
+        | A::DigestMismatch { .. }
+        | A::BadXattr { .. } => InvalidFormatError::new_err(top.to_string()),
+        A::BlobTooLarge { .. } => LimitExceededError::new_err(top.to_string()),
+        // A caller reading the data after a later blob: not the input's fault.
+        A::DataConsumed => pyo3::exceptions::PyRuntimeError::new_err(top.to_string()),
+        A::Unsupported(_) => UnsupportedError::new_err(top.to_string()),
     }
 }

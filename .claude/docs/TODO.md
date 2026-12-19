@@ -390,6 +390,23 @@ Drafts are in `tools/dependent-prs/`. They were written against the 2026-12-18 r
 - wasm32: it is unknown whether `cmpfs` and `lzfse_rust` build there. systemless targets the browser. Check with `cargo check --target wasm32-unknown-unknown -p cmpfs`.
 - No crate declares `rust-version`. The effective floors are apfs 1.88 (`sha2` 0.11), xara 1.86, and hfsplus and cmpfs 1.85.
 
+## Parked: raw images in dpp-tool
+
+`dpp-tool` rejects every raw image (`tests/appfs.raw`, `tests/hfsp.raw`, the cryptexes) with "expected 'koly' trailer": `DmgPipeline::open` assumes UDIF.
+
+The magics tell them apart:
+- `NXSB` at 32 is an APFS container;
+- `H+`/`HX` at 1024 is an HFS+/HFSX volume;
+- `EFI PART` at 512 or 4096 is GPT, `ER`+`PM` is APM, plus MBR;
+- `koly` at the end is UDIF.
+
+Options:
+- (A) Detect inside `DmgPipeline::open`.
+- (B) A detecting `dpp::open_image` returning `Image::{Dmg, Apfs, Hfs}`, opening raw volumes directly with no temp file. Recommended.
+- (C) CLI-only detection.
+
+Raw partitioned disks (GPT/APM/MBR) would be a second phase. Parked 2026-12-19 until the dpp-tool architecture review.
+
 ## Open in xara
 
 Four behaviours agreed for a follow-up and not yet done as of xara 0.4.0.

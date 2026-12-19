@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Apple Archives, through `apple-aar`: `open_payload_file` sniffs a
+  standalone payload into `Payload::{Cpio, AppleArchive}`. `AppleArchive`
+  lists, reads a file and extracts under the filesystem extraction rules, with
+  digests verified on extract; a mismatch or short data removes the file and
+  fails naming the entry. `AEA1` is `Unsupported`
+- `DppError::AppleArchive`
+- `ExtractStats::metadata_skipped` and `special_skipped`
+
 ### Changed
 
+- `ExtractStats` is `#[non_exhaustive]` (breaking)
 - Internal pins follow the workspace crate bumps
 
 ## [0.8.0] - 2026-12-18

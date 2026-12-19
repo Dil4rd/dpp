@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `payload` commands take a standalone Apple Archive or OTA payload chunk in
+  place of `<dmg> <pkg> <comp>`, recognised by its magic. `ls -v` prints
+  exactly `aa list -v`; `info` shows codec, magic and entry count; `cat` and
+  `extract` verify digests. `AEA1` is refused
+- `payload extract --force` for Apple Archives
+
 ### Changed
 
 - Internal pins follow the workspace crate bumps
+- `payload` PKG_PATH and COMPONENT are optional positionals, required for a
+  DMG
 
 ## [0.8.0] - 2026-12-18
 

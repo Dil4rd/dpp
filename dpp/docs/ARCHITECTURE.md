@@ -22,6 +22,18 @@ archive.extract_all(dest)       →  files on disk
 
 Each stage is independently usable — you can stop at any level. The `open_filesystem()` method tries HFS+ first, then falls back to APFS.
 
+A payload that stands alone enters at the last stage:
+
+```
+open_payload_file(path, &limits) →  Payload::Cpio(pbzx::Archive)
+                                 or Payload::AppleArchive(AppleArchive)
+aar.extract_all(dest, options)   →  files on disk, digests verified
+```
+
+`AppleArchive` rereads its source for each pass rather than holding entries, so
+an archive of any size streams. Its extraction shares `FilesystemHandle`'s
+host-path mapping and no-overwrite helpers.
+
 ## Type Erasure
 
 The main design challenge is that `HfsVolume<R>` and `ApfsVolume<R>` are generic over the reader type, but handles need to be returned from methods that choose the reader type at runtime.

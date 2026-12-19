@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- The whole `pbz?` family: `pbze` (LZFSE), `pbzb` (LZBITMAP), `pbzz` (zlib)
+  and `pbz4` (LZ4 in Apple's `bv41` framing), alongside `pbzx`. `Codec`,
+  `PbzxHeader::codec` and `PbzxReader::codec` name it. Every codec is bounded
+  to its chunk's declared size, and covered by `parallel`.
+- `PbzxReader::into_stream` returns a `ChunkStream`, a `Read` over the
+  decompressed bytes that holds one chunk at a time.
+- `AA01_MAGIC`, `YAA1_MAGIC`.
+
+### Changed
+
+- `PbzxReader::new` and `PbzxHeader::is_valid` accept every known `pbz?`
+  magic. `is_pbzx` still matches `pbzx` only.
+- `Archive` refuses a payload that decompresses to an Apple Archive entry
+  stream with `Unsupported`, instead of failing inside the cpio parser.
+
 ## [0.5.3] - 2026-12-10
 
 ### Added

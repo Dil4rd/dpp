@@ -9,7 +9,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey)
 
-Parse, extract, and create PBZX archives used in macOS software updates and `.pkg` installers.
+Parse, extract, and create PBZX archives used in macOS software updates and `.pkg` installers,
+and read the whole `pbz?` family Apple Archive writes: `pbzx` (LZMA), `pbze` (LZFSE),
+`pbzb` (LZBITMAP), `pbzz` (zlib) and `pbz4` (Apple LZ4, `bv41` framing).
 
 **The only native Rust PBZX implementation** — 1,500x faster file listing than `cpio-archive`.
 
@@ -44,13 +46,19 @@ No other Rust crate handles the full PBZX pipeline: XZ decompression → CPIO pa
 | **List files** | Parse PBZX, decompress XZ chunks, parse CPIO, list entries |
 | **Extract files** | Extract individual files or entire archive to disk |
 | **Pack files** | Create new PBZX archives from directories or data |
-| **Parallel decompression** | Multi-threaded XZ decompression via `parallel` feature |
+| **Parallel decompression** | Multi-threaded chunk decompression, every codec, via `parallel` feature |
+| **Streaming** | `PbzxReader::into_stream()` is a `Read` over the decompressed bytes, one chunk in memory |
+
+An Apple Archive's decompressed stream is an `AA01`/`YAA1` entry stream, not
+cpio; `Archive` refuses it with a clear error, and the
+[`apple-aar`](../apple-aar) crate reads it.
 
 ### Format Support
 
 | Format | Read | Write | Description |
 |--------|:----:|:-----:|-------------|
 | PBZX | ✓ | ✓ | Apple's streaming XZ compression |
+| `pbze` `pbzb` `pbzz` `pbz4` | ✓ | ❌ | The same container with LZFSE, LZBITMAP, zlib or LZ4 (`bv41`) chunks |
 | CPIO odc (`070707`) | ✓ | ✓ | POSIX.1 portable format |
 | CPIO newc (`070701`) | ✓ | ✓ | SVR4 format (no CRC) |
 | CPIO crc (`070702`) | ✓ | ❌ | SVR4 format (with CRC) |

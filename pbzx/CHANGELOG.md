@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `Archive` refuses a payload that decompresses to an Apple Archive entry
   stream with `Unsupported`, instead of failing inside the cpio parser.
 
+### Fixed
+
+- Building without the `pack` feature no longer warns about unused imports.
+
 ## [0.5.3] - 2026-12-10
 
 ### Added

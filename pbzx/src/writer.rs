@@ -3,8 +3,12 @@
 //! This module provides functionality to create new PBZX archives from files
 //! or directories.
 
+#[cfg(feature = "pack")]
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+#[cfg(feature = "pack")]
+use std::io::BufWriter;
+use std::io::{Read, Write};
+#[cfg(feature = "pack")]
 use std::path::Path;
 
 use byteorder::{BigEndian, WriteBytesExt};

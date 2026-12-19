@@ -268,7 +268,8 @@ Each crate is published independently and can be used on its own:
 | [`udif`](udif/) | Apple DMG (UDIF) disk images — read & write with LZFSE/XZ/Zlib/Bzip2 |
 | [`hfsplus`](hfsplus/) | HFS+ and HFSX filesystem — B-tree traversal, extent overflow, Unicode, xattrs |
 | [`xara`](xara/) | XAR archives and macOS PKG installers — TOC parsing, payload extraction |
-| [`pbzx`](pbzx/) | PBZX streaming archives — chunked XZ decompression, CPIO read/write |
+| [`pbzx`](pbzx/) | PBZX streaming archives — every `pbz?` codec (LZMA, LZFSE, LZBITMAP, zlib, LZ4), CPIO read/write |
+| [`apple-aar`](apple-aar/) | Apple Archive (`.aar`, `AA01`/`YAA1`) streaming entry reader, on `pbzx`; not yet wired into `dpp` |
 | [`apfs`](apfs/) | APFS containers and volumes — checksums, object maps, catalog B-trees, xattrs |
 | [`cmpfs`](cmpfs/) | decmpfs transparent compression — zlib, LZVN, LZFSE, stored blocks |
 | [`apple-lzbitmap`](apple-lzbitmap/) | Apple LZBITMAP decoder — strict, `no_std`, zero dependencies |

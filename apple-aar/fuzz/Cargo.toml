@@ -1,0 +1,23 @@
+[package]
+name = "apple-aar-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+apple-aar = { path = ".." }
+libfuzzer-sys = "0.4"
+
+# Its own workspace, so the parent workspace neither builds nor locks it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "entries"
+path = "fuzz_targets/entries.rs"
+test = false
+doc = false
+bench = false

@@ -867,6 +867,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
+- [sha1 0.11.0](https://github.com/RustCrypto/hashes)
 - [sha2 0.11.1](https://github.com/RustCrypto/hashes)
 
 ```
@@ -1386,10 +1387,11 @@ SOFTWARE.
 
 Used by:
 - [apfs 0.5.2-dev](https://github.com/Dil4rd/dpp)
+- [apple-aar 0.1.0-dev](https://github.com/Dil4rd/dpp)
 - [apple-lzbitmap 0.1.0](https://github.com/Dil4rd/dpp)
 - [cmpfs 0.1.3-dev](https://github.com/Dil4rd/dpp)
-- [dpp 0.8.1-dev](https://github.com/Dil4rd/dpp)
-- [dpp-python 0.6.1-dev](https://crates.io/crates/dpp-python)
+- [dpp 0.9.0-dev](https://github.com/Dil4rd/dpp)
+- [dpp-python 0.7.0-dev](https://crates.io/crates/dpp-python)
 - [hfsplus 0.6.1-dev](https://github.com/Dil4rd/dpp)
 - [pbzx 0.5.4-dev](https://github.com/Dil4rd/dpp)
 - [udif 0.6.0](https://github.com/Dil4rd/dpp)

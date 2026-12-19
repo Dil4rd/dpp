@@ -309,47 +309,26 @@ mode, uid, gid, size and a 32-bit checksum per file. `lsbom` and `mkbom` both
 ship with macOS, so unlike decmpfs this work would have an oracle on both
 sides — generate with one, cross-check against the other.
 
-**B. Apple Archive (AA01) is not read** `[verified]`. Measured on macOS 26.3
-with `/usr/bin/aa`: an Apple Archive is an `AA01` entry stream, optionally
-wrapped in a `pbz?` compression container whose last magic byte selects the
-codec.
+**B. Apple Archive (AA01) is read** — done (Dec 2026). `pbzx` decodes every
+`pbz?` codec, `apple-aar` reads `AA01`/`YAA1` entry streams, and `dpp`
+(`open_payload_file`, `AppleArchive`), `dpp-tool payload` and `dpp-python`
+(`AppleArchive`) list and extract them. Digests are verified on extract, not on
+list; `AEA1` is refused. Oracles in `tests/apple-archive/` (gitignored): `payload
+ls -v` equals `aa list -v` byte for byte on all 7 `aa archive` samples and both
+OTA chunks; every sample extracts to `src.sha256`; every file of the OTA chunk
+matches its `.ecc` `SH1`. Package payloads stay cpio: none carrying an Apple
+Archive has been seen.
 
-| `aa archive -a` | magic |
-|---|---|
-| `raw` | `AA01` |
-| `lzma` | `pbzx` |
-| `lzfse` | `pbze` |
-| `lzbitmap` | `pbzb` |
-| `zlib` | `pbzz` |
-| `lz4` | `pbz4` |
-
-So `pbzx` is the lzma member of that family, and this workspace already reads
-the container. Two things are missing: `pbzx/src/format.rs` accepts only the
-`pbzx` magic, and the decompressed stream is handed to the cpio reader, which
-an `AA01` stream is not. An Apple Archive written with `-a lzma` therefore
-parses its chunk framing and then fails inside cpio, rather than being
-rejected on its magic.
-
-The `AA01` header is a field table — `41 41 30 31 47 00 54 59 50 31 44 50 41
-54 50 00` is `AA01`, then key `TYP` type `1`, key `PAT` type `P`.
-
-Smaller than previously recorded here: the container is written, the codecs
-are present (LZBITMAP now via `apple-lzbitmap`, not yet wired into `pbzx`),
-and what remains is magic dispatch plus an entry parser.
-
-**Next feature, gated on real samples.** Scope:
-- `pbzx` dispatches all four `pbz?` codecs; LZ4 would be a new dependency.
-- An `AA01` entry parser; module or crate to be decided in a design pass.
-- `dpp`/CLI read Apple Archives as they read cpio payloads.
-
-**Sample gate met (2026-12-18).** `tests/apple-archive/` (gitignored; see its README) holds:
-- `aa archive` output for every codec, with `aa list -v` text and json as the oracle.
-- Two Apple-shipped iOS 17.7.11 OTA `payloadv2` chunks with their `aa list` output.
-
-Findings the parser must handle, from the real samples:
-- **OTA payloads are `pbzx` around a `YAA1` stream, not `AA01`.**
-- The `.ecc` companion opens with an `M` (metadata) entry carrying `YAF`, the list of archive fields.
-Design pass next, then implementation.
+What remains:
+- Entry types `B`, `C`, `P`, `S` are modelled from `aa`'s type list but
+  unobserved; extraction counts them as special and skips them.
+- The meaning of `AFT` (every OTA file entry, `AFT=9`) and `YEC` (the `.ecc`
+  blob, 82 bytes per file) is unknown. Both are listed, not interpreted.
+- A hard link whose entry carries `SIZ` but no `DAT` is refused
+  (`PROVISIONAL(anomaly-channel)`); `aa` was only seen duplicating the data.
+- Writing archives, and `AEA1` decryption, are out of scope.
+- Metadata (mode, times, xattrs) is not applied on extraction, as for
+  filesystems.
 
 **C. LZBITMAP has no pure-Rust decoder.** Done, via `apple-lzbitmap`;
 `cmpfs` decodes types 13 (provisional layout, no fixture) and 14 (every file on

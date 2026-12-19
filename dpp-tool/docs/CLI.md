@@ -112,7 +112,7 @@ dpp-tool pkg find <dmg>              # Find all .pkg files on volume
 dpp-tool pkg cat <dmg> <pkg> <file>  # XAR entry to stdout (Distribution, etc.)
 ```
 
-### payload — PKG Component Payloads
+### payload — PKG Component Payloads and Standalone Archives
 
 Payloads can be PBZX, gzip-compressed CPIO or bare CPIO. The format is detected from the first bytes.
 
@@ -122,7 +122,27 @@ dpp-tool payload ls <dmg> <pkg> <comp> [path]     # List payload files
 dpp-tool payload tree <dmg> <pkg> <comp>          # Browse payload tree
 dpp-tool payload find <dmg> <pkg> <comp> [opts]   # Find files in payload
 dpp-tool payload cat <dmg> <pkg> <comp> <file>    # Extract payload file
+dpp-tool payload extract <dmg> <pkg> <comp> [path] -o <dir>
 ```
+
+The same commands take a standalone payload file in place of
+`<dmg> <pkg> <comp>`: an Apple Archive (`.aar`, `AA01`), an OTA `payloadv2`
+chunk (`YAA1`), or a `pbz?` file around either or around cpio. It is
+recognised by its magic, so there is no flag. An encrypted archive (`AEA1`) is
+refused.
+
+```bash
+dpp-tool payload info archive.aar                  # Codec, magic, entry count
+dpp-tool payload ls archive.aar [path]             # Directory listing
+dpp-tool payload ls -v archive.aar [path]          # Exactly `aa list -v`
+dpp-tool payload cat archive.aar dir/hello.txt     # Verified file to stdout
+dpp-tool payload extract archive.aar [path] -o out [--force]
+```
+
+Apple Archive files are checked against their `CKS`/`SH1`/`SH2` digests on
+`cat` and `extract`, not on `ls`. A mismatch, or data that ends early, removes
+the file and fails naming the entry. Nothing is overwritten without `--force`.
+Symlinks are counted, not created; hard links come out as copies.
 
 ## Examples
 

@@ -357,6 +357,16 @@ with dpp.ApfsVolume.open("apfs_partition.img") as vol:
 | `decompressed_size` | Size of decompressed CPIO data |
 | `cpio_data()` | Raw CPIO bytes |
 
+**`AppleArchive`** — Apple Archive (`.aar`, OTA payload chunks) reader. Context manager. Streams: each call rereads the file. `AppleArchive.open(path, max_size=DEFAULT_MAX_IN_MEMORY, max_output=DEFAULT_MAX_OUTPUT)`; an encrypted `AEA1` archive raises `UnsupportedError`.
+
+| Property/Method | Description |
+|----------------|-------------|
+| `codec` / `magic` | Container codec (`"lzma"`, ..., or `None`) and entry magic (`"AA01"`/`"YAA1"`) |
+| `list()` | List entries, returns `list[FileEntry]` |
+| `list_lines()` | Entries exactly as `aa list -v` prints them |
+| `extract_file(path)` | One file as `bytes`, digest-verified |
+| `extract_all(dest, overwrite=False)` | Extract all, digest-verified, returns `ExtractStats`. Symlinks counted, not created |
+
 **`CpioBuilder`** — Create CPIO archives.
 
 | Method | Description |

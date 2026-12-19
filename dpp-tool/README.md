@@ -110,6 +110,8 @@ dpp-tool --temp-file info large.dmg
 | `dpp-tool payload tree <dmg> <pkg> <comp>` | Browse payload tree |
 | `dpp-tool payload find <dmg> <pkg> <comp> [opts]` | Find payload files |
 | `dpp-tool payload cat <dmg> <pkg> <comp> <file>` | Extract payload file |
+| `dpp-tool payload extract <dmg> <pkg> <comp> [path] -o <dir>` | Extract payload to a directory |
+| `dpp-tool payload <cmd> <file.aar> ...` | Any of the above on a standalone Apple Archive or OTA chunk; `ls -v` prints exactly `aa list -v` |
 
 ## Examples
 
@@ -179,6 +181,14 @@ dpp-tool payload tree Kernel_Debug_Kit.dmg /KernelDebugKit.pkg com.apple.pkg.KDK
 
 # Extract a file from the payload
 dpp-tool payload cat Kernel_Debug_Kit.dmg /KernelDebugKit.pkg com.apple.pkg.KDK /usr/bin/some_tool > tool
+```
+
+### Apple Archive (`.aar`, OTA payload chunks)
+
+```bash
+dpp-tool payload info archive.aar                 # codec, magic, entry count
+dpp-tool payload ls -v payload.005 | diff - <(aa list -v -i payload.005)
+dpp-tool payload extract archive.aar -o out       # digests verified; --force to replace
 ```
 
 ## License

@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `AppleArchive`: `open(path, max_size, max_output)`, `codec`, `magic`,
+  `list()`, `list_lines()` (exactly `aa list -v`), `extract_file()` and
+  `extract_all(dest, overwrite=False)`, with digests verified on extract
+- `ExtractStats.metadata_skipped` and `special_skipped`
+- `DEFAULT_MAX_OUTPUT`
+
 ### Changed
 
-- Internal `dpp` pin follows its 0.8.1 bump
+- Internal `dpp` pin follows its 0.9.0 bump
 
 ## [0.6.0] - 2026-12-18
 

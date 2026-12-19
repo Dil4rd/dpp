@@ -15,11 +15,11 @@ udif (DMG)   hfsplus (HFS+)   apfs (APFS)   xara (XAR/PKG)   pbzx (PBZX/CPIO)
                         ↓
                    apple-lzbitmap (LZBITMAP codec; no dependencies)
 
-apple-aar (Apple Archive entries) → pbzx (pbz? containers) → apple-lzbitmap
+dpp → apple-aar (Apple Archive entries) → pbzx (pbz? containers) → apple-lzbitmap
 ```
 
-`pbzx` depends on `apple-lzbitmap` for `pbzb` chunks. `apple-aar` is not yet
-used by `dpp`.
+`pbzx` depends on `apple-lzbitmap` for `pbzb` chunks. `dpp` reads standalone
+Apple Archives through `apple-aar`; package payloads stay cpio.
 
 ## Data Flow
 
@@ -50,7 +50,7 @@ DMG → decompress partition → mount HFS+ or APFS filesystem → find .pkg →
   models the same way in `decmpfs_hides_xattr`.
 
 - **apple-lzbitmap** — LZBITMAP decoder: one stream (`ZBM` + version, chunks, end chunk) in, bytes out. `no_std`, no dependencies, no `unsafe`, and stricter than every other reader: unused literals, distances, masks or selectors, and padding other than Apple's, are refused. Framing streams into files (decmpfs offset table, stored-block marker, slack after the end chunk, trimmed with `decode::stream_len`) is the caller's. `cmpfs` does that framing for types 13 and 14. Its fixture test uses `apfs` as a path-only dev-dependency, which packaging strips, so `apfs → cmpfs → apple-lzbitmap` does not form a publish cycle.
-- **dpp** — Pipeline library. Chains udif→hfsplus/apfs→xara→pbzx. Provides `DmgPipeline` (with `open_filesystem()` / `open_filesystem_with_mode()`), `FilesystemHandle` (unified HFS+/APFS access), unified types (`FsType`, `FsFileStat`, `FsVolumeInfo`, `FsDirEntry`, `FsWalkEntry`, `FsEntryKind`), `find_packages()`, `extract_pkg_payload()`, `ExtractOptions` (extraction never overwrites unless `overwrite` is set).
-- **dpp-tool** — CLI tool with subcommands for interactive exploration of each pipeline stage. The `fs` command auto-detects HFS+ or APFS; `hfs` and `apfs` commands target specific filesystems. Global `--in-memory` / `--temp-file` flags control extraction mode.
+- **dpp** — Pipeline library. Chains udif→hfsplus/apfs→xara→pbzx. Provides `DmgPipeline` (with `open_filesystem()` / `open_filesystem_with_mode()`), `FilesystemHandle` (unified HFS+/APFS access), unified types (`FsType`, `FsFileStat`, `FsVolumeInfo`, `FsDirEntry`, `FsWalkEntry`, `FsEntryKind`), `find_packages()`, `extract_pkg_payload()`, `ExtractOptions` (extraction never overwrites unless `overwrite` is set). `open_payload_file` sniffs a standalone payload into `Payload::{Cpio, AppleArchive}`; `AppleArchive` streams entries, verifies digests on extract and extracts through the same host-path and no-overwrite helpers as `FilesystemHandle`.
+- **dpp-tool** — CLI tool with subcommands for interactive exploration of each pipeline stage. The `fs` command auto-detects HFS+ or APFS; `hfs` and `apfs` commands target specific filesystems. Global `--in-memory` / `--temp-file` flags control extraction mode. `payload` commands auto-detect a standalone Apple Archive by magic; `payload ls -v` prints `apple_aar::list_line`.
 - **xtask** — repository automation, not part of the pipeline. `publish = false`, and nothing depends on it. See [Development](DEVELOPMENT.md).
-- **dpp-python** — Python bindings via PyO3 + maturin. Wraps the `dpp` crate API as a native Python extension module (`cdylib`). Provides `dpp.open()`, `DmgPipeline`, `FilesystemHandle`, `DmgArchive`, `DmgBuilder`, `PkgReader`, `XarArchive`, `Archive`, `CpioBuilder`, `PbzxWriter`, `HfsVolume`, `ApfsVolume`, and frozen data types. Exception hierarchy maps Rust errors to Python exceptions.
+- **dpp-python** — Python bindings via PyO3 + maturin. Wraps the `dpp` crate API as a native Python extension module (`cdylib`). Provides `dpp.open()`, `DmgPipeline`, `FilesystemHandle`, `DmgArchive`, `DmgBuilder`, `PkgReader`, `XarArchive`, `Archive`, `CpioBuilder`, `PbzxWriter`, `AppleArchive`, `HfsVolume`, `ApfsVolume`, and frozen data types. Exception hierarchy maps Rust errors to Python exceptions.

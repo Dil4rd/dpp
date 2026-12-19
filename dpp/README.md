@@ -214,6 +214,24 @@ let mut out = std::fs::File::create("payload.pbzx")?;
 pkg.payload_to("component", &mut out)?;
 ```
 
+### Apple Archives
+
+`open_payload_file` reads a payload that stands alone: an Apple Archive
+(`.aar`, an OTA `payloadv2` chunk) or a cpio payload, told apart by its magic.
+
+```rust
+use dpp::{ExtractOptions, Limits, Payload};
+
+if let Payload::AppleArchive(mut aar) = dpp::open_payload_file("archive.aar", &Limits::default())? {
+    for header in aar.list()? {
+        println!("{}", dpp::apple_aar::list_line(&header)); // `aa list -v`
+    }
+    // Digests verified; a mismatch removes the file and names the entry.
+    let stats = aar.extract_all("out", ExtractOptions::default())?;
+    println!("{} files, {} symlinks skipped", stats.files, stats.symlinks_skipped);
+}
+```
+
 ## Documentation
 
 | | |

@@ -547,14 +547,27 @@ pub struct PyExtractStats {
     pub symlinks_skipped: u64,
     #[pyo3(get)]
     pub bytes: u64,
+    /// Apple Archive metadata (``M``) entries skipped; 0 elsewhere.
+    #[pyo3(get)]
+    pub metadata_skipped: u64,
+    /// Apple Archive FIFOs, devices, sockets and unmodelled entry types
+    /// skipped; 0 elsewhere.
+    #[pyo3(get)]
+    pub special_skipped: u64,
 }
 
 #[pymethods]
 impl PyExtractStats {
     fn __repr__(&self) -> String {
         format!(
-            "ExtractStats(files={}, dirs={}, symlinks_skipped={}, bytes={})",
-            self.files, self.dirs, self.symlinks_skipped, self.bytes
+            "ExtractStats(files={}, dirs={}, symlinks_skipped={}, bytes={}, \
+             metadata_skipped={}, special_skipped={})",
+            self.files,
+            self.dirs,
+            self.symlinks_skipped,
+            self.bytes,
+            self.metadata_skipped,
+            self.special_skipped
         )
     }
 }
@@ -566,6 +579,8 @@ impl From<dpp::ExtractStats> for PyExtractStats {
             dirs: s.dirs,
             symlinks_skipped: s.symlinks_skipped,
             bytes: s.bytes,
+            metadata_skipped: s.metadata_skipped,
+            special_skipped: s.special_skipped,
         }
     }
 }
@@ -577,6 +592,8 @@ impl From<dpp::pbzx::ExtractStats> for PyExtractStats {
             dirs: s.dirs,
             symlinks_skipped: s.symlinks_skipped,
             bytes: s.bytes,
+            metadata_skipped: 0,
+            special_skipped: 0,
         }
     }
 }
@@ -588,6 +605,8 @@ impl From<dpp::xara::ExtractStats> for PyExtractStats {
             dirs: s.dirs,
             symlinks_skipped: s.symlinks_skipped,
             bytes: s.bytes,
+            metadata_skipped: 0,
+            special_skipped: 0,
         }
     }
 }

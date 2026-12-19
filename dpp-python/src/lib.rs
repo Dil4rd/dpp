@@ -18,6 +18,7 @@ fn _dpp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Default size limits
     m.add("DEFAULT_MAX_IN_MEMORY", dpp::DEFAULT_MAX_IN_MEMORY)?;
     m.add("DEFAULT_MAX_PAYLOAD", dpp::DEFAULT_MAX_PAYLOAD)?;
+    m.add("DEFAULT_MAX_OUTPUT", dpp::DEFAULT_MAX_OUTPUT)?;
 
     // Top-level convenience functions
     m.add_function(wrap_pyfunction!(py_open, m)?)?;
@@ -40,6 +41,7 @@ fn _dpp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<payload::PyArchive>()?;
     m.add_class::<payload::PyCpioBuilder>()?;
     m.add_class::<payload::PyPbzxWriter>()?;
+    m.add_class::<payload::PyAppleArchive>()?;
 
     // Filesystem classes
     m.add_class::<filesystem::PyHfsVolume>()?;

@@ -36,6 +36,7 @@ from dpp._dpp import (
     Archive,
     CpioBuilder,
     PbzxWriter,
+    AppleArchive,
     # Filesystem classes
     HfsVolume,
     ApfsVolume,
@@ -64,6 +65,7 @@ from dpp._dpp import (
     # Default size limits
     DEFAULT_MAX_IN_MEMORY,
     DEFAULT_MAX_PAYLOAD,
+    DEFAULT_MAX_OUTPUT,
 )
 
 __all__ = [
@@ -84,6 +86,7 @@ __all__ = [
     "Archive",
     "CpioBuilder",
     "PbzxWriter",
+    "AppleArchive",
     # Filesystem
     "HfsVolume",
     "ApfsVolume",
@@ -112,4 +115,5 @@ __all__ = [
     # Default size limits
     "DEFAULT_MAX_IN_MEMORY",
     "DEFAULT_MAX_PAYLOAD",
+    "DEFAULT_MAX_OUTPUT",
 ]

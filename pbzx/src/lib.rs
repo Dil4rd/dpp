@@ -6,6 +6,12 @@
 //! software updates and installer packages (.pkg files). The format wraps
 //! XZ-compressed chunks of a CPIO archive.
 //!
+//! `pbzx` is the LZMA member of a family: Apple Archive (`aa archive`) writes
+//! the same container as `pbze` (LZFSE), `pbzb` (LZBITMAP), `pbzz` (zlib) and
+//! `pbz4` (LZ4). [`PbzxReader`] decodes all five, selected by [`Codec`];
+//! [`PbzxReader::into_stream`] reads the result as a stream. The entry stream
+//! inside an Apple Archive is parsed by the `apple-aar` crate, not here.
+//!
 //! ## Features
 //!
 //! - **`list`** (default): List files in PBZX archives
@@ -77,11 +83,13 @@
 //! 2. **Chunks** (repeated)
 //!    - Uncompressed size: Big-endian u64 (8 bytes)
 //!    - Compressed size: Big-endian u64 (8 bytes)
-//!    - Data: XZ-compressed payload
+//!    - Data: one stream in the header's codec (XZ for `pbzx`), or stored
+//!      when the two sizes are equal
 //!
 //! The concatenated decompressed chunks form a CPIO archive containing
 //! the actual payload files.
 
+mod codec;
 pub mod cpio;
 pub mod error;
 pub mod format;
@@ -91,8 +99,8 @@ pub mod writer;
 // Re-exports for convenience
 pub use cpio::{CpioEntry, CpioReader, ExtractStats};
 pub use error::{PbzxError, Result};
-pub use format::{ChunkHeader, CpioHeader, FileEntry, PbzxHeader};
-pub use reader::{ChunkInfo, PbzxReader, is_pbzx, open};
+pub use format::{ChunkHeader, Codec, CpioHeader, FileEntry, PbzxHeader};
+pub use reader::{ChunkInfo, ChunkStream, PbzxReader, is_pbzx, open};
 pub use writer::{CpioBuilder, PbzxWriter};
 
 use std::fs::File;
@@ -130,6 +138,24 @@ pub(crate) fn read_exact_bounded<R: Read + ?Sized>(
         ));
     }
     Ok(buf)
+}
+
+/// Refuse a decompressed stream that is an Apple Archive rather than cpio.
+///
+/// `aa archive` writes the same `pbz?` containers around an `AA01` (or, in OTA
+/// payloads, `YAA1`) entry stream. Handing one to the cpio parser fails deep
+/// inside it with a misleading message, so it is named here instead.
+fn reject_apple_archive(data: &[u8]) -> Result<()> {
+    match data.get(..4) {
+        Some(m) if m == format::AA01_MAGIC || m == format::YAA1_MAGIC => {
+            Err(PbzxError::Unsupported(format!(
+                "the decompressed stream is an Apple Archive ({}), not cpio; \
+                 read it with the apple-aar crate",
+                String::from_utf8_lossy(m)
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// High-level interface for working with PBZX archives.
@@ -171,6 +197,7 @@ impl Archive {
         #[cfg(not(feature = "parallel"))]
         let cpio_data = reader.decompress()?;
 
+        reject_apple_archive(&cpio_data)?;
         Ok(Self { cpio_data })
     }
 
@@ -193,6 +220,10 @@ impl Archive {
 
     /// Create an Archive from a reader containing PBZX data.
     ///
+    /// Any `pbz?` codec is decoded. A payload that decompresses to an Apple
+    /// Archive entry stream (`AA01`/`YAA1`) rather than cpio is refused with
+    /// [`PbzxError::Unsupported`].
+    ///
     /// When the `parallel` feature is enabled, XZ chunks are decompressed
     /// across multiple threads for significantly faster extraction.
     pub fn from_reader<R: Read>(reader: R) -> Result<Self> {
@@ -203,6 +234,7 @@ impl Archive {
         #[cfg(not(feature = "parallel"))]
         let cpio_data = pbzx.decompress()?;
 
+        reject_apple_archive(&cpio_data)?;
         Ok(Self { cpio_data })
     }
 
@@ -326,6 +358,7 @@ pub fn stats<P: AsRef<Path>>(path: P) -> Result<ArchiveStats> {
     #[cfg(not(feature = "parallel"))]
     let cpio_data = pbzx.decompress()?;
 
+    reject_apple_archive(&cpio_data)?;
     let cursor = Cursor::new(&cpio_data);
     let mut cpio = CpioReader::new(cursor);
     let entries = cpio.list()?;

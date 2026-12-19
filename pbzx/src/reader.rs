@@ -1,17 +1,17 @@
 //! PBZX archive reader implementation.
 
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use byteorder::{BigEndian, ReadBytesExt};
-use lzma_rust2::XzReader;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::codec::decode_chunk;
 use crate::error::{PbzxError, Result};
-use crate::format::{CHUNK_HEADER_SIZE, ChunkHeader, HEADER_SIZE, PBZX_MAGIC, PbzxHeader};
+use crate::format::{CHUNK_HEADER_SIZE, ChunkHeader, Codec, HEADER_SIZE, PBZX_MAGIC, PbzxHeader};
 use crate::read_exact_bounded;
 
 /// Upper bound on the capacity pre-reserved for a decompressed chunk.
@@ -21,60 +21,6 @@ use crate::read_exact_bounded;
 /// This keeps a crafted value from reserving gigabytes up front.
 #[cfg(feature = "parallel")]
 const MAX_DECOMPRESS_PREALLOC: usize = 16 * 1024 * 1024;
-
-/// Size of the buffer a decoded chunk is streamed through.
-const DECODE_BUF_LEN: usize = 64 * 1024;
-
-/// Decode one XZ chunk into `out`, reading at most one byte past `declared`.
-///
-/// `declared` is the chunk header's untrusted `uncompressed_size`. Stopping one
-/// byte past it rejects an xz bomb that declares a small size after a single
-/// extra byte, instead of inflating the whole stream before comparing. A valid
-/// chunk still decodes to its end, so the xz integrity check runs.
-///
-/// Each chunk holds exactly one xz stream, so concatenated streams are not
-/// expected and are treated as trailing garbage rather than silently decoded.
-fn decode_xz_chunk<W: Write>(data: &[u8], declared: u64, offset: u64, out: &mut W) -> Result<u64> {
-    let limit = declared
-        .checked_add(1)
-        .ok_or_else(|| PbzxError::InvalidChunk {
-            offset,
-            message: format!("declared uncompressed size {declared} is out of range"),
-        })?;
-    let mut decoder = XzReader::new(data, false).take(limit);
-    let mut buf = vec![0u8; DECODE_BUF_LEN];
-    let mut total = 0u64;
-
-    loop {
-        let n = match decoder.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => {
-                return Err(PbzxError::Decompression(format!(
-                    "Failed to decompress chunk at offset {offset}: {e}"
-                )));
-            }
-        };
-        // Cannot overflow: `take` caps the total at `limit`.
-        total += n as u64;
-        if total > declared {
-            return Err(PbzxError::InvalidChunk {
-                offset,
-                message: format!("Decompressed size mismatch: expected {declared}, got more"),
-            });
-        }
-        out.write_all(&buf[..n])?;
-    }
-
-    if total != declared {
-        return Err(PbzxError::InvalidChunk {
-            offset,
-            message: format!("Decompressed size mismatch: expected {declared}, got {total}"),
-        });
-    }
-    Ok(total)
-}
 
 /// A reader for PBZX archives.
 ///
@@ -99,6 +45,7 @@ fn decode_xz_chunk<W: Write>(data: &[u8], declared: u64, offset: u64, out: &mut 
 pub struct PbzxReader<R> {
     reader: R,
     header: PbzxHeader,
+    codec: Codec,
     current_offset: u64,
     total_decompressed: u64,
 }
@@ -106,17 +53,19 @@ pub struct PbzxReader<R> {
 impl<R: Read> PbzxReader<R> {
     /// Create a new PBZX reader from a Read source.
     ///
-    /// This reads and validates the PBZX header.
+    /// This reads and validates the PBZX header. Any `pbz?` magic with a known
+    /// [`Codec`] is accepted; anything else is [`PbzxError::InvalidMagic`].
     pub fn new(mut reader: R) -> Result<Self> {
         let header = Self::read_header(&mut reader)?;
 
-        if !header.is_valid() {
+        let Some(codec) = header.codec() else {
             return Err(PbzxError::InvalidMagic(header.magic));
-        }
+        };
 
         Ok(Self {
             reader,
             header,
+            codec,
             current_offset: HEADER_SIZE as u64,
             total_decompressed: 0,
         })
@@ -125,6 +74,24 @@ impl<R: Read> PbzxReader<R> {
     /// Get the PBZX header.
     pub fn header(&self) -> &PbzxHeader {
         &self.header
+    }
+
+    /// The codec the header's magic selects.
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    /// Turn the reader into a [`Read`] over the decompressed stream.
+    ///
+    /// Chunks are decoded one at a time as the stream is read, so memory is
+    /// bounded by one chunk rather than the whole payload.
+    pub fn into_stream(self) -> ChunkStream<R> {
+        ChunkStream {
+            inner: self,
+            buf: Vec::new(),
+            pos: 0,
+            done: false,
+        }
     }
 
     /// Uncompressed chunk size declared by the header.
@@ -183,31 +150,50 @@ impl<R: Read> PbzxReader<R> {
         }))
     }
 
+    /// Read the next chunk's header and data, if any.
+    fn read_chunk(&mut self) -> Result<Option<ReadChunk>> {
+        let Some(header) = self.read_chunk_header()? else {
+            return Ok(None);
+        };
+        let offset = self.current_offset;
+        let data = read_exact_bounded(&mut self.reader, header.compressed_size)?;
+        self.current_offset += header.compressed_size;
+        Ok(Some(ReadChunk {
+            header,
+            offset,
+            data,
+        }))
+    }
+
+    /// Decompress the next chunk to `writer`, returning its size, or `None`
+    /// once the chunks run out.
+    fn decompress_next<W: Write>(&mut self, writer: &mut W) -> Result<Option<u64>> {
+        let Some(chunk) = self.read_chunk()? else {
+            return Ok(None);
+        };
+        let n = if chunk.header.is_uncompressed() {
+            writer.write_all(&chunk.data)?;
+            chunk.data.len() as u64
+        } else {
+            decode_chunk(
+                self.codec,
+                &chunk.data,
+                chunk.header.uncompressed_size,
+                chunk.offset,
+                writer,
+            )?
+        };
+        self.total_decompressed += n;
+        Ok(Some(n))
+    }
+
     /// Decompress the entire PBZX archive to a writer.
     ///
     /// Returns the total number of bytes written.
     pub fn decompress_to<W: Write>(&mut self, writer: &mut W) -> Result<u64> {
-        let mut total_written = 0u64;
-
-        while let Some(chunk) = self.read_chunk_header()? {
-            let chunk_start = self.current_offset;
-
-            // Read the compressed chunk data
-            let chunk_data = read_exact_bounded(&mut self.reader, chunk.compressed_size)?;
-            self.current_offset += chunk.compressed_size;
-
-            // Decompress or copy directly
-            if chunk.is_uncompressed() {
-                writer.write_all(&chunk_data)?;
-                total_written += chunk_data.len() as u64;
-            } else {
-                total_written +=
-                    decode_xz_chunk(&chunk_data, chunk.uncompressed_size, chunk_start, writer)?;
-            }
-        }
-
-        self.total_decompressed = total_written;
-        Ok(total_written)
+        let start = self.total_decompressed;
+        while self.decompress_next(writer)?.is_some() {}
+        Ok(self.total_decompressed - start)
     }
 
     /// Decompress to a `Vec<u8>`.
@@ -221,8 +207,59 @@ impl<R: Read> PbzxReader<R> {
     }
 }
 
+/// A streaming [`Read`] over a pbz? container's decompressed bytes, from
+/// [`PbzxReader::into_stream`].
+///
+/// A decode error surfaces as an [`io::Error`] whose inner error is the
+/// [`PbzxError`]; I/O errors pass through unchanged. After an error the stream
+/// returns end of file.
+pub struct ChunkStream<R> {
+    inner: PbzxReader<R>,
+    buf: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl<R> ChunkStream<R> {
+    /// The container header.
+    pub fn header(&self) -> &PbzxHeader {
+        &self.inner.header
+    }
+
+    /// The codec the header's magic selects.
+    pub fn codec(&self) -> Codec {
+        self.inner.codec
+    }
+}
+
+impl<R: Read> Read for ChunkStream<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.buf.len() {
+            if self.done || dst.is_empty() {
+                return Ok(0);
+            }
+            self.buf.clear();
+            self.pos = 0;
+            match self.inner.decompress_next(&mut self.buf) {
+                Ok(Some(_)) => {}
+                Ok(None) => self.done = true,
+                Err(e) => {
+                    self.done = true;
+                    return Err(match e {
+                        PbzxError::Io(e) => e,
+                        other => io::Error::new(io::ErrorKind::InvalidData, other),
+                    });
+                }
+            }
+        }
+        let n = dst.len().min(self.buf.len() - self.pos);
+        dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 /// A chunk read from the archive, ready for decompression.
-#[cfg(feature = "parallel")]
 struct ReadChunk {
     /// The chunk header
     header: ChunkHeader,
@@ -237,25 +274,15 @@ impl<R: Read> PbzxReader<R> {
     /// Read all chunks into memory sequentially.
     fn read_all_chunks(&mut self) -> Result<Vec<ReadChunk>> {
         let mut chunks = Vec::new();
-
-        while let Some(header) = self.read_chunk_header()? {
-            let offset = self.current_offset;
-            let data = read_exact_bounded(&mut self.reader, header.compressed_size)?;
-            self.current_offset += header.compressed_size;
-
-            chunks.push(ReadChunk {
-                header,
-                offset,
-                data,
-            });
+        while let Some(chunk) = self.read_chunk()? {
+            chunks.push(chunk);
         }
-
         Ok(chunks)
     }
 
     /// Decompress the entire PBZX archive using parallel decompression.
     ///
-    /// Uses rayon to decompress all XZ chunks in parallel across multiple
+    /// Uses rayon to decompress all chunks in parallel across multiple
     /// threads, then concatenates results in chunk order.
     ///
     /// Returns the total number of bytes written.
@@ -268,19 +295,20 @@ impl<R: Read> PbzxReader<R> {
 
     /// Decompress the entire PBZX archive using parallel decompression.
     ///
-    /// Uses rayon to decompress all XZ chunks in parallel across multiple
-    /// threads, then concatenates results in chunk order.
+    /// Uses rayon to decompress all chunks in parallel across multiple
+    /// threads, whatever the codec, then concatenates results in chunk order.
     ///
     /// Returns the decompressed data as a `Vec<u8>`.
     pub fn decompress_parallel(&mut self) -> Result<Vec<u8>> {
         let chunks = self.read_all_chunks()?;
+        let codec = self.codec;
 
         // Parallel decompress each chunk. Collecting into a `Result` stops
         // scheduling further chunks once one fails, rather than decoding the
         // rest of a corrupt archive only to discard it.
         let decoded: Vec<Vec<u8>> = chunks
             .into_par_iter()
-            .map(decompress_chunk)
+            .map(|chunk| decompress_chunk(codec, chunk))
             .collect::<Result<_>>()?;
 
         // Concatenate in order
@@ -297,7 +325,7 @@ impl<R: Read> PbzxReader<R> {
 
 /// Decompress a single chunk (used by parallel decompression).
 #[cfg(feature = "parallel")]
-fn decompress_chunk(chunk: ReadChunk) -> Result<Vec<u8>> {
+fn decompress_chunk(codec: Codec, chunk: ReadChunk) -> Result<Vec<u8>> {
     if chunk.header.is_uncompressed() {
         return Ok(chunk.data);
     }
@@ -308,7 +336,13 @@ fn decompress_chunk(chunk: ReadChunk) -> Result<Vec<u8>> {
             .unwrap_or(usize::MAX)
             .min(MAX_DECOMPRESS_PREALLOC),
     );
-    decode_xz_chunk(&chunk.data, declared, chunk.offset, &mut decompressed)?;
+    decode_chunk(
+        codec,
+        &chunk.data,
+        declared,
+        chunk.offset,
+        &mut decompressed,
+    )?;
     Ok(decompressed)
 }
 
@@ -410,7 +444,9 @@ pub fn open<P: AsRef<Path>>(path: P) -> Result<PbzxReader<BufReader<File>>> {
 
 /// Check if a file is a valid PBZX archive.
 ///
-/// This only checks the magic bytes without reading the entire file.
+/// This only checks the magic bytes without reading the entire file. Only the
+/// `pbzx` (LZMA) magic counts here, as it always has; use
+/// [`Codec::from_magic`] to recognise the whole `pbz?` family.
 pub fn is_pbzx<P: AsRef<Path>>(path: P) -> Result<bool> {
     let mut file = File::open(path)?;
     let mut magic = [0u8; 4];

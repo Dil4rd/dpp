@@ -32,7 +32,16 @@
 //!
 //! The decompressed output is typically a CPIO archive containing the payload files.
 
+/// Magic of an Apple Archive entry stream (`AA01`).
+pub const AA01_MAGIC: [u8; 4] = *b"AA01";
+
+/// Magic of the Apple Archive entry variant used in OTA payloads (`YAA1`).
+pub const YAA1_MAGIC: [u8; 4] = *b"YAA1";
+
 /// PBZX magic bytes: "pbzx"
+///
+/// This is the LZMA member of the `pbz?` family; [`Codec::from_magic`] accepts
+/// all of them.
 pub const PBZX_MAGIC: [u8; 4] = [0x70, 0x62, 0x7a, 0x78];
 
 /// XZ magic bytes for validation
@@ -67,6 +76,65 @@ pub enum CpioFormat {
     Odc,
 }
 
+/// The codec selected by the last byte of a `pbz?` magic.
+///
+/// Apple's `aa archive -a <codec>` writes one magic per codec, measured on
+/// macOS 26.3: `lzma` gives `pbzx`, `lzfse` `pbze`, `lzbitmap` `pbzb`, `zlib`
+/// `pbzz` and `lz4` `pbz4`. Every chunk in a container uses the header's
+/// codec, except that a chunk whose compressed size equals its raw size is
+/// stored.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    /// `pbzx`: each chunk is one XZ stream.
+    Lzma,
+    /// `pbze`: each chunk is one LZFSE (`bvx2`) stream.
+    Lzfse,
+    /// `pbzb`: each chunk is exactly one LZBITMAP (`ZBM`) stream.
+    Lzbitmap,
+    /// `pbzz`: each chunk is one zlib-wrapped deflate stream.
+    Zlib,
+    /// `pbz4`: each chunk is Apple's `bv41` framing around LZ4 blocks.
+    Lz4,
+}
+
+impl Codec {
+    /// The codec a four-byte magic names, or `None` if it is not a known
+    /// `pbz?` magic.
+    pub fn from_magic(magic: [u8; 4]) -> Option<Self> {
+        match &magic {
+            b"pbzx" => Some(Self::Lzma),
+            b"pbze" => Some(Self::Lzfse),
+            b"pbzb" => Some(Self::Lzbitmap),
+            b"pbzz" => Some(Self::Zlib),
+            b"pbz4" => Some(Self::Lz4),
+            _ => None,
+        }
+    }
+
+    /// The magic a container using this codec starts with.
+    pub fn magic(self) -> [u8; 4] {
+        match self {
+            Self::Lzma => *b"pbzx",
+            Self::Lzfse => *b"pbze",
+            Self::Lzbitmap => *b"pbzb",
+            Self::Zlib => *b"pbzz",
+            Self::Lz4 => *b"pbz4",
+        }
+    }
+
+    /// The name `aa archive -a` gives this codec.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lzma => "lzma",
+            Self::Lzfse => "lzfse",
+            Self::Lzbitmap => "lzbitmap",
+            Self::Zlib => "zlib",
+            Self::Lz4 => "lz4",
+        }
+    }
+}
+
 /// PBZX file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PbzxHeader {
@@ -87,9 +155,15 @@ pub struct PbzxHeader {
 }
 
 impl PbzxHeader {
-    /// Check if the header has valid magic bytes.
+    /// Check if the header has valid magic bytes: any `pbz?` magic with a
+    /// known [`Codec`].
     pub fn is_valid(&self) -> bool {
-        self.magic == PBZX_MAGIC
+        self.codec().is_some()
+    }
+
+    /// The codec the magic selects, or `None` for an unknown magic.
+    pub fn codec(&self) -> Option<Codec> {
+        Codec::from_magic(self.magic)
     }
 }
 

@@ -7,6 +7,7 @@ This document describes the binary formats supported by the pbzx library.
 | Format | Magic | Description |
 |--------|-------|-------------|
 | PBZX | `pbzx` | Apple's streaming XZ compression |
+| pbz? family | `pbze` `pbzb` `pbzz` `pbz4` | The same container with LZFSE, LZBITMAP, zlib or LZ4 chunks (read only) |
 | CPIO odc | `070707` | POSIX.1 portable format |
 | CPIO newc | `070701` | SVR4 format (no CRC) |
 | CPIO crc | `070702` | SVR4 format (with CRC) |
@@ -53,6 +54,52 @@ clean end would silently truncate the archive.
 | 16 | varies | bytes | XZ-compressed data |
 
 If `compressed_size == uncompressed_size`, the chunk data is stored uncompressed.
+
+## The pbz? Family
+
+Apple Archive (`aa archive -a <codec>`, macOS 26.3) writes the same container
+with the fourth magic byte naming the codec. Measured on the samples in
+`tests/apple-archive/` (each 73 chunks, 5 of them stored, first chunk raw size
+`0x10000`):
+
+| Magic | `-a` | Chunk payload | First payload bytes, at file offset `0x1c` |
+|-------|------|---------------|---------------------------------------------|
+| `pbzx` | `lzma` | one XZ stream | `fd 37 7a 58 5a 00` |
+| `pbze` | `lzfse` | one LZFSE stream | `62 76 78 32` (`bvx2`) |
+| `pbzb` | `lzbitmap` | exactly one LZBITMAP stream, no slack | `5a 42 4d 09` (`ZBM\x09`) |
+| `pbzz` | `zlib` | one zlib-wrapped deflate stream | `78 5e` |
+| `pbz4` | `lz4` | `bv41` blocks, then `bv4$` | `62 76 34 31` (`bv41`) |
+
+The stored rule (`compressed_size == uncompressed_size`) applies to every codec.
+
+Every chunk must decode to exactly its `uncompressed_size`. The reader stops
+one byte past it, so a chunk that inflates further is refused without being
+decoded in full, and it refuses bytes left over after the codec's stream ends
+(XZ, zlib, LZBITMAP, LZ4).
+
+### `bv41` (LZ4)
+
+| Offset | Size | Type | Description |
+|--------|------|------|-------------|
+| 0 | 4 | ASCII | `bv41` |
+| 4 | 4 | u32 LE | Raw size of this block |
+| 8 | 4 | u32 LE | Compressed size of this block |
+| 12 | varies | bytes | One LZ4 block (no frame) |
+
+Blocks repeat until the four bytes `bv4$`, which must be the chunk's last.
+In `lz4.aar` the first chunk's only block opens at `0x1c` with raw size
+`0x10000`, and `bv4$` sits at `0x43f`, ending the chunk. A block whose raw
+size would take the chunk past its `uncompressed_size`, or past 255 times its
+own compressed size (the most an LZ4 block can expand), is refused before
+anything is allocated for it.
+
+`bv4-` (stored block: magic, u32 LE raw size, raw bytes) is accepted by
+analogy with LZFSE's `bvx-`. It has not been observed in any sample, so the
+layout is provisional.
+
+An Apple Archive payload decompresses to an `AA01` (or, in OTA payloads,
+`YAA1`) entry stream, not cpio. `Archive` refuses one with `Unsupported`
+naming it; the entry stream is parsed by the `apple-aar` crate.
 
 ## CPIO odc Format (070707)
 

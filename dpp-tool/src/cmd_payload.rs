@@ -1,55 +1,184 @@
 use std::collections::BTreeMap;
-use std::io::{self, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::pipeline::{open_filesystem, open_pipeline};
 use crate::style::*;
 use crate::{FindArgs, PayloadCommand};
 
-pub(crate) fn run(
-    cmd: PayloadCommand,
-    mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) fn run(cmd: PayloadCommand, mode: dpp::ExtractMode) -> BoxResult<()> {
     match cmd {
         PayloadCommand::Info {
             dmg,
             pkg_path,
             component,
-        } => info(&dmg, &pkg_path, &component, mode),
+        } => {
+            let (target, _) = Target::resolve(dmg, pkg_path, component, None)?;
+            info(&target, mode)
+        }
         PayloadCommand::Ls {
             dmg,
             pkg_path,
             component,
             path,
-        } => ls(&dmg, &pkg_path, &component, path.as_deref(), mode),
+            verbose,
+        } => {
+            let (target, path) = Target::resolve(dmg, pkg_path, component, path)?;
+            if verbose {
+                ls_verbose(&target, path.as_deref())
+            } else {
+                ls(&target, path.as_deref(), mode)
+            }
+        }
         PayloadCommand::Tree {
             dmg,
             pkg_path,
             component,
             path,
             depth,
-        } => tree(&dmg, &pkg_path, &component, path.as_deref(), depth, mode),
+        } => {
+            let (target, path) = Target::resolve(dmg, pkg_path, component, path)?;
+            tree(&target, path.as_deref(), depth, mode)
+        }
         PayloadCommand::Find {
             dmg,
             pkg_path,
             component,
             args,
-        } => find(&dmg, &pkg_path, &component, args, mode),
+        } => {
+            let (target, _) = Target::resolve(dmg, pkg_path, component, None)?;
+            find(&target, args, mode)
+        }
         PayloadCommand::Cat {
             dmg,
             pkg_path,
             component,
             file,
-        } => cat(&dmg, &pkg_path, &component, &file, mode),
+        } => {
+            let (target, file) = Target::resolve(dmg, pkg_path, component, file)?;
+            let file = file.ok_or("missing the file to print")?;
+            cat(&target, &file, mode)
+        }
         PayloadCommand::Extract {
             dmg,
             pkg_path,
             component,
             path,
             output,
-        } => extract(&dmg, &pkg_path, &component, path.as_deref(), &output, mode),
+            force,
+        } => {
+            let (target, path) = Target::resolve(dmg, pkg_path, component, path)?;
+            extract(&target, path.as_deref(), &output, force, mode)
+        }
     }
+}
+
+/// What a payload command reads: a package component inside a DMG, or a
+/// payload file on its own.
+enum Target {
+    Pkg {
+        dmg: PathBuf,
+        pkg_path: String,
+        component: String,
+    },
+    File(PathBuf),
+}
+
+impl Target {
+    /// Sort the positionals out. A file whose magic is an Apple Archive's
+    /// (`AA01`, `YAA1`, `AEA1`) or a `pbz?` container's stands alone, and
+    /// its first positional after the file is the payload path. Anything
+    /// else is a DMG, which needs PKG_PATH and COMPONENT first.
+    fn resolve(
+        input: PathBuf,
+        pkg_path: Option<String>,
+        component: Option<String>,
+        rest: Option<String>,
+    ) -> BoxResult<(Self, Option<String>)> {
+        if is_standalone(&input)? {
+            if component.is_some() || rest.is_some() {
+                return Err(format!(
+                    "{} is a standalone payload: it takes no PKG_PATH or COMPONENT, \
+                     only a path within it",
+                    input.display()
+                )
+                .into());
+            }
+            return Ok((Target::File(input), pkg_path));
+        }
+        let (Some(pkg_path), Some(component)) = (pkg_path, component) else {
+            return Err(format!(
+                "{} is not a standalone payload, so PKG_PATH and COMPONENT are required",
+                input.display()
+            )
+            .into());
+        };
+        Ok((
+            Target::Pkg {
+                dmg: input,
+                pkg_path,
+                component,
+            },
+            rest,
+        ))
+    }
+
+    /// The name shown in headers.
+    fn label(&self) -> String {
+        match self {
+            Target::Pkg { component, .. } => component.clone(),
+            Target::File(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            ),
+        }
+    }
+
+    fn open(&self, mode: dpp::ExtractMode) -> BoxResult<Payload> {
+        match self {
+            Target::Pkg {
+                dmg,
+                pkg_path,
+                component,
+            } => open_archive(dmg, pkg_path, component, mode),
+            Target::File(path) => open_file(path),
+        }
+    }
+
+    fn open_quiet(&self, mode: dpp::ExtractMode) -> BoxResult<Payload> {
+        match self {
+            Target::Pkg {
+                dmg,
+                pkg_path,
+                component,
+            } => {
+                let mut pipeline = crate::pipeline::open_pipeline_quiet(dmg)?;
+                let mut fs = pipeline.open_filesystem_with_mode(mode)?;
+                Payload::open(&mut fs, pkg_path, component, mode)
+            }
+            Target::File(path) => open_file_quiet(path),
+        }
+    }
+}
+
+/// Whether `path` starts with an Apple Archive or `pbz?` magic.
+fn is_standalone(path: &Path) -> BoxResult<bool> {
+    let mut magic = [0u8; 4];
+    let mut file = File::open(path)?;
+    let mut got = 0;
+    while got < 4 {
+        match file.read(&mut magic[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got == 4
+        && (matches!(&magic, b"AA01" | b"YAA1" | b"AEA1")
+            || dpp::apple_aar::Codec::from_magic(magic).is_some()))
 }
 
 /// Normalize a CPIO path: strip leading "./" or "/" and represent root as "".
@@ -86,12 +215,13 @@ fn basename_of(p: &str) -> &str {
     p.rsplit_once('/').map(|(_, name)| name).unwrap_or(p)
 }
 
-/// Open the PBZX payload for a component and return the parsed Archive.
-/// A payload decompressed into memory (`--in-memory`, under `--max-payload`)
-/// or into a temp file (the default).
+/// A payload decompressed into memory (`--in-memory`, under `--max-payload`,
+/// or any standalone cpio file), into a temp file (the default), or an
+/// Apple Archive, which streams.
 enum Payload {
     Memory(pbzx::Archive),
     Stream(dpp::StreamedPayload),
+    Aar(dpp::AppleArchive<BufReader<File>>),
 }
 
 impl Payload {
@@ -100,7 +230,7 @@ impl Payload {
         pkg_path: &str,
         component: &str,
         mode: dpp::ExtractMode,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> BoxResult<Self> {
         let mut pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
         Ok(match mode {
             dpp::ExtractMode::InMemory => Payload::Memory(fs.open_payload(&mut pkg, component)?),
@@ -110,37 +240,74 @@ impl Payload {
         })
     }
 
-    fn decompressed_size(&self) -> u64 {
+    /// The decompressed size, where it is known without reading everything.
+    fn decompressed_size(&self) -> Option<u64> {
         match self {
-            Payload::Memory(a) => a.decompressed_size() as u64,
-            Payload::Stream(s) => s.decompressed_size(),
+            Payload::Memory(a) => Some(a.decompressed_size() as u64),
+            Payload::Stream(s) => Some(s.decompressed_size()),
+            Payload::Aar(_) => None,
         }
     }
 
-    fn list(&mut self) -> Result<Vec<pbzx::FileEntry>, Box<dyn std::error::Error>> {
+    fn list(&mut self) -> BoxResult<Vec<pbzx::FileEntry>> {
         Ok(match self {
             Payload::Memory(a) => a.list()?,
             Payload::Stream(s) => s.list()?,
+            Payload::Aar(a) => a
+                .list()?
+                .iter()
+                .map(dpp::apple_archive::file_entry)
+                .collect(),
         })
     }
 
-    fn extract_file(&mut self, path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fn extract_file(&mut self, path: &str) -> BoxResult<Vec<u8>> {
         Ok(match self {
             Payload::Memory(a) => a.extract_file(path)?,
             Payload::Stream(s) => s.extract_file(path)?,
+            Payload::Aar(a) => a.extract_file(path)?,
         })
     }
 
-    fn extract_path(
-        &mut self,
-        base: &str,
-        dest: &Path,
-    ) -> Result<pbzx::ExtractStats, Box<dyn std::error::Error>> {
+    fn extract_path(&mut self, base: &str, dest: &Path, force: bool) -> BoxResult<Stats> {
+        let cpio = |s: pbzx::ExtractStats| Stats {
+            files: s.files,
+            dirs: s.dirs,
+            symlinks_skipped: s.symlinks_skipped,
+            bytes: s.bytes,
+            ..Stats::default()
+        };
+        if force && !matches!(self, Payload::Aar(_)) {
+            return Err("--force applies to Apple Archives only".into());
+        }
         Ok(match self {
-            Payload::Memory(a) => a.extract_path(base, dest)?,
-            Payload::Stream(s) => s.extract_path(base, dest)?,
+            Payload::Memory(a) => cpio(a.extract_path(base, dest)?),
+            Payload::Stream(s) => cpio(s.extract_path(base, dest)?),
+            Payload::Aar(a) => {
+                let options = dpp::ExtractOptions::default().overwrite(force);
+                let s = a.extract_path_with(base, dest, options)?;
+                Stats {
+                    files: s.files,
+                    dirs: s.dirs,
+                    symlinks_skipped: s.symlinks_skipped,
+                    bytes: s.bytes,
+                    metadata_skipped: s.metadata_skipped,
+                    special_skipped: s.special_skipped,
+                }
+            }
         })
     }
+}
+
+/// What an extraction did, from either payload kind.
+#[derive(Default)]
+struct Stats {
+    files: u64,
+    dirs: u64,
+    symlinks_skipped: u64,
+    bytes: u64,
+    metadata_skipped: u64,
+    special_skipped: u64,
 }
 
 fn open_archive(
@@ -148,7 +315,7 @@ fn open_archive(
     pkg_path: &str,
     component: &str,
     mode: dpp::ExtractMode,
-) -> Result<Payload, Box<dyn std::error::Error>> {
+) -> BoxResult<Payload> {
     let mut pipeline = open_pipeline(dmg_path)?;
     let mut fs = open_filesystem(&mut pipeline, mode)?;
 
@@ -157,31 +324,62 @@ fn open_archive(
     let archive = Payload::open(&mut fs, pkg_path, component, mode)?;
     spinner_done(&format!(
         " ({} decompressed, {})",
-        format_size(archive.decompressed_size()),
+        format_size(archive.decompressed_size().unwrap_or(0)),
         format_duration(t.elapsed()),
     ));
 
     Ok(archive)
 }
 
+fn open_file(path: &Path) -> BoxResult<Payload> {
+    spinner_msg(&format!("Opening {}", path.display()));
+    let t = Instant::now();
+    let payload = open_file_quiet(path)?;
+    let size = payload
+        .decompressed_size()
+        .map(|s| format!("{} decompressed, ", format_size(s)))
+        .unwrap_or_default();
+    spinner_done(&format!(" ({size}{})", format_duration(t.elapsed())));
+    Ok(payload)
+}
+
+fn open_file_quiet(path: &Path) -> BoxResult<Payload> {
+    Ok(
+        match dpp::open_payload_file(path, &crate::pipeline::limits())? {
+            dpp::Payload::Cpio(a) => Payload::Memory(a),
+            dpp::Payload::AppleArchive(a) => Payload::Aar(a),
+        },
+    )
+}
+
 // ── info ────────────────────────────────────────────────────────────────
 
-fn info(
-    dmg_path: &Path,
-    pkg_path: &str,
-    component: &str,
-    mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
+fn info(target: &Target, mode: dpp::ExtractMode) -> BoxResult<()> {
+    let mut archive = target.open(mode)?;
     let entries = archive.list()?;
 
-    header(&format!("Payload: {component}"));
+    header(&format!("Payload: {}", target.label()));
 
-    section("CPIO Archive");
-    kv(
-        "Decompressed size",
-        &format_size(archive.decompressed_size()),
-    );
+    if let Payload::Aar(a) = &archive {
+        section("Apple Archive");
+        let codec = a.codec();
+        kv(
+            "Container codec",
+            codec.map_or("none (bare entry stream)", |c| c.name()),
+        );
+        if let Some(c) = codec {
+            kv("Container magic", &String::from_utf8_lossy(&c.magic()));
+        }
+        if let Some(m) = a.magic() {
+            kv("Entry magic", &String::from_utf8_lossy(&m.bytes()));
+        }
+    } else {
+        section("CPIO Archive");
+        kv(
+            "Decompressed size",
+            &format_size(archive.decompressed_size().unwrap_or(0)),
+        );
+    }
 
     let file_count = entries
         .iter()
@@ -206,17 +404,40 @@ fn info(
 
 // ── ls ──────────────────────────────────────────────────────────────────
 
-fn ls(
-    dmg_path: &Path,
-    pkg_path: &str,
-    component: &str,
-    path: Option<&str>,
-    mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// `ls -v`: each entry under `path` exactly as `aa list -v` prints it, and
+/// nothing else on stdout, so the output diffs against `aa`'s.
+fn ls_verbose(target: &Target, path: Option<&str>) -> BoxResult<()> {
+    let Target::File(file) = target else {
+        return Err("-v applies to Apple Archives only".into());
+    };
+    let dpp::Payload::AppleArchive(mut archive) =
+        dpp::open_payload_file(file, &crate::pipeline::limits())?
+    else {
+        return Err("-v applies to Apple Archives only".into());
+    };
+    let base = normalize_user_path(path.unwrap_or("/"));
+    let mut entries = archive.entries()?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(dpp::DppError::from)?;
+        let header = entry.header();
+        if !base.is_empty() {
+            let p = String::from_utf8_lossy(header.path().unwrap_or(b""));
+            let p = normalize_user_path(&p);
+            if p != base && !p.starts_with(&format!("{base}/")) {
+                continue;
+            }
+        }
+        outln!("{}", dpp::apple_aar::list_line(header));
+    }
+    Ok(())
+}
+
+fn ls(target: &Target, path: Option<&str>, mode: dpp::ExtractMode) -> BoxResult<()> {
     let dir_arg = path.unwrap_or("/");
     let dir = normalize_user_path(dir_arg);
+    let component = target.label();
 
-    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = target.open(mode)?;
     let entries = archive.list()?;
 
     // Collect direct children of `dir`
@@ -278,17 +499,16 @@ fn ls(
 // ── tree ────────────────────────────────────────────────────────────────
 
 fn tree(
-    dmg_path: &Path,
-    pkg_path: &str,
-    component: &str,
+    target: &Target,
     path: Option<&str>,
     max_depth: usize,
     mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> BoxResult<()> {
     let base_arg = path.unwrap_or("/");
     let base = normalize_user_path(base_arg);
+    let component = target.label();
 
-    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = target.open(mode)?;
     let entries = archive.list()?;
 
     // Build parent → children map
@@ -370,13 +590,7 @@ fn print_tree(
 
 // ── find ────────────────────────────────────────────────────────────────
 
-fn find(
-    dmg_path: &Path,
-    pkg_path: &str,
-    component: &str,
-    args: FindArgs,
-    mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn find(target: &Target, args: FindArgs, mode: dpp::ExtractMode) -> BoxResult<()> {
     let name_pattern = args.name;
     let type_filter: Option<&str> = match args.file_type {
         None => None,
@@ -386,7 +600,7 @@ fn find(
         Some(other) => return Err(format!("unknown type '{other}' (use f, d, or l)").into()),
     };
 
-    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
+    let mut archive = target.open(mode)?;
     let entries = archive.list()?;
 
     let matches: Vec<_> = entries
@@ -441,24 +655,22 @@ fn find(
 
 // ── cat ─────────────────────────────────────────────────────────────────
 
-fn cat(
-    dmg_path: &Path,
-    pkg_path: &str,
-    component: &str,
-    file_path: &str,
-    mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut pipeline = crate::pipeline::open_pipeline_quiet(dmg_path)?;
-    let mut fs = pipeline.open_filesystem_with_mode(mode)?;
-    let mut archive = Payload::open(&mut fs, pkg_path, component, mode)?;
+fn cat(target: &Target, file_path: &str, mode: dpp::ExtractMode) -> BoxResult<()> {
+    let mut archive = target.open_quiet(mode)?;
 
-    // Normalize the requested path to match CPIO conventions
-    let normalized = normalize_user_path(file_path);
-    // Try both with and without "./" prefix
-    let data = archive
-        .extract_file(&normalized)
-        .or_else(|_| archive.extract_file(&format!("./{normalized}")))
-        .or_else(|_| archive.extract_file(file_path))?;
+    let data = if let Payload::Aar(a) = &mut archive {
+        // One lookup: a digest mismatch must not be retried into "not found".
+        // The whole file is verified before any of it is printed.
+        a.extract_file(file_path)?
+    } else {
+        // Normalize the requested path to match CPIO conventions
+        let normalized = normalize_user_path(file_path);
+        // Try both with and without "./" prefix
+        archive
+            .extract_file(&normalized)
+            .or_else(|_| archive.extract_file(&format!("./{normalized}")))
+            .or_else(|_| archive.extract_file(file_path))?
+    };
 
     let mut stdout = io::stdout().lock();
     stdout.write_all(&data)?;
@@ -469,14 +681,14 @@ fn cat(
 // ── extract ─────────────────────────────────────────────────────────────
 
 fn extract(
-    dmg_path: &Path,
-    pkg_path: &str,
-    component: &str,
+    target: &Target,
     filter_path: Option<&str>,
     output: &Path,
+    force: bool,
     mode: dpp::ExtractMode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut archive = open_archive(dmg_path, pkg_path, component, mode)?;
+) -> BoxResult<()> {
+    let mut archive = target.open(mode)?;
+    let component = target.label();
 
     let display_path = filter_path.unwrap_or("/");
     header(&format!("Extract Payload: {component}:{display_path}"));
@@ -485,8 +697,15 @@ fn extract(
 
     spinner_msg("Extracting files");
     let t = Instant::now();
-    let stats = archive.extract_path(base, output)?;
+    let stats = archive.extract_path(base, output, force)?;
     spinner_done(&format!(" ({})", format_duration(t.elapsed())));
+
+    let skipped = stats.metadata_skipped + stats.special_skipped;
+    if skipped > 0 {
+        warn_msg(&format!(
+            "{skipped} metadata or special entr(ies) skipped during extraction"
+        ));
+    }
 
     if stats.symlinks_skipped > 0 {
         warn_msg(&format!(
@@ -503,6 +722,12 @@ fn extract(
     kv_highlight("Files", &format_commas(stats.files));
     if stats.symlinks_skipped > 0 {
         kv("Symlinks skipped", &format_commas(stats.symlinks_skipped));
+    }
+    if stats.metadata_skipped > 0 {
+        kv("Metadata skipped", &format_commas(stats.metadata_skipped));
+    }
+    if stats.special_skipped > 0 {
+        kv("Special skipped", &format_commas(stats.special_skipped));
     }
     kv(
         "Total size",

@@ -63,6 +63,7 @@ EXAMPLES:
     dpp-tool fs find Kernel_Debug_Kit.dmg -n \"*.kext\" -t d
     dpp-tool pkg ls Kernel_Debug_Kit.dmg /KernelDebugKit.pkg
     dpp-tool payload ls Kernel_Debug_Kit.dmg /path.pkg com.apple.pkg.KDK /
+    dpp-tool payload ls -v archive.aar
     dpp-tool --in-memory --max-payload 6GiB payload ls Kernel_Debug_Kit.dmg /path.pkg com.apple.pkg.KDK
 
 LIMITS:
@@ -146,7 +147,7 @@ enum Command {
         command: PkgCommand,
     },
 
-    /// Component payload (PBZX/CPIO) commands
+    /// Payload commands: package components (cpio) and standalone Apple Archives
     Payload {
         #[command(subcommand)]
         command: PayloadCommand,
@@ -440,36 +441,47 @@ enum PkgCommand {
 
 // ── Payload subcommands ──────────────────────────────────────────────────
 
+/// Every payload subcommand takes either a DMG with a package and component,
+/// or a standalone payload file (an Apple Archive, an OTA `payloadv2` chunk,
+/// or a `pbz?` file), recognised by its magic. A standalone file takes no
+/// PKG_PATH or COMPONENT, so the next positional is the payload path.
 #[derive(Subcommand)]
 enum PayloadCommand {
-    /// Payload (PBZX/CPIO) stats
+    /// Payload stats (codec, magic and entry count for an Apple Archive)
     Info {
-        /// Path to the DMG file
+        /// DMG, or a standalone payload file (.aar, OTA chunk, pbz?)
+        #[arg(value_name = "DMG|FILE")]
         dmg: PathBuf,
-        /// Filesystem path to the .pkg file
-        pkg_path: String,
-        /// Component identifier
-        component: String,
+        /// Filesystem path to the .pkg file (DMG only)
+        pkg_path: Option<String>,
+        /// Component identifier (DMG only)
+        component: Option<String>,
     },
     /// List payload files
     Ls {
-        /// Path to the DMG file
+        /// DMG, or a standalone payload file (.aar, OTA chunk, pbz?)
+        #[arg(value_name = "DMG|FILE")]
         dmg: PathBuf,
-        /// Filesystem path to the .pkg file
-        pkg_path: String,
-        /// Component identifier
-        component: String,
+        /// Filesystem path to the .pkg file (DMG only)
+        pkg_path: Option<String>,
+        /// Component identifier (DMG only)
+        component: Option<String>,
         /// Path within the payload (default: /)
         path: Option<String>,
+        /// Apple Archive only: every entry under the path, printed exactly
+        /// as `aa list -v` prints it
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Browse payload tree
     Tree {
-        /// Path to the DMG file
+        /// DMG, or a standalone payload file (.aar, OTA chunk, pbz?)
+        #[arg(value_name = "DMG|FILE")]
         dmg: PathBuf,
-        /// Filesystem path to the .pkg file
-        pkg_path: String,
-        /// Component identifier
-        component: String,
+        /// Filesystem path to the .pkg file (DMG only)
+        pkg_path: Option<String>,
+        /// Component identifier (DMG only)
+        component: Option<String>,
         /// Root path for tree (default: /)
         path: Option<String>,
         /// Maximum tree depth
@@ -478,39 +490,46 @@ enum PayloadCommand {
     },
     /// Find payload files
     Find {
-        /// Path to the DMG file
+        /// DMG, or a standalone payload file (.aar, OTA chunk, pbz?)
+        #[arg(value_name = "DMG|FILE")]
         dmg: PathBuf,
-        /// Filesystem path to the .pkg file
-        pkg_path: String,
-        /// Component identifier
-        component: String,
+        /// Filesystem path to the .pkg file (DMG only)
+        pkg_path: Option<String>,
+        /// Component identifier (DMG only)
+        component: Option<String>,
         #[command(flatten)]
         args: FindArgs,
     },
     /// Extract payload file to stdout
     Cat {
-        /// Path to the DMG file
+        /// DMG, or a standalone payload file (.aar, OTA chunk, pbz?)
+        #[arg(value_name = "DMG|FILE")]
         dmg: PathBuf,
-        /// Filesystem path to the .pkg file
-        pkg_path: String,
-        /// Component identifier
-        component: String,
+        /// Filesystem path to the .pkg file (DMG only)
+        pkg_path: Option<String>,
+        /// Component identifier (DMG only)
+        component: Option<String>,
         /// File within the payload to extract
-        file: String,
+        file: Option<String>,
     },
     /// Extract payload contents to a local directory
     Extract {
-        /// Path to the DMG file
+        /// DMG, or a standalone payload file (.aar, OTA chunk, pbz?)
+        #[arg(value_name = "DMG|FILE")]
         dmg: PathBuf,
-        /// Filesystem path to the .pkg file
-        pkg_path: String,
-        /// Component identifier
-        component: String,
+        /// Filesystem path to the .pkg file (DMG only)
+        pkg_path: Option<String>,
+        /// Component identifier (DMG only)
+        component: Option<String>,
         /// Path within the payload to extract (default: all)
         path: Option<String>,
         /// Output directory
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+        /// Apple Archive only: replace files already in the output
+        /// directory. Entries that map to the same host name still fail
+        #[arg(long)]
+        force: bool,
     },
 }
 

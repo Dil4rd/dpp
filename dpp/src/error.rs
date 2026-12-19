@@ -20,6 +20,21 @@ pub enum DppError {
     #[error("APFS error: {0}")]
     Apfs(#[from] apfs::ApfsError),
 
+    /// An Apple Archive failed to read, or one of its entries failed to
+    /// extract. `entry` names the entry when the failure belongs to one, as a
+    /// digest mismatch or a short `DAT` does.
+    #[error(
+        "Apple Archive{}: {source}",
+        .entry.as_ref().map(|e| format!(" entry {e}")).unwrap_or_default()
+    )]
+    AppleArchive {
+        /// The entry's path, when the failure belongs to one entry.
+        entry: Option<String>,
+        /// The underlying error.
+        #[source]
+        source: apple_aar::Error,
+    },
+
     #[error("file not found: {0}")]
     FileNotFound(String),
 
@@ -50,6 +65,15 @@ pub enum DppError {
         size: u64,
         limit: u64,
     },
+}
+
+impl From<apple_aar::Error> for DppError {
+    fn from(source: apple_aar::Error) -> Self {
+        DppError::AppleArchive {
+            entry: None,
+            source,
+        }
+    }
 }
 
 impl DppError {

@@ -6,8 +6,12 @@ use crate::limits::Limits;
 use apfs::XattrKind;
 
 /// Statistics returned after extraction.
+///
+/// Shared by filesystem and Apple Archive extraction. The last two counts
+/// exist only in Apple Archives and stay zero for a filesystem.
 #[cfg(feature = "extract")]
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ExtractStats {
     /// Number of regular files extracted
     pub files: u64,
@@ -17,6 +21,12 @@ pub struct ExtractStats {
     pub symlinks_skipped: u64,
     /// Total bytes written to disk
     pub bytes: u64,
+    /// Apple Archive metadata (`M`) entries, which describe the archive and
+    /// have nothing to write.
+    pub metadata_skipped: u64,
+    /// Apple Archive entries not written: FIFOs, devices, sockets, and entry
+    /// types `apple-aar` does not model.
+    pub special_skipped: u64,
 }
 
 /// Options for [`FilesystemHandle::extract_path_with`].
@@ -51,7 +61,7 @@ impl ExtractOptions {
 /// lowercased path stands in.
 #[cfg(feature = "extract")]
 #[derive(Default)]
-struct CreatedSet {
+pub(crate) struct CreatedSet {
     #[cfg(unix)]
     ids: std::collections::HashSet<(u64, u64)>,
     #[cfg(not(unix))]
@@ -80,6 +90,86 @@ impl CreatedSet {
     fn contains(&self, path: &Path) -> std::io::Result<bool> {
         Ok(self.ids.contains(&Self::key(path)?))
     }
+}
+
+/// The error for a host path that already exists. Nothing an extraction
+/// wrote is ever overwritten: two entries can map to one host name
+/// (case-insensitive hosts, or the SFM mapping on Windows), and overwriting
+/// would silently keep only the last one. [`ExtractOptions::overwrite`]
+/// covers only what was there before.
+#[cfg(feature = "extract")]
+fn taken(dest_path: &Path, entry: &str, e: std::io::Error) -> crate::error::DppError {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        crate::error::DppError::InvalidPath(format!(
+            "{} already exists; {entry} would overwrite it (another entry \
+             maps to the same host name, or the destination is not empty)",
+            dest_path.display()
+        ))
+    } else {
+        e.into()
+    }
+}
+
+/// Create the directory `dest_path` for the archive entry `entry`, under the
+/// no-overwrite rules of [`taken`].
+#[cfg(feature = "extract")]
+pub(crate) fn create_extracted_dir(
+    dest_path: &Path,
+    entry: &str,
+    options: ExtractOptions,
+    created: &mut CreatedSet,
+) -> Result<()> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(dest_path) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && options.overwrite
+                && std::fs::symlink_metadata(dest_path)?.is_dir()
+                && !created.contains(dest_path)? => {}
+        Err(e) => return Err(taken(dest_path, entry, e)),
+    }
+    created.insert(dest_path)?;
+    Ok(())
+}
+
+/// Create the file `dest_path` for the archive entry `entry`, under the
+/// no-overwrite rules of [`taken`]. With [`ExtractOptions::overwrite`], only
+/// a pre-existing regular file is replaced: a symlink is never followed out
+/// of the destination.
+#[cfg(feature = "extract")]
+pub(crate) fn create_extracted_file(
+    dest_path: &Path,
+    entry: &str,
+    options: ExtractOptions,
+    created: &mut CreatedSet,
+) -> Result<std::fs::File> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && options.overwrite
+                && std::fs::symlink_metadata(dest_path)?.is_file()
+                && !created.contains(dest_path)? =>
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(dest_path)?
+        }
+        Err(e) => return Err(taken(dest_path, entry, e)),
+    };
+    created.insert(dest_path)?;
+    Ok(file)
 }
 
 /// Strip a normalized base prefix from a path, returning only the remainder.
@@ -1139,66 +1229,13 @@ impl FilesystemHandle {
             }
 
             let dest_path = dest.join(crate::host_path::host_relative_path(rel, host)?);
-            // Nothing this extraction wrote is ever overwritten. Two entries
-            // can map to one host name (case-insensitive hosts, or the SFM
-            // mapping on Windows), and overwriting would silently keep only
-            // the last one. `options.overwrite` covers only what was there
-            // before.
-            let taken = |e: std::io::Error| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    crate::error::DppError::InvalidPath(format!(
-                        "{} already exists; {path} would overwrite it (another entry \
-                         maps to the same host name, or the destination is not empty)",
-                        dest_path.display()
-                    ))
-                } else {
-                    e.into()
-                }
-            };
-
             match kind {
                 FsEntryKind::Directory => {
-                    if let Some(parent) = dest_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    match std::fs::create_dir(&dest_path) {
-                        Ok(()) => {}
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::AlreadyExists
-                                && options.overwrite
-                                && std::fs::symlink_metadata(&dest_path)?.is_dir()
-                                && !created.contains(&dest_path)? => {}
-                        Err(e) => return Err(taken(e)),
-                    }
-                    created.insert(&dest_path)?;
+                    create_extracted_dir(&dest_path, path, options, &mut created)?;
                     stats.dirs += 1;
                 }
                 FsEntryKind::File => {
-                    if let Some(parent) = dest_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut file = match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&dest_path)
-                    {
-                        Ok(f) => f,
-                        // Replace a pre-existing regular file only: never
-                        // follow a symlink out of the destination.
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::AlreadyExists
-                                && options.overwrite
-                                && std::fs::symlink_metadata(&dest_path)?.is_file()
-                                && !created.contains(&dest_path)? =>
-                        {
-                            std::fs::OpenOptions::new()
-                                .write(true)
-                                .truncate(true)
-                                .open(&dest_path)?
-                        }
-                        Err(e) => return Err(taken(e)),
-                    };
-                    created.insert(&dest_path)?;
+                    let mut file = create_extracted_file(&dest_path, path, options, &mut created)?;
                     let read = match (&mut *self, cnid) {
                         (FilesystemHandle::Hfs(h), Some(cnid)) => {
                             h.read_file_to_by_id(*cnid, &mut file)

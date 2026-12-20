@@ -118,7 +118,7 @@ python3 -m venv /tmp/dppvenv && /tmp/dppvenv/bin/pip install maturin pytest
 RUSTDOCFLAGS="-D warnings" cargo doc -p dpp-python --no-deps   # needs the headers
 ```
 
-Do not rely on the PyPI publish workflow for verification. It builds wheels and publishes them; it runs no tests, only fires on push to `main`, and only when the version differs from what is on PyPI.
+Do not rely on the PyPI publish workflow for verification. It runs no tests. On a pull request to `main` it only builds the release wheels and sdist (a dry run, with no publish token); on push to `main` it builds and publishes, and only when the version differs from what is on PyPI.
 
 The toolchain is pinned in `rust-toolchain.toml`, so these commands use the same compiler as CI.
 

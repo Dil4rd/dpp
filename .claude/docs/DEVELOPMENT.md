@@ -62,9 +62,9 @@ extra test commands for it in [CLAUDE.md](../../CLAUDE.md).
 
 | Workflow | What | When |
 | --- | --- | --- |
-| `ci.yml` | fmt, clippy, tests on three OSes, `parallel` feature, docs, `cargo audit` | push + PR on `main`/`dev`, daily |
+| `ci.yml` | fmt, clippy, tests on three OSes, `parallel` feature, docs, `cargo audit` | push + PR on `main`/`dev` (a push and its pull request share one run); daily runs only the two audit jobs |
 | `publish.yml` | packages, checks immutability, shellchecks `ci/publish.sh`, then publishes | PR into `main` (no publish), push to `main` |
-| `publish-pypi.yml` | maturin wheels → PyPI | push to `main`, only if the version differs from PyPI |
+| `publish-pypi.yml` | maturin wheels and sdist → PyPI | PR to `main`: build only, no token; push to `main`: build and publish, only if the version differs from PyPI |
 | `dependencies.yml` | `cargo machete`, wheel licence notices | PR on `main`/`dev` |
 | `immutability.yml` | refuses a change to an already-published version | PR on `main`/`dev` |
 | `release-readiness.yml` | stale dependencies and action pins, past cooldown | PR into `main`, weekly |
@@ -94,7 +94,8 @@ dependency one the workspace already resolves, adding nothing to what
 `cargo audit` scans. `.github/actions/immutability` holds the plumbing both
 `immutability.yml` and `publish.yml` share.
 
-`publish-pypi.yml` runs no tests, so it verifies nothing — `ci.yml`'s `python`
+`publish-pypi.yml` runs no tests. On a pull request to `main` it only proves
+the release wheels and sdist build, with no token in reach; `ci.yml`'s `python`
 job is what covers the bindings. `dependencies.yml` is a separate pipeline on
 purpose: both its jobs install a third-party binary from crates.io at job time,
 so they run with no credentials and no shared cache.

@@ -1,9 +1,20 @@
 name: Publish to PyPI
 
+# On a pull request to main the wheels and sdist are built as a dry run, so a
+# build failure shows before the merge publishes the crates. Only the publish
+# job holds an OIDC token, and it runs on push to main alone.
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
+
+# Cancel superseded pull request builds; never cancel a publish run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Only the publish job needs a token, and it needs an OIDC one rather than
 # repository write. State the default explicitly so build, sdist and
@@ -38,7 +49,8 @@ jobs:
 
   build:
     needs: check-version
-    if: needs.check-version.outputs.should_publish == 'true'
+    # Always on a pull request (dry run); on push, only for a new version.
+    if: github.event_name == 'pull_request' || needs.check-version.outputs.should_publish == 'true'
     strategy:
       matrix:
         include:
@@ -73,7 +85,8 @@ jobs:
 
   sdist:
     needs: check-version
-    if: needs.check-version.outputs.should_publish == 'true'
+    # Always on a pull request (dry run); on push, only for a new version.
+    if: github.event_name == 'pull_request' || needs.check-version.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,7 +104,8 @@ jobs:
           path: dist/*.tar.gz
 
   publish:
-    needs: [build, sdist]
+    needs: [check-version, build, sdist]
+    if: github.event_name == 'push' && needs.check-version.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write

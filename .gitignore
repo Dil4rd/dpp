@@ -5,3 +5,6 @@ demo/*.cast
 __pycache__/
 .env
 .claude/scheduled_tasks.lock
+
+# Local security-review output (contains machine paths); never commit.
+.rust-review-results/

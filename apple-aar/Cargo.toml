@@ -1,6 +1,6 @@
 [package]
 name = "apple-aar"
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 description = "Streaming reader for Apple Archive (.aar, AA01/YAA1) entry streams, raw or in any pbz? container"
 license = "MIT"
@@ -15,7 +15,7 @@ name = "apple_aar"
 
 [dependencies]
 # The pbz? containers. Only the reader is used, so cpio's features are off.
-pbzx = { version = "0.5.4-dev", path = "../pbzx", default-features = false }
+pbzx = { version = "0.5.4", path = "../pbzx", default-features = false }
 # SH1 and SH2/SH3/SH5 digests, at the versions the workspace already resolves.
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }

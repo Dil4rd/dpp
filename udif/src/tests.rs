@@ -333,9 +333,9 @@ fn test_writer_pads_final_chunk_to_its_declared_sector_count() {
     }
 
     let reader = DmgReader::new(Cursor::new(&dmg_buf)).unwrap();
-    let data_fork_offset = reader.koly().data_fork_offset;
-    let run = reader.partitions()[0]
-        .block_map
+    let block_map = &reader.partitions()[0].block_map;
+    let base = reader.koly().data_fork_offset + block_map.data_offset;
+    let run = block_map
         .block_runs
         .iter()
         .find(|r| r.block_type == BlockType::Zlib)
@@ -344,7 +344,7 @@ fn test_writer_pads_final_chunk_to_its_declared_sector_count() {
 
     let mut cursor = Cursor::new(&dmg_buf);
     cursor
-        .seek(SeekFrom::Start(data_fork_offset + run.compressed_offset))
+        .seek(SeekFrom::Start(base + run.compressed_offset))
         .unwrap();
     let mut compressed = vec![0u8; run.compressed_length as usize];
     cursor.read_exact(&mut compressed).unwrap();

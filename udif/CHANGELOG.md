@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `catch_unwind` cannot catch. The plist is now parsed from events, and the
   tree is freed without recursion. Plists that used to crash now parse. No
   new limit is added, so nothing that opened before is rejected.
+- Block runs were read without the partition's mish `data_offset`, so a
+  non-zero one failed compressed runs on a length mismatch and silently copied
+  raw runs from the wrong offset (#30).
 
 ## [0.6.0] - 2026-12-18
 

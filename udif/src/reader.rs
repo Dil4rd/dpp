@@ -66,20 +66,23 @@ fn out_region(offset: u64, len: u64, total: usize) -> Result<std::ops::Range<usi
 /// File offset of a block run's stored bytes, after checking that the run lies
 /// inside the data fork.
 ///
-/// `compressed_offset` and `compressed_length` are untrusted. Adding them to
-/// the data fork's offset unchecked panics in debug and wraps in release, and a
-/// run outside the data fork would read the plist, the trailer or another
-/// run's bytes.
-fn run_source(koly: &KolyHeader, run: &BlockRun) -> Result<u64> {
-    let inside = run
-        .compressed_offset
-        .checked_add(run.compressed_length)
+/// A run's `compressed_offset` is relative to its partition's mish
+/// `data_offset`, which is itself relative to the data fork.
+///
+/// `data_offset`, `compressed_offset` and `compressed_length` are untrusted.
+/// Adding them to the data fork's offset unchecked panics in debug and wraps in
+/// release, and a run outside the data fork would read the plist, the trailer
+/// or another run's bytes.
+fn run_source(koly: &KolyHeader, data_offset: u64, run: &BlockRun) -> Result<u64> {
+    let fork_offset = data_offset.checked_add(run.compressed_offset);
+    let inside = fork_offset
+        .and_then(|start| start.checked_add(run.compressed_length))
         .is_some_and(|end| end <= koly.data_fork_length);
-    match koly.data_fork_offset.checked_add(run.compressed_offset) {
+    match fork_offset.and_then(|start| koly.data_fork_offset.checked_add(start)) {
         Some(start) if inside => Ok(start),
         _ => Err(DppError::InvalidBlockMap(format!(
-            "block run at data-fork offset {} ({} bytes) lies outside the {}-byte data fork",
-            run.compressed_offset, run.compressed_length, koly.data_fork_length
+            "block run at data-fork offset {} + {} ({} bytes) lies outside the {}-byte data fork",
+            data_offset, run.compressed_offset, run.compressed_length, koly.data_fork_length
         ))),
     }
 }
@@ -501,8 +504,11 @@ impl<R: Read + Seek> DmgReader<R> {
                 }
                 BlockType::Raw | BlockType::Ignore => {
                     if block_run.compressed_length > 0 {
-                        self.reader
-                            .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                        self.reader.seek(SeekFrom::Start(run_source(
+                            &self.koly,
+                            partition.block_map.data_offset,
+                            block_run,
+                        )?))?;
                         // Read only compressed_length bytes (actual stored size)
                         // remaining bytes in the sector stay zero-filled
                         let region =
@@ -511,8 +517,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     }
                 }
                 BlockType::Zlib => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -521,8 +530,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     decode_exact(&mut decoder, &mut output[region], "zlib")?;
                 }
                 BlockType::Bzip2 => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -531,8 +543,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     decode_exact(&mut decoder, &mut output[region], "bzip2")?;
                 }
                 BlockType::Lzfse => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -540,8 +555,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     decode_lzfse_exact(&compressed, &mut output[region])?;
                 }
                 BlockType::Xz => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -614,8 +632,11 @@ impl<R: Read + Seek> DmgReader<R> {
                                     block_run.compressed_length, out_size
                                 ))
                             })?;
-                        self.reader
-                            .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                        self.reader.seek(SeekFrom::Start(run_source(
+                            &self.koly,
+                            partition.block_map.data_offset,
+                            block_run,
+                        )?))?;
                         let buf =
                             read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
                         writer.write_all(&buf)?;
@@ -630,8 +651,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     }
                 }
                 BlockType::Zlib => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -642,8 +666,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     bytes_written += out_size;
                 }
                 BlockType::Bzip2 => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -654,8 +681,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     bytes_written += out_size;
                 }
                 BlockType::Lzfse => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -665,8 +695,11 @@ impl<R: Read + Seek> DmgReader<R> {
                     bytes_written += out_size;
                 }
                 BlockType::Xz => {
-                    self.reader
-                        .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                    self.reader.seek(SeekFrom::Start(run_source(
+                        &self.koly,
+                        partition.block_map.data_offset,
+                        block_run,
+                    )?))?;
                     let compressed =
                         read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -804,8 +837,11 @@ impl<R: Read + Seek> DmgReader<R> {
                             else {
                                 continue;
                             };
-                            self.reader
-                                .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                            self.reader.seek(SeekFrom::Start(run_source(
+                                &self.koly,
+                                partition.block_map.data_offset,
+                                block_run,
+                            )?))?;
                             self.reader.read_exact(&mut output[region])?;
                         }
                     }
@@ -813,8 +849,11 @@ impl<R: Read + Seek> DmgReader<R> {
                         let Ok(region) = out_region(out_offset, out_size, output.len()) else {
                             continue;
                         };
-                        self.reader
-                            .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                        self.reader.seek(SeekFrom::Start(run_source(
+                            &self.koly,
+                            partition.block_map.data_offset,
+                            block_run,
+                        )?))?;
                         let compressed =
                             read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -825,8 +864,11 @@ impl<R: Read + Seek> DmgReader<R> {
                         let Ok(region) = out_region(out_offset, out_size, output.len()) else {
                             continue;
                         };
-                        self.reader
-                            .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                        self.reader.seek(SeekFrom::Start(run_source(
+                            &self.koly,
+                            partition.block_map.data_offset,
+                            block_run,
+                        )?))?;
                         let compressed =
                             read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -837,8 +879,11 @@ impl<R: Read + Seek> DmgReader<R> {
                         let Ok(region) = out_region(out_offset, out_size, output.len()) else {
                             continue;
                         };
-                        self.reader
-                            .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                        self.reader.seek(SeekFrom::Start(run_source(
+                            &self.koly,
+                            partition.block_map.data_offset,
+                            block_run,
+                        )?))?;
                         let compressed =
                             read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -848,8 +893,11 @@ impl<R: Read + Seek> DmgReader<R> {
                         let Ok(region) = out_region(out_offset, out_size, output.len()) else {
                             continue;
                         };
-                        self.reader
-                            .seek(SeekFrom::Start(run_source(&self.koly, block_run)?))?;
+                        self.reader.seek(SeekFrom::Start(run_source(
+                            &self.koly,
+                            partition.block_map.data_offset,
+                            block_run,
+                        )?))?;
                         let compressed =
                             read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
 
@@ -1056,7 +1104,7 @@ impl<R: Read + Seek> DmgReader<R> {
                     block_run.compressed_length
                 )));
             }
-            run_source(&self.koly, block_run)?;
+            run_source(&self.koly, partition.block_map.data_offset, block_run)?;
             stored = stored
                 .checked_add(block_run.compressed_length)
                 .filter(|&s| s <= self.koly.data_fork_length)
@@ -1109,6 +1157,7 @@ impl<R: Read + Seek> DmgReader<R> {
             let mut next = Vec::new();
             let reader = &mut self.reader;
             let koly = &self.koly;
+            let data_offset = partition.block_map.data_offset;
             let read: Result<()> = rayon::in_place_scope(|scope| {
                 let decoded = &mut decoded;
                 scope.spawn(move |_| *decoded = decode_batch(to_decode));
@@ -1126,7 +1175,7 @@ impl<R: Read + Seek> DmgReader<R> {
                     remaining = rest;
                     position = out_offset + out_size;
 
-                    reader.seek(SeekFrom::Start(run_source(koly, block_run)?))?;
+                    reader.seek(SeekFrom::Start(run_source(koly, data_offset, block_run)?))?;
                     let data = read_exact_bounded(reader, block_run.compressed_length)?;
                     batch_bytes += block_run.compressed_length;
                     let block = ReadBlock {
@@ -1178,6 +1227,7 @@ impl<R: Read + Seek> DmgReader<R> {
             let mut next = Vec::new();
             let reader = &mut self.reader;
             let koly = &self.koly;
+            let data_offset = partition.block_map.data_offset;
             let read: Result<()> = rayon::in_place_scope(|scope| {
                 let decoded = &mut decoded;
                 scope.spawn(move |_| *decoded = decode_pending(to_decode));
@@ -1193,7 +1243,7 @@ impl<R: Read + Seek> DmgReader<R> {
                         break;
                     }
                     runs.next();
-                    reader.seek(SeekFrom::Start(run_source(koly, run)?))?;
+                    reader.seek(SeekFrom::Start(run_source(koly, data_offset, run)?))?;
                     let data = read_exact_bounded(reader, run.compressed_length)?;
                     stored += run.compressed_length;
                     out += size;
@@ -1225,8 +1275,11 @@ impl<R: Read + Seek> DmgReader<R> {
                 break;
             };
             write_zeros(writer, offset - written)?;
-            self.reader
-                .seek(SeekFrom::Start(run_source(&self.koly, run)?))?;
+            self.reader.seek(SeekFrom::Start(run_source(
+                &self.koly,
+                partition.block_map.data_offset,
+                run,
+            )?))?;
             let len = run.compressed_length;
             let copied = std::io::copy(&mut (&mut self.reader).take(len), writer)?;
             if copied != len {
@@ -1619,6 +1672,16 @@ mod tests {
     /// A reader whose data fork is `data` (at file offset 0), holding one
     /// partition of `sectors` sectors made of `runs`, with default limits.
     fn reader_with(sectors: u64, runs: Vec<BlockRun>, data: Vec<u8>) -> DmgReader<Cursor<Vec<u8>>> {
+        reader_with_data_offset(sectors, runs, data, 0)
+    }
+
+    /// As [`reader_with`], with the partition's mish `data_offset` set.
+    fn reader_with_data_offset(
+        sectors: u64,
+        runs: Vec<BlockRun>,
+        data: Vec<u8>,
+        data_offset: u64,
+    ) -> DmgReader<Cursor<Vec<u8>>> {
         let mut koly_bytes = vec![0u8; 512];
         koly_bytes[0..4].copy_from_slice(b"koly");
         let mut koly = KolyHeader::read(&mut Cursor::new(koly_bytes)).unwrap();
@@ -1629,6 +1692,7 @@ mod tests {
         mish[0..4].copy_from_slice(b"mish");
         let mut block_map = MishHeader::from_bytes(&mish).unwrap();
         block_map.sector_count = sectors;
+        block_map.data_offset = data_offset;
         block_map.block_runs = runs;
 
         let options = DmgReaderOptions::default();
@@ -1767,6 +1831,85 @@ mod tests {
             run(BlockType::Raw, 2, 1, zlib_len, 512),
         ];
         reader_with(4, runs, data)
+    }
+
+    /// [`mixed_partition`] with its runs stored `data_offset` bytes into the
+    /// data fork, after filler a reader ignoring `data_offset` would read.
+    fn mixed_partition_at(data_offset: usize) -> DmgReader<Cursor<Vec<u8>>> {
+        let mut data = vec![0xEE; data_offset];
+        let zlib = zlib_compress(&[0xAB; 512]);
+        let zlib_len = zlib.len() as u64;
+        data.extend_from_slice(&zlib);
+        data.extend_from_slice(&[0xCD; 512]);
+        let runs = vec![
+            run(BlockType::Zlib, 0, 1, 0, zlib_len),
+            run(BlockType::ZeroFill, 1, 1, 0, 0),
+            run(BlockType::Raw, 2, 1, zlib_len, 512),
+        ];
+        reader_with_data_offset(4, runs, data, data_offset as u64)
+    }
+
+    /// Issue #30: run offsets are relative to the mish `data_offset`. Ignoring
+    /// it failed zlib runs on a length mismatch, in every path.
+    #[test]
+    fn runs_are_read_from_the_mish_data_offset() {
+        for data_offset in [22, 311] {
+            let mut dmg = mixed_partition_at(data_offset);
+            assert_mixed_partition(&dmg.decompress_partition(0).unwrap());
+            let mut out = Vec::new();
+            dmg.decompress_partition_to(0, &mut out).unwrap();
+            assert_mixed_partition(&out);
+            assert_mixed_partition(&dmg.decompress_all().unwrap());
+            #[cfg(feature = "parallel")]
+            {
+                assert_mixed_partition(&dmg.decompress_partition_parallel(0).unwrap());
+                let mut out = Vec::new();
+                dmg.decompress_partition_to_parallel(0, &mut out).unwrap();
+                assert_mixed_partition(&out);
+            }
+        }
+    }
+
+    /// Issue #30: ignoring `data_offset` copied a raw run from the wrong file
+    /// offset without any error, since no checksum covers placement.
+    #[test]
+    fn raw_run_is_read_from_the_mish_data_offset() {
+        let mut data = vec![0xEE; 22];
+        data.extend_from_slice(&[0xCD; 512]);
+        let runs = vec![run(BlockType::Raw, 0, 1, 0, 512)];
+        let mut dmg = reader_with_data_offset(1, runs, data, 22);
+        assert_eq!(dmg.decompress_partition(0).unwrap(), [0xCD; 512]);
+        let mut out = Vec::new();
+        dmg.decompress_partition_to(0, &mut out).unwrap();
+        assert_eq!(out, [0xCD; 512]);
+        #[cfg(feature = "parallel")]
+        {
+            assert_eq!(dmg.decompress_partition_parallel(0).unwrap(), [0xCD; 512]);
+            let mut out = Vec::new();
+            dmg.decompress_partition_to_parallel(0, &mut out).unwrap();
+            assert_eq!(out, [0xCD; 512]);
+        }
+    }
+
+    /// A `data_offset` that pushes a run past the data fork, or overflows when
+    /// added, is an error in every path rather than a read elsewhere or a panic.
+    #[test]
+    fn data_offset_outside_the_data_fork_is_an_error() {
+        for data_offset in [1, 1024, u64::MAX] {
+            let runs = vec![run(BlockType::Raw, 0, 1, 0, 512)];
+            let mut dmg = reader_with_data_offset(1, runs, vec![0xCD; 512], data_offset);
+            assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
+            assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+            assert_bad_block_map(dmg.decompress_all().unwrap_err());
+            #[cfg(feature = "parallel")]
+            {
+                assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+                assert_bad_block_map(
+                    dmg.decompress_partition_to_parallel(0, &mut Vec::new())
+                        .unwrap_err(),
+                );
+            }
+        }
     }
 
     fn assert_mixed_partition(out: &[u8]) {

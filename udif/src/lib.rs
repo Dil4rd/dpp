@@ -16,6 +16,7 @@
 //! - Bzip2
 //! - LZFSE (Apple's native compression)
 //! - XZ (LZMA)
+//! - ADC (legacy `UDCO` images; read only)
 //!
 //! # Example
 //!
@@ -39,6 +40,7 @@
 //! }
 //! ```
 
+mod adc;
 pub mod checksum;
 pub mod error;
 pub mod format;

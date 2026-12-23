@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- ADC (`UDCO`) block runs decode on every read path, in memory, streamed and
+  parallel, instead of failing with `Unsupported` (#29). The decoder is
+  bounded: a length past the block or a match before its start is an error.
+
 ## [0.7.0] - 2026-12-23
 
 ### Changed

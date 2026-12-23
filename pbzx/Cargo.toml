@@ -1,6 +1,6 @@
 [package]
 name = "pbzx"
-version = "0.5.4-dev"
+version = "0.5.4"
 edition = "2024"
 description = "Apple pbzx payloads and the pbz? container family: pbzx, pbze, pbzb, pbzz, pbz4 (LZMA, LZFSE, LZBITMAP, zlib and LZ4 chunks), plus CPIO"
 license = "MIT"

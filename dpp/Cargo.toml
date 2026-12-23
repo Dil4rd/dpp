@@ -1,6 +1,6 @@
 [package]
 name = "dpp"
-version = "0.9.0-dev"
+version = "0.9.0"
 edition = "2024"
 description = "DMG + HFS+/APFS + PKG + PBZX pipeline - walk through Apple disk images to extract packages"
 license = "MIT"
@@ -9,12 +9,12 @@ keywords = ["dmg", "apple", "macos", "pkg", "filesystem"]
 categories = ["compression", "encoding", "parsing"]
 
 [dependencies]
-udif = { version = "0.7.0-dev", path = "../udif" }
-pbzx = { version = "0.5.4-dev", path = "../pbzx" }
-hfsplus = { version = "0.6.1-dev", path = "../hfsplus" }
-apfs = { version = "0.5.2-dev", path = "../apfs" }
+udif = { version = "0.7.0", path = "../udif" }
+pbzx = { version = "0.5.4", path = "../pbzx" }
+hfsplus = { version = "0.6.1", path = "../hfsplus" }
+apfs = { version = "0.5.2", path = "../apfs" }
 xara = { version = "0.5.0", path = "../xara" }
-apple-aar = { version = "0.1.0-dev", path = "../apple-aar" }
+apple-aar = { version = "0.1.0", path = "../apple-aar" }
 flate2 = "1.0"
 thiserror = "2"
 tempfile = "3"

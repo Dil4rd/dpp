@@ -7,15 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- `DmgReaderOptions::max_plist_bytes`, default `DEFAULT_MAX_PLIST_BYTES`
-  (8 MiB). A plist over the limit fails `open` with the new
-  `DppError::PlistTooLarge { size, limit }`, before it is read. The parsed tree
-  costs about 30 times the plist's size in memory, so the default caps plist
-  memory near 240 MiB. Real plists are 11 to 65 KiB. `None` disables the limit.
-  Code that builds `DmgReaderOptions` with a struct literal and no
-  `..Default::default()` must add the field.
+- **Breaking:** `DmgReaderOptions::max_plist_bytes`, default
+  `DEFAULT_MAX_PLIST_BYTES` (8 MiB). A plist over the limit fails `open` with
+  the new `DppError::PlistTooLarge { size, limit }`, before it is read. The
+  parsed tree costs about 30 times the plist's size in memory, so the default
+  caps plist memory near 240 MiB. Real plists are 11 to 65 KiB. `None` disables
+  the limit. Code that builds `DmgReaderOptions` with a struct literal and no
+  `..Default::default()` must add the field, and code matching `DppError`
+  exhaustively must handle the new variant.
 
 ### Fixed
 

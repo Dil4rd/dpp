@@ -114,7 +114,9 @@ fn dmg_to_pyerr(dmg_err: &dpp::udif::DppError, top: &dpp::DppError) -> PyErr {
             UnsupportedError::new_err(top.to_string())
         }
         D::FileNotFound(_) => FileNotFoundError::new_err(top.to_string()),
-        D::OutputTooLarge { .. } => LimitExceededError::new_err(top.to_string()),
+        D::OutputTooLarge { .. } | D::PlistTooLarge { .. } => {
+            LimitExceededError::new_err(top.to_string())
+        }
     }
 }
 

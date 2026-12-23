@@ -68,4 +68,9 @@ pub enum DppError {
     /// (`max_in_memory`) or, when streaming, its output limit (`max_output`).
     #[error("decompressed size {size} exceeds the configured limit of {limit} bytes")]
     OutputTooLarge { size: u64, limit: u64 },
+
+    /// The XML plist's declared length exceeds the reader's `max_plist_bytes`
+    /// limit. It is refused before it is read, so its contents are not checked.
+    #[error("plist of {size} bytes exceeds the configured limit of {limit} bytes")]
+    PlistTooLarge { size: u64, limit: u64 },
 }

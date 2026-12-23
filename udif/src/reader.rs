@@ -268,6 +268,14 @@ pub const DEFAULT_MAX_IN_MEMORY: u64 = 4 << 30; // 4 GiB
 /// streaming methods write terabytes.
 pub const DEFAULT_MAX_OUTPUT: u64 = 64 << 30; // 64 GiB
 
+/// Default for [`DmgReaderOptions::max_plist_bytes`]: the XML plist size limit.
+///
+/// The parsed plist is held as a tree that costs about 30 times its input in
+/// memory, so this limit bounds the plist's memory at roughly 240 MiB. Real
+/// plists are 11 to 65 KiB (the fixtures in `tests/`), so 8 MiB leaves a wide
+/// margin. Raise it only for images with unusually large plists.
+pub const DEFAULT_MAX_PLIST_BYTES: u64 = 8 << 20; // 8 MiB
+
 /// Options for DMG reader
 #[derive(Debug, Clone)]
 pub struct DmgReaderOptions {
@@ -281,6 +289,11 @@ pub struct DmgReaderOptions {
     /// against the partition's declared size before anything is written.
     /// Defaults to [`DEFAULT_MAX_OUTPUT`]; `None` disables the limit.
     pub max_output: Option<u64>,
+    /// Largest XML plist the reader will parse, in bytes. The parsed tree costs
+    /// about 30 times this in memory. Defaults to [`DEFAULT_MAX_PLIST_BYTES`];
+    /// `None` disables the limit. Exceeding it fails `open` with
+    /// [`DppError::PlistTooLarge`], before the plist is read.
+    pub max_plist_bytes: Option<u64>,
 }
 
 impl Default for DmgReaderOptions {
@@ -289,6 +302,7 @@ impl Default for DmgReaderOptions {
             verify_checksums: true,
             max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
             max_output: Some(DEFAULT_MAX_OUTPUT),
+            max_plist_bytes: Some(DEFAULT_MAX_PLIST_BYTES),
         }
     }
 }
@@ -318,7 +332,15 @@ impl<R: Read + Seek> DmgReader<R> {
             Self::verify_data_fork_checksum(&mut reader, &koly)?;
         }
 
-        // Read and parse plist
+        // Read and parse plist. Check its declared length before reading it.
+        if let Some(limit) = options.max_plist_bytes
+            && koly.plist_length > limit
+        {
+            return Err(DppError::PlistTooLarge {
+                size: koly.plist_length,
+                limit,
+            });
+        }
         reader.seek(SeekFrom::Start(koly.plist_offset))?;
         let plist_data = read_exact_bounded(&mut reader, koly.plist_length)?;
 
@@ -1292,12 +1314,36 @@ pub struct CompressionInfo {
     pub adc_blocks: u32,
 }
 
-/// Parse the DMG plist to extract partition info
+/// Parse the DMG plist to extract partition info.
+///
+/// Nesting depth is bounded by the input, not by a limit, so this neither
+/// rejects deep plists nor recurses on them. The event-based reader builds the
+/// tree with an explicit stack, and `drop_iteratively` frees it the same way.
+/// `plist::from_bytes` would recurse once per nesting level and overflow the
+/// stack, aborting the process.
 fn parse_plist(plist_data: &[u8]) -> Result<Vec<PartitionEntry>> {
-    // Parse using plist crate
-    let plist: plist::Value = plist::from_bytes(plist_data)
+    let plist = plist::Value::from_reader(std::io::Cursor::new(plist_data))
         .map_err(|e| DppError::InvalidPlist(format!("plist parse error: {}", e)))?;
 
+    let result = partitions_from_plist(&plist);
+    drop_iteratively(plist);
+    result
+}
+
+/// Free a plist value without recursing: children move onto an explicit stack,
+/// so dropping a deeply nested value uses constant stack.
+fn drop_iteratively(root: plist::Value) {
+    let mut pending = vec![root];
+    while let Some(value) = pending.pop() {
+        match value {
+            plist::Value::Array(items) => pending.extend(items),
+            plist::Value::Dictionary(dict) => pending.extend(dict.into_iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
+fn partitions_from_plist(plist: &plist::Value) -> Result<Vec<PartitionEntry>> {
     let dict = plist
         .as_dictionary()
         .ok_or_else(|| DppError::InvalidPlist("expected dictionary".into()))?;
@@ -1379,6 +1425,117 @@ pub fn is_dmg<P: AsRef<Path>>(path: P) -> bool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A plist nested far deeper than the old serde path could parse. It has no
+    /// resource fork, so it must fail with `InvalidPlist`, not overflow the
+    /// stack. The 256 KiB thread stack is far below what recursion would need.
+    #[test]
+    fn parse_plist_survives_deep_nesting() {
+        const DEPTH: usize = 500_000;
+        let mut xml = String::with_capacity(DEPTH * 15 + 128);
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">");
+        xml.push_str(&"<array>".repeat(DEPTH));
+        xml.push_str(&"</array>".repeat(DEPTH));
+        xml.push_str("</plist>");
+
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || parse_plist(xml.as_bytes()).map(|_| ()))
+            .expect("spawn")
+            .join()
+            .expect("parse_plist must not panic or overflow the stack");
+
+        assert!(matches!(result, Err(DppError::InvalidPlist(_))));
+    }
+
+    /// A minimal image: the plist at offset 0, then a koly trailer describing it.
+    fn image_with_plist(plist: &[u8]) -> Vec<u8> {
+        let mut img = plist.to_vec();
+        KolyHeader {
+            magic: *b"koly",
+            version: 4,
+            header_size: 512,
+            flags: 0,
+            running_data_fork_offset: 0,
+            data_fork_offset: 0,
+            data_fork_length: 0,
+            rsrc_fork_offset: 0,
+            rsrc_fork_length: 0,
+            segment_number: 1,
+            segment_count: 1,
+            segment_id: [0; 16],
+            data_checksum_type: 0,
+            data_checksum_size: 0,
+            data_checksum: [0; 128],
+            plist_offset: 0,
+            plist_length: plist.len() as u64,
+            reserved: [0; crate::format::KOLY_RESERVED_SIZE],
+            master_checksum_type: 0,
+            master_checksum_size: 0,
+            master_checksum: [0; 128],
+            image_variant: 1,
+            sector_count: 0,
+        }
+        .write(&mut img)
+        .expect("write koly");
+        img
+    }
+
+    fn open_with_plist_limit(plist: &[u8], max_plist_bytes: Option<u64>) -> Result<()> {
+        let options = DmgReaderOptions {
+            verify_checksums: false,
+            max_plist_bytes,
+            ..Default::default()
+        };
+        DmgReader::with_options(Cursor::new(image_with_plist(plist)), options).map(|_| ())
+    }
+
+    const SMALL_PLIST: &[u8] = b"<?xml version=\"1.0\"?><plist version=\"1.0\"><array/></plist>";
+
+    /// A plist over `max_plist_bytes` is refused before it is read.
+    #[test]
+    fn plist_over_max_plist_bytes_is_refused() {
+        let err = open_with_plist_limit(SMALL_PLIST, Some(16)).unwrap_err();
+        assert!(
+            matches!(err, DppError::PlistTooLarge { size, limit }
+                if size == SMALL_PLIST.len() as u64 && limit == 16),
+            "{err:?}"
+        );
+    }
+
+    /// `None` lifts the limit, so the same plist gets past the size check and
+    /// fails only on its content, which is not a limit error.
+    #[test]
+    fn plist_limit_none_disables_the_check() {
+        let err = open_with_plist_limit(SMALL_PLIST, None).unwrap_err();
+        assert!(!matches!(err, DppError::PlistTooLarge { .. }), "{err:?}");
+    }
+
+    /// Real-sized plists are unaffected by the default limit.
+    #[test]
+    fn plist_under_default_limit_is_not_refused() {
+        let err = open_with_plist_limit(SMALL_PLIST, Some(DEFAULT_MAX_PLIST_BYTES)).unwrap_err();
+        assert!(!matches!(err, DppError::PlistTooLarge { .. }), "{err:?}");
+    }
+
+    /// Deep nesting that is malformed partway through must also fail cleanly.
+    #[test]
+    fn parse_plist_survives_deep_malformed_nesting() {
+        const DEPTH: usize = 500_000;
+        let mut xml = String::with_capacity(DEPTH * 7 + 128);
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">");
+        xml.push_str(&"<array>".repeat(DEPTH));
+        xml.push_str("<integer>oops</integer>");
+
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || parse_plist(xml.as_bytes()).map(|_| ()))
+            .expect("spawn")
+            .join()
+            .expect("parse_plist must not panic or overflow the stack");
+
+        assert!(matches!(result, Err(DppError::InvalidPlist(_))));
+    }
 
     /// A length far beyond the input must fail promptly, not allocate it. If the
     /// bound were missing this would abort attempting a ~16 EiB allocation.

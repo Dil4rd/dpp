@@ -83,6 +83,7 @@ impl DppError {
         match self {
             DppError::LimitExceeded { size, limit, .. }
             | DppError::Dmg(udif::DppError::OutputTooLarge { size, limit })
+            | DppError::Dmg(udif::DppError::PlistTooLarge { size, limit })
             | DppError::Hfs(hfsplus::HfsPlusError::OutputTooLarge { size, limit })
             | DppError::Apfs(apfs::ApfsError::OutputTooLarge { size, limit })
             | DppError::Xar(xara::XarError::OutputTooLarge { size, limit }) => {

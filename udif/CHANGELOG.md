@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `DmgReaderOptions::max_plist_bytes`, default `DEFAULT_MAX_PLIST_BYTES`
+  (8 MiB). A plist over the limit fails `open` with the new
+  `DppError::PlistTooLarge { size, limit }`, before it is read. The parsed tree
+  costs about 30 times the plist's size in memory, so the default caps plist
+  memory near 240 MiB. Real plists are 11 to 65 KiB. `None` disables the limit.
+  Code that builds `DmgReaderOptions` with a struct literal and no
+  `..Default::default()` must add the field.
+
+### Fixed
+
+- A deeply nested plist aborted the process with a stack overflow, which
+  `catch_unwind` cannot catch. The plist is now parsed from events, and the
+  tree is freed without recursion. Plists that used to crash now parse. No
+  new limit is added, so nothing that opened before is rejected.
+
 ## [0.6.0] - 2026-12-18
 
 ### Changed

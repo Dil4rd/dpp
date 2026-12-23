@@ -98,8 +98,10 @@ pub(crate) fn limit_of(e: &(dyn std::error::Error + 'static)) -> Option<(u64, u6
         );
         return e.limit_exceeded().map(|(s, l)| (s, l, payload));
     }
-    let (size, limit) = if let Some(udif::DppError::OutputTooLarge { size, limit }) =
-        e.downcast_ref()
+    let (size, limit) = if let Some(
+        udif::DppError::OutputTooLarge { size, limit }
+        | udif::DppError::PlistTooLarge { size, limit },
+    ) = e.downcast_ref()
     {
         (*size, *limit)
     } else if let Some(hfsplus::HfsPlusError::OutputTooLarge { size, limit }) = e.downcast_ref() {

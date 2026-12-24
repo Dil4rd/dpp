@@ -1390,11 +1390,11 @@ Used by:
 - [apple-aar 0.1.0](https://github.com/Dil4rd/dpp)
 - [apple-lzbitmap 0.1.0](https://github.com/Dil4rd/dpp)
 - [cmpfs 0.1.3](https://github.com/Dil4rd/dpp)
-- [dpp 0.9.0](https://github.com/Dil4rd/dpp)
-- [dpp-python 0.7.0](https://crates.io/crates/dpp-python)
+- [dpp 0.9.1-dev](https://github.com/Dil4rd/dpp)
+- [dpp-python 0.7.1-dev](https://crates.io/crates/dpp-python)
 - [hfsplus 0.6.1](https://github.com/Dil4rd/dpp)
 - [pbzx 0.5.4](https://github.com/Dil4rd/dpp)
-- [udif 0.7.0](https://github.com/Dil4rd/dpp)
+- [udif 0.7.1-dev](https://github.com/Dil4rd/dpp)
 - [xara 0.5.0](https://github.com/Dil4rd/dpp)
 
 ```

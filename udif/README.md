@@ -53,6 +53,7 @@ Read, write, and manipulate Apple DMG files on any platform.
 | Zlib | | | Best compatibility |
 | Bzip2 | | | Better ratio, slower |
 | Raw | | | No compression |
+| ADC | | | Legacy `UDCO` images, read only |
 
 ## Quick Start
 

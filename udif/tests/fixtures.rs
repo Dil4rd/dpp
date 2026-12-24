@@ -205,3 +205,57 @@ fn test_koly_fields_and_master_checksum_on_real_images() {
         assert_eq!(stored, crc32(&cat), "{name}: master checksum");
     }
 }
+
+/// An ADC (`UDCO`) image `hdiutil` made on macOS 26.7.4 from a 2.2 MB file of
+/// random, repeated, zero and patterned runs, with
+/// `hdiutil create -srcfolder <dir> -fs HFS+ -format UDCO`. Every path decodes
+/// it to the bytes `hdiutil convert -format UDTO` wrote: sha256 below.
+///
+/// The `_auto` calls take the parallel paths only with `--features parallel`;
+/// without it they repeat the sequential checks. Run it with the feature so
+/// both paths are covered.
+///
+/// Requires ../tests/udco.dmg fixture.
+/// Run with `cargo test -p udif --features parallel -- --ignored`.
+#[test]
+#[ignore]
+fn test_adc_dmg_udco() {
+    use sha2::{Digest, Sha256};
+    const UDTO_SHA256: &str = "96bdc7e5d1f1cdc65c955971e89f57a0638d0d32ee3a2ea12a1693cf5f5c81bd";
+    let test_dmg = "../tests/udco.dmg";
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+    let mut reader = DmgReader::open(test_dmg).unwrap();
+    let info = reader.compression_info();
+    assert!(info.adc_blocks > 0, "Should have ADC blocks");
+
+    let image = reader.decompress_all().unwrap();
+    assert_eq!(image.len(), 4_590_592);
+    assert_eq!(hex(&Sha256::digest(&image)), UDTO_SHA256);
+
+    // The in-memory and streaming partition paths agree with the whole image.
+    let ids: Vec<(i32, usize, usize)> = reader
+        .partitions()
+        .iter()
+        .map(|p| {
+            let start = (p.block_map.first_sector * 512) as usize;
+            (p.id, start, (p.block_map.sector_count * 512) as usize)
+        })
+        .collect();
+    for (id, start, len) in ids {
+        let expected = &image[start..start + len];
+        assert!(reader.decompress_partition(id).unwrap() == expected, "{id}");
+        let mut compare = Compare { expected, pos: 0 };
+        reader.decompress_partition_to(id, &mut compare).unwrap();
+        assert_eq!(compare.pos, len, "partition {id}");
+        assert!(
+            reader.decompress_partition_auto(id).unwrap() == expected,
+            "{id}"
+        );
+        let mut compare = Compare { expected, pos: 0 };
+        reader
+            .decompress_partition_to_auto(id, &mut compare)
+            .unwrap();
+        assert_eq!(compare.pos, len, "partition {id}");
+    }
+}

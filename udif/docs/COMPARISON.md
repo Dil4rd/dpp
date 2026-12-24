@@ -10,7 +10,7 @@ The [apple-dmg](https://crates.io/crates/apple-dmg) crate from the apple-platfor
 | LZFSE | ✓ | ❌ unimplemented |
 | XZ | ✓ | ❌ unimplemented |
 | Bzip2 | ✓ | ❌ unimplemented |
-| ADC | ❌ | ❌ unimplemented |
+| ADC | ✓ (read) | ❌ unimplemented |
 | Checksum verification | ✓ | ❌ |
 | Documentation | ~80% | 12.2% |
 | Edge case tests | 31 tests | — |
@@ -39,7 +39,7 @@ The [dmgwiz](https://crates.io/crates/dmgwiz) crate is a well-maintained library
 | Bzip2 | ✓ | ✓ |
 | LZFSE | ✓ | ✓ |
 | XZ | ✓ | ❌ |
-| ADC | ❌ | ✓ |
+| ADC | ✓ (read) | ✓ |
 | Encrypted DMGs | ❌ | ✓ |
 
 **Verdict:** If you only need to **read** DMGs and need encrypted DMG support, dmgwiz is a good choice. If you need to **create** DMGs or handle XZ compression, use udif.
@@ -68,7 +68,7 @@ The [dmg](https://crates.io/crates/dmg) crate is a thin wrapper around macOS `hd
 
 | Crate | Read | Write | LZFSE | XZ | Bzip2 | Zlib | ADC | Encrypted | Platform |
 |-------|:----:|:-----:|:-----:|:--:|:-----:|:----:|:---:|:---------:|----------|
-| **udif** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ❌ | ❌ | All |
+| **udif** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (read) | ❌ | All |
 | dmgwiz | ✓ | ❌ | ✓ | ❌ | ✓ | ✓ | ✓ | ✓ | All |
 | apple-dmg | ✓ | ❌ | ❌ | ❌ | ❌ | ✓ | ❌ | ❌ | All |
 | dmg-oxide | ✓ | ✓ | ❌ | ❌ | ❌ | ✓ | ❌ | ❌ | All |

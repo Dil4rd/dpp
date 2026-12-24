@@ -1,6 +1,6 @@
 [package]
 name = "udif"
-version = "0.7.0"
+version = "0.7.1-dev"
 edition = "2024"
 description = "cross-platform Apple disk image (aka DMG, UDIF) library"
 license = "MIT"
@@ -20,6 +20,8 @@ plist = "1"
 crc32fast = "1.4"
 
 [dev-dependencies]
+# `tests/fixtures.rs` compares the UDCO image with hdiutil's output.
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 
 [features]

@@ -9,6 +9,7 @@ use std::path::Path;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::adc::decode_adc_exact;
 use crate::checksum::{extract_crc32, has_checksum, verify_crc32};
 use crate::error::{DppError, Result};
 use crate::format::{BlockRun, BlockType, KolyHeader, MishHeader, PartitionEntry};
@@ -114,13 +115,51 @@ fn run_window(run: &BlockRun, partition_sectors: u64, produced: u64) -> Result<(
     Ok((offset, sector_bytes(run.sector_count)?))
 }
 
-/// Whether a run's stored bytes are compressed and must be decoded.
-#[cfg(feature = "parallel")]
-fn is_decoded(run: &BlockRun) -> bool {
-    matches!(
-        run.block_type,
-        BlockType::Zlib | BlockType::Bzip2 | BlockType::Lzfse | BlockType::Xz
-    )
+// Codec knowledge lives here: `BlockType::is_compressed` says which runs are
+// decoded, and `decode_run` decodes them. Every read path, sequential and
+// parallel, classifies runs with the first and decodes compressed runs with the
+// second, so a new codec touches only these two matches.
+
+impl BlockType {
+    /// Whether a run of this type stores compressed bytes that must be decoded.
+    fn is_compressed(self) -> bool {
+        match self {
+            BlockType::Zlib
+            | BlockType::Bzip2
+            | BlockType::Lzfse
+            | BlockType::Xz
+            | BlockType::Adc => true,
+            BlockType::ZeroFill
+            | BlockType::Raw
+            | BlockType::Ignore
+            | BlockType::Comment
+            | BlockType::End => false,
+        }
+    }
+}
+
+/// Decode one run's stored bytes into `output`, its full uncompressed window.
+///
+/// Compressed runs must fill `output` exactly. Raw and Ignore runs copy what
+/// they store and leave the rest of `output` as it is (only the parallel
+/// in-memory path buffers them; the others read them straight to the output);
+/// ZeroFill, Comment and End store nothing and write nothing.
+fn decode_run(block_type: BlockType, stored: &[u8], output: &mut [u8]) -> Result<()> {
+    match block_type {
+        BlockType::Zlib => {
+            decode_exact(&mut flate2::read::ZlibDecoder::new(stored), output, "zlib")
+        }
+        BlockType::Bzip2 => decode_exact(&mut bzip2::read::BzDecoder::new(stored), output, "bzip2"),
+        BlockType::Lzfse => decode_lzfse_exact(stored, output),
+        BlockType::Xz => decode_exact(&mut lzma_rust2::XzReader::new(stored, false), output, "xz"),
+        BlockType::Adc => decode_adc_exact(stored, output),
+        BlockType::Raw | BlockType::Ignore => {
+            let copy_len = stored.len().min(output.len());
+            output[..copy_len].copy_from_slice(&stored[..copy_len]);
+            Ok(())
+        }
+        BlockType::ZeroFill | BlockType::Comment | BlockType::End => Ok(()),
+    }
 }
 
 /// Whether a run carries stored bytes that must be read from the data fork.
@@ -128,8 +167,7 @@ fn is_decoded(run: &BlockRun) -> bool {
 fn has_stored_data(run: &BlockRun) -> bool {
     match run.block_type {
         BlockType::Raw | BlockType::Ignore => run.compressed_length > 0,
-        BlockType::Zlib | BlockType::Bzip2 | BlockType::Lzfse | BlockType::Xz => true,
-        BlockType::ZeroFill | BlockType::Adc | BlockType::Comment | BlockType::End => false,
+        other => other.is_compressed(),
     }
 }
 
@@ -155,11 +193,10 @@ fn block_buf_len(out_size: u64) -> Result<usize> {
 
 /// Apply the [`MAX_BLOCK_BYTES`] cap to a run that is decoded.
 fn check_block_size(run: &BlockRun, out_size: u64) -> Result<()> {
-    match run.block_type {
-        BlockType::Zlib | BlockType::Bzip2 | BlockType::Lzfse | BlockType::Xz => {
-            block_buf_len(out_size).map(drop)
-        }
-        _ => Ok(()),
+    if run.block_type.is_compressed() {
+        block_buf_len(out_size).map(drop)
+    } else {
+        Ok(())
     }
 }
 
@@ -383,6 +420,20 @@ impl<R: Read + Seek> DmgReader<R> {
         Ok(())
     }
 
+    /// Seek to a run's stored bytes in a partition whose mish `data_offset`
+    /// is given, after checking that they lie inside the data fork.
+    fn seek_to_run(&mut self, data_offset: u64, run: &BlockRun) -> Result<()> {
+        self.reader
+            .seek(SeekFrom::Start(run_source(&self.koly, data_offset, run)?))?;
+        Ok(())
+    }
+
+    /// Read a run's stored bytes into a buffer that grows as they arrive.
+    fn read_stored(&mut self, data_offset: u64, run: &BlockRun) -> Result<Vec<u8>> {
+        self.seek_to_run(data_offset, run)?;
+        Ok(read_exact_bounded(&mut self.reader, run.compressed_length)?)
+    }
+
     /// Verify the data fork checksum.
     ///
     /// The CRC is computed over fixed-size reads, so verifying a large image
@@ -504,11 +555,7 @@ impl<R: Read + Seek> DmgReader<R> {
                 }
                 BlockType::Raw | BlockType::Ignore => {
                     if block_run.compressed_length > 0 {
-                        self.reader.seek(SeekFrom::Start(run_source(
-                            &self.koly,
-                            partition.block_map.data_offset,
-                            block_run,
-                        )?))?;
+                        self.seek_to_run(partition.block_map.data_offset, block_run)?;
                         // Read only compressed_length bytes (actual stored size)
                         // remaining bytes in the sector stay zero-filled
                         let region =
@@ -516,62 +563,13 @@ impl<R: Read + Seek> DmgReader<R> {
                         self.reader.read_exact(&mut output[region])?;
                     }
                 }
-                BlockType::Zlib => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                    let region = out_region(out_offset, out_size, output.len())?;
-                    decode_exact(&mut decoder, &mut output[region], "zlib")?;
-                }
-                BlockType::Bzip2 => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut decoder = bzip2::read::BzDecoder::new(&compressed[..]);
-                    let region = out_region(out_offset, out_size, output.len())?;
-                    decode_exact(&mut decoder, &mut output[region], "bzip2")?;
-                }
-                BlockType::Lzfse => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let region = out_region(out_offset, out_size, output.len())?;
-                    decode_lzfse_exact(&compressed, &mut output[region])?;
-                }
-                BlockType::Xz => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut decoder = lzma_rust2::XzReader::new(&compressed[..], false);
-                    let region = out_region(out_offset, out_size, output.len())?;
-                    decode_exact(&mut decoder, &mut output[region], "xz")?;
-                }
-                BlockType::Adc => {
-                    return Err(DppError::Unsupported("ADC compression".into()));
-                }
                 BlockType::Comment | BlockType::End => {
                     // No data
+                }
+                codec => {
+                    let stored = self.read_stored(partition.block_map.data_offset, block_run)?;
+                    let region = out_region(out_offset, out_size, output.len())?;
+                    decode_run(codec, &stored, &mut output[region])?;
                 }
             }
         }
@@ -632,13 +630,7 @@ impl<R: Read + Seek> DmgReader<R> {
                                     block_run.compressed_length, out_size
                                 ))
                             })?;
-                        self.reader.seek(SeekFrom::Start(run_source(
-                            &self.koly,
-                            partition.block_map.data_offset,
-                            block_run,
-                        )?))?;
-                        let buf =
-                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
+                        let buf = self.read_stored(partition.block_map.data_offset, block_run)?;
                         writer.write_all(&buf)?;
                         bytes_written += block_run.compressed_length;
                         if remaining > 0 {
@@ -650,70 +642,15 @@ impl<R: Read + Seek> DmgReader<R> {
                         bytes_written += out_size;
                     }
                 }
-                BlockType::Zlib => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                    let mut decompressed = vec![0u8; block_buf_len(out_size)?];
-                    decode_exact(&mut decoder, &mut decompressed, "zlib")?;
-                    writer.write_all(&decompressed)?;
-                    bytes_written += out_size;
-                }
-                BlockType::Bzip2 => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut decoder = bzip2::read::BzDecoder::new(&compressed[..]);
-                    let mut decompressed = vec![0u8; block_buf_len(out_size)?];
-                    decode_exact(&mut decoder, &mut decompressed, "bzip2")?;
-                    writer.write_all(&decompressed)?;
-                    bytes_written += out_size;
-                }
-                BlockType::Lzfse => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut block = vec![0u8; block_buf_len(out_size)?];
-                    decode_lzfse_exact(&compressed, &mut block)?;
-                    writer.write_all(&block)?;
-                    bytes_written += out_size;
-                }
-                BlockType::Xz => {
-                    self.reader.seek(SeekFrom::Start(run_source(
-                        &self.koly,
-                        partition.block_map.data_offset,
-                        block_run,
-                    )?))?;
-                    let compressed =
-                        read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                    let mut decoder = lzma_rust2::XzReader::new(&compressed[..], false);
-                    let mut decompressed = vec![0u8; block_buf_len(out_size)?];
-                    decode_exact(&mut decoder, &mut decompressed, "xz")?;
-                    writer.write_all(&decompressed)?;
-                    bytes_written += out_size;
-                }
-                BlockType::Adc => {
-                    return Err(DppError::Unsupported("ADC compression".into()));
-                }
                 BlockType::Comment | BlockType::End => {
                     // No data
+                }
+                codec => {
+                    let stored = self.read_stored(partition.block_map.data_offset, block_run)?;
+                    let mut block = vec![0u8; block_buf_len(out_size)?];
+                    decode_run(codec, &stored, &mut block)?;
+                    writer.write_all(&block)?;
+                    bytes_written += out_size;
                 }
             }
         }
@@ -837,77 +774,19 @@ impl<R: Read + Seek> DmgReader<R> {
                             else {
                                 continue;
                             };
-                            self.reader.seek(SeekFrom::Start(run_source(
-                                &self.koly,
-                                partition.block_map.data_offset,
-                                block_run,
-                            )?))?;
+                            self.seek_to_run(partition.block_map.data_offset, block_run)?;
                             self.reader.read_exact(&mut output[region])?;
                         }
                     }
-                    BlockType::Zlib => {
-                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
-                            continue;
-                        };
-                        self.reader.seek(SeekFrom::Start(run_source(
-                            &self.koly,
-                            partition.block_map.data_offset,
-                            block_run,
-                        )?))?;
-                        let compressed =
-                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                        let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                        decode_exact(&mut decoder, &mut output[region], "zlib")?;
-                    }
-                    BlockType::Bzip2 => {
-                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
-                            continue;
-                        };
-                        self.reader.seek(SeekFrom::Start(run_source(
-                            &self.koly,
-                            partition.block_map.data_offset,
-                            block_run,
-                        )?))?;
-                        let compressed =
-                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                        let mut decoder = bzip2::read::BzDecoder::new(&compressed[..]);
-                        decode_exact(&mut decoder, &mut output[region], "bzip2")?;
-                    }
-                    BlockType::Lzfse => {
-                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
-                            continue;
-                        };
-                        self.reader.seek(SeekFrom::Start(run_source(
-                            &self.koly,
-                            partition.block_map.data_offset,
-                            block_run,
-                        )?))?;
-                        let compressed =
-                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                        decode_lzfse_exact(&compressed, &mut output[region])?;
-                    }
-                    BlockType::Xz => {
-                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
-                            continue;
-                        };
-                        self.reader.seek(SeekFrom::Start(run_source(
-                            &self.koly,
-                            partition.block_map.data_offset,
-                            block_run,
-                        )?))?;
-                        let compressed =
-                            read_exact_bounded(&mut self.reader, block_run.compressed_length)?;
-
-                        let mut decoder = lzma_rust2::XzReader::new(&compressed[..], false);
-                        decode_exact(&mut decoder, &mut output[region], "xz")?;
-                    }
-                    BlockType::Adc => {
-                        return Err(DppError::Unsupported("ADC compression".into()));
-                    }
                     BlockType::Comment | BlockType::End => {}
+                    codec => {
+                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
+                            continue;
+                        };
+                        let stored =
+                            self.read_stored(partition.block_map.data_offset, block_run)?;
+                        decode_run(codec, &stored, &mut output[region])?;
+                    }
                 }
             }
         }
@@ -1026,37 +905,7 @@ const PARALLEL_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 fn decode_batch(batch: Vec<(ReadBlock, &mut [u8])>) -> Result<()> {
     batch
         .into_par_iter()
-        .try_for_each(|(block, slice)| decompress_block(&block, slice))
-}
-
-/// Decompress a single block into the provided output slice.
-#[cfg(feature = "parallel")]
-fn decompress_block(block: &ReadBlock, output: &mut [u8]) -> Result<()> {
-    match block.block_type {
-        BlockType::Raw | BlockType::Ignore => {
-            let copy_len = block.data.len().min(output.len());
-            output[..copy_len].copy_from_slice(&block.data[..copy_len]);
-        }
-        BlockType::Zlib => {
-            let mut decoder = flate2::read::ZlibDecoder::new(&block.data[..]);
-            decode_exact(&mut decoder, output, "zlib")?;
-        }
-        BlockType::Bzip2 => {
-            let mut decoder = bzip2::read::BzDecoder::new(&block.data[..]);
-            decode_exact(&mut decoder, output, "bzip2")?;
-        }
-        BlockType::Lzfse => {
-            decode_lzfse_exact(&block.data, output)?;
-        }
-        BlockType::Xz => {
-            let mut decoder = lzma_rust2::XzReader::new(&block.data[..], false);
-            decode_exact(&mut decoder, output, "xz")?;
-        }
-        _ => {
-            // ZeroFill, Comment, End — should not appear in ReadBlock list
-        }
-    }
-    Ok(())
+        .try_for_each(|(block, slice)| decode_run(block.block_type, &block.data, slice))
 }
 
 #[cfg(feature = "parallel")]
@@ -1086,10 +935,8 @@ impl<R: Read + Seek> DmgReader<R> {
         let mut produced = 0u64;
         let mut stored = 0u64;
         for block_run in &partition.block_map.block_runs {
-            match block_run.block_type {
-                BlockType::Comment | BlockType::End => continue,
-                BlockType::Adc => return Err(DppError::Unsupported("ADC compression".into())),
-                _ => {}
+            if matches!(block_run.block_type, BlockType::Comment | BlockType::End) {
+                continue;
             }
             let (out_offset, out_size) = run_window(block_run, partition_sectors, produced)?;
             check_block_size(block_run, out_size)?;
@@ -1098,7 +945,7 @@ impl<R: Read + Seek> DmgReader<R> {
             if !has_stored_data(block_run) {
                 continue;
             }
-            if !is_decoded(block_run) && block_run.compressed_length > out_size {
+            if !block_run.block_type.is_compressed() && block_run.compressed_length > out_size {
                 return Err(DppError::InvalidBlockMap(format!(
                     "block run stores {} bytes but declares only {out_size}",
                     block_run.compressed_length
@@ -1239,7 +1086,7 @@ impl<R: Read + Seek> DmgReader<R> {
                     let Some(&(run, offset, size)) = runs.peek() else {
                         break;
                     };
-                    if !is_decoded(run) {
+                    if !run.block_type.is_compressed() {
                         break;
                     }
                     runs.next();
@@ -1275,11 +1122,7 @@ impl<R: Read + Seek> DmgReader<R> {
                 break;
             };
             write_zeros(writer, offset - written)?;
-            self.reader.seek(SeekFrom::Start(run_source(
-                &self.koly,
-                partition.block_map.data_offset,
-                run,
-            )?))?;
+            self.seek_to_run(partition.block_map.data_offset, run)?;
             let len = run.compressed_length;
             let copied = std::io::copy(&mut (&mut self.reader).take(len), writer)?;
             if copied != len {
@@ -1317,7 +1160,7 @@ fn decode_pending(batch: Vec<PendingBlock>) -> Result<Vec<(u64, Vec<u8>)>> {
         .into_par_iter()
         .map(|pending| {
             let mut buf = vec![0u8; pending.size];
-            decompress_block(&pending.block, &mut buf)?;
+            decode_run(pending.block.block_type, &pending.block.data, &mut buf)?;
             Ok((pending.offset, buf))
         })
         .collect()
@@ -2015,17 +1858,176 @@ mod tests {
     #[test]
     fn oversize_block_is_rejected_in_every_path() {
         let sectors = MAX_BLOCK_BYTES / SECTOR_SIZE + 1;
-        let compressed = zlib_compress(b"x");
-        let len = compressed.len() as u64;
-        let mut dmg = reader_with(
-            sectors,
-            vec![run(BlockType::Zlib, 0, sectors, 0, len)],
-            compressed,
-        );
-        assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
-        assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+        for (block_type, compressed) in [
+            (BlockType::Zlib, zlib_compress(b"x")),
+            (BlockType::Adc, adc_compress(b"x")),
+        ] {
+            let len = compressed.len() as u64;
+            let mut dmg = reader_with(
+                sectors,
+                vec![run(block_type, 0, sectors, 0, len)],
+                compressed,
+            );
+            assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
+            assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+            assert_bad_block_map(dmg.decompress_all().unwrap_err());
+            #[cfg(feature = "parallel")]
+            {
+                assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+                assert_bad_block_map(
+                    dmg.decompress_partition_to_parallel(0, &mut Vec::new())
+                        .unwrap_err(),
+                );
+            }
+        }
+    }
+
+    /// A hand-built ADC stream of `byte` repeated 512 times: one literal, then
+    /// long matches at distance 1 (seven of 67 bytes and one of 42).
+    fn adc_repeat_512(byte: u8) -> Vec<u8> {
+        let mut stream = vec![0x80, byte];
+        for _ in 0..7 {
+            stream.extend([0x7f, 0x00, 0x00]);
+        }
+        stream.extend([0x40 | (42 - 4), 0x00, 0x00]);
+        stream
+    }
+
+    /// An ADC stream holding `data` as literals of up to 128 bytes.
+    fn adc_compress(data: &[u8]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for chunk in data.chunks(128) {
+            stream.push(0x80 | (chunk.len() - 1) as u8);
+            stream.extend_from_slice(chunk);
+        }
+        stream
+    }
+
+    fn bzip2_compress(data: &[u8]) -> Vec<u8> {
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn xz_compress(data: &[u8]) -> Vec<u8> {
+        use lzma_rust2::{XzOptions, XzWriter};
+        let mut encoder = XzWriter::new(Vec::new(), XzOptions::with_preset(1)).unwrap();
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    const CODECS: [BlockType; 5] = [
+        BlockType::Zlib,
+        BlockType::Bzip2,
+        BlockType::Lzfse,
+        BlockType::Xz,
+        BlockType::Adc,
+    ];
+
+    fn compress(codec: BlockType, data: &[u8]) -> Vec<u8> {
+        match codec {
+            BlockType::Zlib => zlib_compress(data),
+            BlockType::Bzip2 => bzip2_compress(data),
+            BlockType::Lzfse => lzfse_compress(data),
+            BlockType::Xz => xz_compress(data),
+            BlockType::Adc => adc_compress(data),
+            other => panic!("{other:?} is not a codec"),
+        }
+    }
+
+    /// Every codec decodes through `decode_run`, so a missing arm fails here.
+    #[test]
+    fn decode_run_decodes_every_codec() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        for codec in CODECS {
+            let stored = compress(codec, &data);
+            let mut out = vec![0u8; data.len()];
+            decode_run(codec, &stored, &mut out).unwrap_or_else(|e| panic!("{codec:?}: {e:?}"));
+            assert!(out == data, "{codec:?} decoded the wrong bytes");
+        }
+    }
+
+    /// Malformed streams, and streams shorter than the block, are errors for
+    /// every codec.
+    #[test]
+    fn decode_run_rejects_malformed_and_short_streams() {
+        for codec in CODECS {
+            let mut out = vec![0u8; 512];
+            assert!(
+                decode_run(codec, &[0u8; 16], &mut out).is_err(),
+                "{codec:?} accepted a malformed stream"
+            );
+            let short = compress(codec, &[0xCD; 256]);
+            assert!(
+                decode_run(codec, &short, &mut out).is_err(),
+                "{codec:?} accepted a stream shorter than its block"
+            );
+        }
+    }
+
+    /// `is_compressed` and `decode_run` agree: exactly the compressed types
+    /// fail to fill a block from no stored bytes.
+    #[test]
+    fn is_compressed_matches_decode_run() {
+        let all = [
+            BlockType::ZeroFill,
+            BlockType::Raw,
+            BlockType::Ignore,
+            BlockType::Adc,
+            BlockType::Zlib,
+            BlockType::Bzip2,
+            BlockType::Lzfse,
+            BlockType::Xz,
+            BlockType::Comment,
+            BlockType::End,
+        ];
+        for block_type in all {
+            assert_eq!(
+                block_type.is_compressed(),
+                decode_run(block_type, &[], &mut [0u8; 1]).is_err(),
+                "{block_type:?}"
+            );
+            assert_eq!(block_type.is_compressed(), CODECS.contains(&block_type));
+        }
+    }
+
+    /// An ADC partition (ADC run, ZeroFill run, two-sector ADC run, trailing
+    /// gap) decodes the same in every path.
+    #[test]
+    fn adc_partition_decodes_in_every_path() {
+        let first = adc_repeat_512(0xAB);
+        let patterned: Vec<u8> = (0..1024u32).map(|i| (i * 13 % 256) as u8).collect();
+        let second = adc_compress(&patterned);
+        let first_len = first.len() as u64;
+        let second_len = second.len() as u64;
+        let mut data = first;
+        data.extend_from_slice(&second);
+        let runs = vec![
+            run(BlockType::Adc, 0, 1, 0, first_len),
+            run(BlockType::ZeroFill, 1, 1, 0, 0),
+            run(BlockType::Adc, 2, 2, first_len, second_len),
+        ];
+        let mut want = vec![0xAB; 512];
+        want.extend_from_slice(&[0; 512]);
+        want.extend_from_slice(&patterned);
+        want.extend_from_slice(&[0; 512]);
+
+        let mut dmg = reader_with(5, runs, data);
+        assert!(dmg.decompress_partition(0).unwrap() == want);
+        let mut out = Vec::new();
+        assert_eq!(dmg.decompress_partition_to(0, &mut out).unwrap(), 5 * 512);
+        assert!(out == want);
+        assert!(dmg.decompress_all().unwrap() == want);
         #[cfg(feature = "parallel")]
-        assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+        {
+            assert!(dmg.decompress_partition_parallel(0).unwrap() == want);
+            let mut out = Vec::new();
+            assert_eq!(
+                dmg.decompress_partition_to_parallel(0, &mut out).unwrap(),
+                5 * 512
+            );
+            assert!(out == want);
+        }
     }
 
     /// The parallel path rejects overlapping runs instead of laying the second

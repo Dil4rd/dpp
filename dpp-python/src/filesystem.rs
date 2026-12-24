@@ -236,7 +236,7 @@ impl PyApfsVolume {
         Ok(entries
             .iter()
             .map(|e| PyDirEntry {
-                name: e.name.clone(),
+                name: dpp::FsDirEntry::from(e).name,
                 kind: format!("{:?}", e.kind).to_lowercase(),
                 size: e.size,
             })

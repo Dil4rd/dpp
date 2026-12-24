@@ -722,7 +722,9 @@ impl From<&hfsplus::DirEntry> for FsDirEntry {
 impl From<&apfs::DirEntry> for FsDirEntry {
     fn from(e: &apfs::DirEntry) -> Self {
         FsDirEntry {
-            name: e.name.clone(),
+            // Not `e.name`: this layer's names are used as path components,
+            // which its escaped display form is not.
+            name: String::from_utf8_lossy(&e.name_bytes).into_owned(),
             kind: e.kind.into(),
             size: e.size,
         }
@@ -748,7 +750,7 @@ impl From<&hfsplus::WalkEntry> for FsWalkEntry {
 impl From<&apfs::WalkEntry> for FsWalkEntry {
     fn from(e: &apfs::WalkEntry) -> Self {
         FsWalkEntry {
-            path: e.path.clone(),
+            path: String::from_utf8_lossy(&e.path_bytes).into_owned(),
             entry: FsDirEntry::from(&e.entry),
         }
     }

@@ -352,6 +352,29 @@ fn drec_name_bytes(key_bytes: &[u8]) -> Result<&[u8]> {
     Ok(&name_bytes[..nul_pos])
 }
 
+/// A name's display form, distinct for distinct names: valid UTF-8 is kept,
+/// except that `\` becomes `\\` and `/` becomes `\x2f`, and each byte of
+/// invalid UTF-8 becomes `\xNN`.
+fn display_name(name: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(name.len());
+    for chunk in name.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '/' => out.push_str("\\x2f"),
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
+}
+
 /// Where a volume's catalog lives and how its nodes are authenticated.
 ///
 /// The public functions below take the root, object map and block size
@@ -523,7 +546,7 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
             Ok(n) => n,
             Err(_) => continue,
         };
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let name = display_name(name_bytes);
 
         let drec = match DrecVal::parse(val) {
             Ok(d) => d,

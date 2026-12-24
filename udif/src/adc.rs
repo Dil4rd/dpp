@@ -20,10 +20,10 @@ fn adc_err(msg: String) -> DppError {
 
 /// Decode an ADC stream into `out`, which must be filled exactly.
 ///
-/// Every length is checked against the space left in `out`, every match
-/// against the bytes already produced, and the stream must end exactly when
-/// `out` is full. Nothing is allocated, so hostile input costs at most one
-/// pass over `out`.
+/// Every length is checked against the space left in `out`, and every match
+/// against the bytes already produced. Decoding stops when `out` is full, and
+/// any input after that is ignored. Nothing is allocated, so hostile input
+/// costs at most one pass over `out`.
 pub(crate) fn decode_adc_exact(input: &[u8], out: &mut [u8]) -> Result<()> {
     let mut ip = 0usize;
     let mut op = 0usize;
@@ -96,13 +96,9 @@ pub(crate) fn decode_adc_exact(input: &[u8], out: &mut [u8]) -> Result<()> {
         ip += opcode_len;
         op += len;
     }
-    if ip != input.len() {
-        return Err(adc_err(format!(
-            "{} input bytes left after the {}-byte block was full",
-            input.len() - ip,
-            out.len()
-        )));
-    }
+    // Input left after the block is full is ignored, as dmg2img does. The
+    // format has no end marker, so the output size is the only end signal,
+    // and leftover bytes cannot change the output.
     Ok(())
 }
 
@@ -216,8 +212,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_trailing_input() {
-        assert_adc_error(&[0x80, 1, 0x80, 2], 1);
+    fn ignores_trailing_input() {
+        assert_eq!(decode(&[0x80, 1, 0x80, 2], 1).unwrap(), [1]);
     }
 
     #[test]

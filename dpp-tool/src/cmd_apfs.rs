@@ -118,15 +118,18 @@ fn tree(
     header(&format!("Tree: {dmg_str}:{base_path}"));
     outln!();
 
-    print_tree(&mut apfs, base_path, "", 0, max_depth)?;
+    let entries = apfs.list_directory(base_path)?;
+    print_tree(&mut apfs, entries, "", 0, max_depth)?;
     outln!();
 
     Ok(())
 }
 
+/// Print `entries`, then each subdirectory's, which are listed by OID: a name
+/// is for display, and need not resolve back to its entry as a path.
 fn print_tree(
     apfs: &mut dpp::ApfsHandle,
-    path: &str,
+    mut entries: Vec<apfs::DirEntry>,
     prefix: &str,
     depth: usize,
     max_depth: usize,
@@ -138,7 +141,6 @@ fn print_tree(
         return Ok(());
     }
 
-    let mut entries = apfs.list_directory(path)?;
     entries.sort_by(|a, b| {
         let a_dir = a.kind == apfs::EntryKind::Directory;
         let b_dir = b.kind == apfs::EntryKind::Directory;
@@ -167,12 +169,8 @@ fn print_tree(
         );
 
         if entry.kind == apfs::EntryKind::Directory && !entry.name.starts_with('.') {
-            let child_path = if path == "/" {
-                format!("/{}", entry.name)
-            } else {
-                format!("{}/{}", path, entry.name)
-            };
-            print_tree(apfs, &child_path, &child_prefix, depth + 1, max_depth)?;
+            let children = apfs.list_directory_by_oid(entry.oid)?;
+            print_tree(apfs, children, &child_prefix, depth + 1, max_depth)?;
         }
     }
 

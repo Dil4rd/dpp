@@ -575,6 +575,22 @@ impl ApfsHandle {
         Ok(dispatch_apfs!(self, read_file_to, path, writer)?)
     }
 
+    /// List the directory with OID `oid`; see
+    /// [`apfs::ApfsVolume::list_directory_by_oid`].
+    pub fn list_directory_by_oid(&mut self, oid: u64) -> Result<Vec<apfs::DirEntry>> {
+        Ok(dispatch_apfs!(self, list_directory_by_oid, oid)?)
+    }
+
+    /// Stream the file with OID `oid` to a writer; see
+    /// [`apfs::ApfsVolume::read_file_to_by_oid`].
+    pub fn read_file_to_by_oid<W: std::io::Write>(
+        &mut self,
+        oid: u64,
+        writer: &mut W,
+    ) -> Result<u64> {
+        Ok(dispatch_apfs!(self, read_file_to_by_oid, oid, writer)?)
+    }
+
     /// Get file metadata
     pub fn stat(&mut self, path: &str) -> Result<apfs::FileStat> {
         Ok(dispatch_apfs!(self, stat, path)?)
@@ -1160,17 +1176,24 @@ impl FilesystemHandle {
             b.trim_end_matches('/').to_string()
         };
 
-        // (path, kind, size, HFS+ CNID). HFS+ files are read by CNID rather
-        // than by re-resolving the path, so the bytes always belong to the
-        // entry the walk reported. The size is the one `stat` reports, which
+        // (path, kind, size, id). Files are read by CNID (HFS+) or OID (APFS)
+        // rather than by re-resolving the path, so the bytes always belong to
+        // the entry the walk reported. An APFS name need not be UTF-8, and
+        // its display form is not a lookup key, so the path here is the
+        // stored bytes, decoded as the host path needs them. The size is the one `stat` reports, which
         // each extracted file is checked against.
-        let entries: Vec<(String, FsEntryKind, u64, Option<u32>)> = match self {
+        let entries: Vec<(String, FsEntryKind, u64, Option<u64>)> = match self {
             FilesystemHandle::Hfs(h) => h
                 .walk()?
                 .into_iter()
                 .map(|e| {
                     let size = e.entry.size;
-                    (e.path, e.entry.kind.into(), size, Some(e.entry.cnid))
+                    (
+                        e.path,
+                        e.entry.kind.into(),
+                        size,
+                        Some(u64::from(e.entry.cnid)),
+                    )
                 })
                 .collect(),
             FilesystemHandle::Apfs(h) => h
@@ -1178,7 +1201,8 @@ impl FilesystemHandle {
                 .into_iter()
                 .map(|e| {
                     let size = e.entry.size;
-                    (e.path, e.entry.kind.into(), size, None)
+                    let path = String::from_utf8_lossy(&e.path_bytes).into_owned();
+                    (path, e.entry.kind.into(), size, Some(e.entry.oid))
                 })
                 .collect(),
         };
@@ -1207,7 +1231,7 @@ impl FilesystemHandle {
         let host = crate::host_path::HostOs::current();
         let mut created = CreatedSet::default();
 
-        for (path, kind, size, cnid) in &matching {
+        for (path, kind, size, id) in &matching {
             let rel = path.strip_prefix('/').unwrap_or(path);
             if rel.is_empty() {
                 continue;
@@ -1236,9 +1260,13 @@ impl FilesystemHandle {
                 }
                 FsEntryKind::File => {
                     let mut file = create_extracted_file(&dest_path, path, options, &mut created)?;
-                    let read = match (&mut *self, cnid) {
+                    let read = match (&mut *self, id) {
                         (FilesystemHandle::Hfs(h), Some(cnid)) => {
-                            h.read_file_to_by_id(*cnid, &mut file)
+                            // The id came from a `u32` CNID above.
+                            h.read_file_to_by_id(*cnid as u32, &mut file)
+                        }
+                        (FilesystemHandle::Apfs(h), Some(oid)) => {
+                            h.read_file_to_by_oid(*oid, &mut file)
                         }
                         _ => self.read_file_to(path, &mut file),
                     };

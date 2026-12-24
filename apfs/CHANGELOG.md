@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `DirEntry::name_bytes` and `WalkEntry::path_bytes`: the stored bytes, which
+  need not be UTF-8. `name` and `path` replace invalid bytes for display, so
+  two different names can look alike; the bytes are the identity.
+- `ApfsVolume::read_file_to_by_oid` and `list_directory_by_oid`, which take an
+  OID from a listing and involve no name.
+
+### Changed
+
+- **Breaking:** the new `DirEntry` and `WalkEntry` fields break struct
+  literals.
+
 ### Fixed
 
 - Path lookup (`exists`, `read_file` and the other path methods) compares the

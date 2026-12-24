@@ -14,7 +14,7 @@ path = "src/main.rs"
 dpp = { version = "0.9.1-dev", path = "../dpp" }
 udif = { version = "0.7.1-dev", path = "../udif" }
 hfsplus = { version = "0.6.1", path = "../hfsplus" }
-apfs = { version = "0.5.3-dev", path = "../apfs" }
+apfs = { version = "0.6.0-dev", path = "../apfs" }
 xara = { version = "0.5.0", path = "../xara" }
 pbzx = { version = "0.5.4", path = "../pbzx" }
 clap = { version = "4", features = ["derive"] }

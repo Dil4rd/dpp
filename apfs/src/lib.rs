@@ -45,7 +45,11 @@ pub enum EntryKind {
 /// A directory entry returned by list_directory
 #[derive(Debug, Clone)]
 pub struct DirEntry {
+    /// The name for display. Invalid UTF-8 is replaced, so two different names
+    /// can look alike; `name_bytes` is the identity.
     pub name: String,
+    /// The name as stored, without its terminating NUL. Not necessarily UTF-8.
+    pub name_bytes: Vec<u8>,
     pub oid: u64,
     pub kind: EntryKind,
     pub size: u64,
@@ -87,7 +91,10 @@ pub struct XattrEntry {
 /// Entry from walk() — includes full path
 #[derive(Debug, Clone)]
 pub struct WalkEntry {
+    /// The path for display, built from [`DirEntry::name`].
     pub path: String,
+    /// The path as stored: each [`DirEntry::name_bytes`] joined with `/`.
+    pub path_bytes: Vec<u8>,
     pub entry: DirEntry,
 }
 
@@ -442,13 +449,14 @@ where
 {
     let mut entries = Vec::new();
     let mut visited = HashSet::from([root]);
-    walk_level(root, "", 0, &mut list, &mut visited, &mut entries)?;
+    walk_level(root, "", &[], 0, &mut list, &mut visited, &mut entries)?;
     Ok(entries)
 }
 
 fn walk_level<F>(
     parent_oid: u64,
     parent_path: &str,
+    parent_bytes: &[u8],
     depth: usize,
     list: &mut F,
     visited: &mut HashSet<u64>,
@@ -469,6 +477,10 @@ where
             format!("{}/{}", parent_path, entry.name)
         };
 
+        let mut full_bytes = parent_bytes.to_vec();
+        full_bytes.push(b'/');
+        full_bytes.extend_from_slice(&entry.name_bytes);
+
         let is_dir = entry.kind == EntryKind::Directory;
         let oid = entry.oid;
         if is_dir && !visited.insert(oid) {
@@ -479,11 +491,20 @@ where
 
         entries.push(WalkEntry {
             path: full_path.clone(),
+            path_bytes: full_bytes.clone(),
             entry,
         });
 
         if is_dir {
-            walk_level(oid, &full_path, depth + 1, list, visited, entries)?;
+            walk_level(
+                oid,
+                &full_path,
+                &full_bytes,
+                depth + 1,
+                list,
+                visited,
+                entries,
+            )?;
         }
     }
     Ok(())
@@ -751,6 +772,13 @@ impl<R: Read + Seek> ApfsVolume<R> {
         self.list_resolved(parent)
     }
 
+    /// [`Self::list_directory`] for the directory with OID `oid`, as
+    /// [`DirEntry::oid`] reports it. No path is involved, so this lists any
+    /// directory, whatever its name.
+    pub fn list_directory_by_oid(&mut self, oid: u64) -> Result<Vec<DirEntry>> {
+        self.list_resolved(oid)
+    }
+
     /// The entries of directory `parent`, sizes resolved as `stat` reports
     /// them; see [`Self::resolve_entry_sizes`].
     fn list_resolved(&mut self, parent: u64) -> Result<Vec<DirEntry>> {
@@ -1016,6 +1044,19 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             catalog_tree!(self),
             path,
+            inode_xattr,
+        )?;
+        self.read_inode(oid, &inode, xattr, writer, None, false)
+    }
+
+    /// [`Self::read_file_to`] for the file with OID `oid`, as [`DirEntry::oid`]
+    /// reports it. No path is involved, so this reads any listed file,
+    /// whatever its name.
+    pub fn read_file_to_by_oid<W: Write>(&mut self, oid: u64, writer: &mut W) -> Result<u64> {
+        let (oid, inode, xattr) = catalog::resolve_oid_with_xattr_in(
+            &mut self.reader,
+            catalog_tree!(self),
+            oid,
             inode_xattr,
         )?;
         self.read_inode(oid, &inode, xattr, writer, None, false)

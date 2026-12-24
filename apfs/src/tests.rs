@@ -65,6 +65,7 @@ fn xattr_stream_within_its_extents_and_limit_is_read() {
 fn dir(name: &str, oid: u64) -> DirEntry {
     DirEntry {
         name: name.to_string(),
+        name_bytes: name.as_bytes().to_vec(),
         oid,
         kind: EntryKind::Directory,
         size: 0,
@@ -93,6 +94,16 @@ fn walk_lists_a_tree_depth_first() {
     ]);
     let paths: Vec<String> = walk_map(map).unwrap().into_iter().map(|e| e.path).collect();
     assert_eq!(paths, ["/a", "/a/c", "/b"]);
+}
+
+#[test]
+fn walk_carries_the_stored_bytes_of_every_path() {
+    let mut bad = file("x\u{FFFD}", 12);
+    bad.name_bytes = b"x\xff".to_vec();
+    let map = HashMap::from([(2, vec![dir("a", 10)]), (10, vec![bad])]);
+    let walked = walk_map(map).unwrap();
+    assert_eq!(walked[1].path, "/a/x\u{FFFD}");
+    assert_eq!(walked[1].path_bytes, b"/a/x\xff");
 }
 
 /// A directory record naming the root as its child used to recurse until the

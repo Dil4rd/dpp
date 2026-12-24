@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Internal pins follow the workspace crate bumps; `udif` 0.7.1 reads ADC
   (`UDCO`) images
+- `apfs tree` lists subdirectories by OID, not by a path built from names
 
 ## [0.9.0] - 2026-12-23
 

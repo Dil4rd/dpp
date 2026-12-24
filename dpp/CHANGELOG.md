@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Internal `udif` pin follows its 0.7.1 bump, which reads ADC (`UDCO`) images
+- APFS extraction reads each file by OID and builds its host path from the
+  stored name bytes, so it no longer resolves a display path per file.
+- `ApfsHandle::read_file_to_by_oid` and `list_directory_by_oid`
 
 ## [0.9.0] - 2026-12-23
 

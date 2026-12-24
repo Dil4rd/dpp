@@ -318,7 +318,7 @@ fn decode_catalog_key(key_bytes: &[u8]) -> Result<(u64, u8)> {
 /// After the 8-byte obj_id_and_type there is a 4-byte name_len_and_hash (for
 /// hashed keys) followed by the name. The name is meant to be UTF-8, but the
 /// volume does not enforce that, so these are the stored bytes, unchanged.
-/// Lookup compares them; [`decode_drec_name`] renders them for display.
+/// Lookup compares them; listings carry them as `DirEntry::name_bytes`.
 fn drec_name_bytes(key_bytes: &[u8]) -> Result<&[u8]> {
     if key_bytes.len() < 12 {
         return Err(ApfsError::InvalidBTree(
@@ -350,11 +350,6 @@ fn drec_name_bytes(key_bytes: &[u8]) -> Result<&[u8]> {
         .position(|&b| b == 0)
         .unwrap_or(name_bytes.len());
     Ok(&name_bytes[..nul_pos])
-}
-
-/// The display form of a directory record's name.
-fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
-    Ok(String::from_utf8_lossy(drec_name_bytes(key_bytes)?).to_string())
 }
 
 /// Where a volume's catalog lives and how its nodes are authenticated.
@@ -524,10 +519,11 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
 
     let mut dir_entries = Vec::new();
     for (key, val) in &entries {
-        let name = match decode_drec_name(key) {
+        let name_bytes = match drec_name_bytes(key) {
             Ok(n) => n,
             Err(_) => continue,
         };
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
 
         let drec = match DrecVal::parse(val) {
             Ok(d) => d,
@@ -564,6 +560,7 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
         dir_entries.push((
             DirEntry {
                 name,
+                name_bytes: name_bytes.to_vec(),
                 oid: drec.file_id,
                 kind,
                 size,
@@ -962,15 +959,37 @@ pub(crate) fn resolve_path_with_xattr_in<R: Read + Seek>(
     name_for: impl Fn(&InodeVal) -> Option<&'static str>,
 ) -> Result<(u64, InodeVal, Option<XattrValue>)> {
     let oid = resolve_oid_in(reader, tree, path)?;
-    if let Ok((inode, xattr)) = lookup_inode_and_xattr_in(reader, tree, oid, &name_for) {
-        return Ok((oid, inode, xattr));
+    let (inode, xattr) = lookup_inode_and_xattr_or_separate_in(reader, tree, oid, name_for)?;
+    Ok((oid, inode, xattr))
+}
+
+/// [`resolve_path_with_xattr_in`] for an OID already in hand, such as a listed
+/// entry's, so no name is involved.
+pub(crate) fn resolve_oid_with_xattr_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    oid: u64,
+    name_for: impl Fn(&InodeVal) -> Option<&'static str>,
+) -> Result<(u64, InodeVal, Option<XattrValue>)> {
+    let (inode, xattr) = lookup_inode_and_xattr_or_separate_in(reader, tree, oid, name_for)?;
+    Ok((oid, inode, xattr))
+}
+
+fn lookup_inode_and_xattr_or_separate_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    oid: u64,
+    name_for: impl Fn(&InodeVal) -> Option<&'static str>,
+) -> Result<(InodeVal, Option<XattrValue>)> {
+    if let Ok(found) = lookup_inode_and_xattr_in(reader, tree, oid, &name_for) {
+        return Ok(found);
     }
     let inode = lookup_inode_in(reader, tree, oid)?;
     let xattr = match name_for(&inode) {
         Some(name) => lookup_xattr_value_in(reader, tree, oid, name)?,
         None => None,
     };
-    Ok((oid, inode, xattr))
+    Ok((inode, xattr))
 }
 
 /// The OID `path` names, following its directory records from the root.

@@ -211,8 +211,12 @@ fn test_koly_fields_and_master_checksum_on_real_images() {
 /// `hdiutil create -srcfolder <dir> -fs HFS+ -format UDCO`. Every path decodes
 /// it to the bytes `hdiutil convert -format UDTO` wrote: sha256 below.
 ///
+/// The `_auto` calls take the parallel paths only with `--features parallel`;
+/// without it they repeat the sequential checks. Run it with the feature so
+/// both paths are covered.
+///
 /// Requires ../tests/udco.dmg fixture.
-/// Run with `cargo test -- --ignored`.
+/// Run with `cargo test -p udif --features parallel -- --ignored`.
 #[test]
 #[ignore]
 fn test_adc_dmg_udco() {

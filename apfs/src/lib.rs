@@ -45,8 +45,10 @@ pub enum EntryKind {
 /// A directory entry returned by list_directory
 #[derive(Debug, Clone)]
 pub struct DirEntry {
-    /// The name for display. Invalid UTF-8 is replaced, so two different names
-    /// can look alike; `name_bytes` is the identity.
+    /// The name for display, distinct for distinct names: each byte of invalid
+    /// UTF-8 shows as `\xNN`, `\` as `\\` and `/` as `\x2f`. A name with none
+    /// of these is unchanged. It is not a lookup key for the rest; use
+    /// `name_bytes` or `oid`.
     pub name: String,
     /// The name as stored, without its terminating NUL. Not necessarily UTF-8.
     pub name_bytes: Vec<u8>,

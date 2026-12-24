@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **Breaking:** the new `DirEntry` and `WalkEntry` fields break struct
   literals.
+- **Breaking:** `DirEntry::name`, and so `WalkEntry::path`, shows each byte of
+  invalid UTF-8 as `\xNN`, `\` as `\\` and `/` as `\x2f`, instead of
+  replacing invalid bytes with `U+FFFD`. Names with none of these are
+  unchanged. For the others the display form no longer resolves as a path:
+  use the bytes or the OID.
 
 ### Fixed
 

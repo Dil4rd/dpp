@@ -12,7 +12,7 @@ categories = ["compression", "encoding", "parsing"]
 udif = { version = "0.7.1-dev", path = "../udif" }
 pbzx = { version = "0.5.4", path = "../pbzx" }
 hfsplus = { version = "0.6.1", path = "../hfsplus" }
-apfs = { version = "0.5.2", path = "../apfs" }
+apfs = { version = "0.5.3-dev", path = "../apfs" }
 xara = { version = "0.5.0", path = "../xara" }
 apple-aar = { version = "0.1.0", path = "../apple-aar" }
 flate2 = "1.0"

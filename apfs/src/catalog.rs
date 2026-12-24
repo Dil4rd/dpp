@@ -312,10 +312,14 @@ fn decode_catalog_key(key_bytes: &[u8]) -> Result<(u64, u8)> {
     Ok((obj_id, j_type))
 }
 
-/// Extract the name from a directory record key (j_drec_hashed_key_t or j_drec_key_t).
-/// After the 8-byte obj_id_and_type, there's a 4-byte name_len_and_hash (for hashed keys)
-/// followed by the UTF-8 name.
-fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
+/// The name bytes of a directory record key (j_drec_hashed_key_t or j_drec_key_t),
+/// without the terminating NUL.
+///
+/// After the 8-byte obj_id_and_type there is a 4-byte name_len_and_hash (for
+/// hashed keys) followed by the name. The name is meant to be UTF-8, but the
+/// volume does not enforce that, so these are the stored bytes, unchanged.
+/// Lookup compares them; [`decode_drec_name`] renders them for display.
+fn drec_name_bytes(key_bytes: &[u8]) -> Result<&[u8]> {
     if key_bytes.len() < 12 {
         return Err(ApfsError::InvalidBTree(
             "drec key too short for name".into(),
@@ -339,13 +343,18 @@ fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
         )));
     }
 
-    // Name is null-terminated UTF-8
+    // Name is null-terminated
     let name_bytes = &key_bytes[name_start..name_end];
     let nul_pos = name_bytes
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(name_bytes.len());
-    Ok(String::from_utf8_lossy(&name_bytes[..nul_pos]).to_string())
+    Ok(&name_bytes[..nul_pos])
+}
+
+/// The display form of a directory record's name.
+fn decode_drec_name(key_bytes: &[u8]) -> Result<String> {
+    Ok(String::from_utf8_lossy(drec_name_bytes(key_bytes)?).to_string())
 }
 
 /// Where a volume's catalog lives and how its nodes are authenticated.
@@ -981,7 +990,7 @@ fn resolve_oid_in<R: Read + Seek>(
 
     for (i, component) in components.iter().enumerate() {
         // Look up the directory record for this component under current_parent
-        let drec = lookup_drec(reader, tree, current_parent, component)?;
+        let drec = lookup_drec(reader, tree, current_parent, component.as_bytes())?;
 
         if i == components.len() - 1 {
             return Ok(drec.file_id);
@@ -999,25 +1008,30 @@ fn resolve_oid_in<R: Read + Seek>(
 }
 
 /// Look up a specific directory record by name under a parent OID.
+///
+/// `name` is compared with the stored bytes, not with a decoded string, so two
+/// names that differ only in invalid UTF-8 stay distinct.
 fn lookup_drec<R: Read + Seek>(
     reader: &mut R,
     tree: &mut CatalogTree<'_>,
     parent_oid: u64,
-    name: &str,
+    name: &[u8],
 ) -> Result<DrecVal> {
     // Scan all DRECs for this parent and find the one with matching name
     let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
     let entries = tree.scan(reader, &compare_fn)?;
 
     for (key, val) in &entries {
-        if let Ok(entry_name) = decode_drec_name(key)
+        if let Ok(entry_name) = drec_name_bytes(key)
             && entry_name == name
         {
             return DrecVal::parse(val);
         }
     }
 
-    Err(ApfsError::FileNotFound(name.to_string()))
+    Err(ApfsError::FileNotFound(
+        String::from_utf8_lossy(name).into_owned(),
+    ))
 }
 
 /// Compare two catalog keys in APFS sort order: OID first, then type.

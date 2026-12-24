@@ -1386,7 +1386,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [apfs 0.5.2](https://github.com/Dil4rd/dpp)
+- [apfs 0.5.3-dev](https://github.com/Dil4rd/dpp)
 - [apple-aar 0.1.0](https://github.com/Dil4rd/dpp)
 - [apple-lzbitmap 0.1.0](https://github.com/Dil4rd/dpp)
 - [cmpfs 0.1.3](https://github.com/Dil4rd/dpp)

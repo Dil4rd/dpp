@@ -195,6 +195,50 @@ fn test_file_extent_key_too_short_is_rejected() {
     ));
 }
 
+mod byte_names {
+    use super::*;
+    use crate::testtree::{self, Record};
+
+    /// A root holding `names`, each a file whose OID is `100 + index`.
+    fn resolve(names: &[&[u8]], path: &str) -> Result<u64> {
+        let mut records: Vec<Record> = vec![testtree::inode(ROOT_DIR_RECORD, 1, INODE_DIR_TYPE)];
+        for (i, name) in names.iter().enumerate() {
+            let oid = 100 + i as u64;
+            records.push(testtree::drec_bytes(ROOT_DIR_RECORD, name, oid, DT_REG));
+            records.push(testtree::inode(oid, ROOT_DIR_RECORD, INODE_FILE_TYPE));
+        }
+        testtree::sort_catalog(&mut records);
+        let cat = testtree::catalog(&records, 30);
+        let mut cache = NodeCache::disabled();
+        let tree =
+            &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
+        let mut reader = cat.disk.reader();
+        resolve_oid_in(&mut reader, tree, path)
+    }
+
+    #[test]
+    fn names_that_decode_alike_are_not_confused() {
+        // Both decode to "x\u{FFFD}", which is also the name of a third,
+        // valid, file. Each is reachable only by its own bytes.
+        let names: [&[u8]; 3] = [b"x\xff", b"x\xfe", "x\u{FFFD}".as_bytes()];
+        assert_eq!(resolve(&names, "/x\u{FFFD}").unwrap(), 102);
+        // Neither invalid name matches a path made from the lossy form of
+        // the other; with only invalid names present there is no match.
+        let invalid: [&[u8]; 2] = [b"x\xff", b"x\xfe"];
+        assert!(matches!(
+            resolve(&invalid, "/x\u{FFFD}"),
+            Err(ApfsError::FileNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_valid_name_with_a_backslash_is_matched_exactly() {
+        let names: [&[u8]; 1] = [b"a\\b"];
+        assert_eq!(resolve(&names, "/a\\b").unwrap(), 100);
+        assert!(resolve(&names, "/a/b").is_err());
+    }
+}
+
 mod large_tree {
     use super::*;
     use crate::stats;

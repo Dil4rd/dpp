@@ -172,10 +172,15 @@ pub(crate) fn inode(oid: u64, parent: u64, mode: u16) -> Record {
 }
 
 pub(crate) fn drec(parent: u64, name: &str, file_id: u64, dt: u16) -> Record {
+    drec_bytes(parent, name.as_bytes(), file_id, dt)
+}
+
+/// [`drec`] for a name that need not be UTF-8.
+pub(crate) fn drec_bytes(parent: u64, name: &[u8], file_id: u64, dt: u16) -> Record {
     let mut key = cat_key(parent, J_TYPE_DIR_REC);
     let len = name.len() as u32 + 1;
     key.extend_from_slice(&len.to_le_bytes());
-    key.extend_from_slice(name.as_bytes());
+    key.extend_from_slice(name);
     key.push(0);
     let mut val = Vec::new();
     val.extend_from_slice(&file_id.to_le_bytes());

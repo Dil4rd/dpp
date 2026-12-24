@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Path lookup (`exists`, `read_file` and the other path methods) compares the
+  stored name bytes, not a lossily decoded string. Two names that differ only
+  in invalid UTF-8 both decoded to `x\u{FFFD}`, and a path naming that string
+  returned whichever came first.
+
 ## [0.5.2] - 2026-12-23
 
 ### Changed

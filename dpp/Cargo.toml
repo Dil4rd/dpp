@@ -1,6 +1,6 @@
 [package]
 name = "dpp"
-version = "0.9.1-dev"
+version = "0.10.0-dev"
 edition = "2024"
 description = "DMG + HFS+/APFS + PKG + PBZX pipeline - walk through Apple disk images to extract packages"
 license = "MIT"

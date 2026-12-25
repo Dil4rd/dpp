@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - APFS extraction reads each file by OID and builds its host path from the
   stored name bytes, so it no longer resolves a display path per file.
 - `ApfsHandle::read_file_to_by_oid` and `list_directory_by_oid`
+- **Breaking:** `FsDirEntry` has an `id` field (CNID or OID), which breaks
+  struct literals. `FilesystemHandle::read_file_to_by_id` reads by it.
+- An APFS name or walk path that is not UTF-8 is shown escaped, as `apfs`
+  shows it, instead of with `U+FFFD`. Extraction uses that form for the host
+  name, so two names differing only in invalid bytes no longer collide
 
 ## [0.9.0] - 2026-12-23
 

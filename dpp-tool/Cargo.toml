@@ -11,7 +11,7 @@ name = "dpp-tool"
 path = "src/main.rs"
 
 [dependencies]
-dpp = { version = "0.9.1-dev", path = "../dpp" }
+dpp = { version = "0.10.0-dev", path = "../dpp" }
 udif = { version = "0.7.1-dev", path = "../udif" }
 hfsplus = { version = "0.6.1", path = "../hfsplus" }
 apfs = { version = "0.6.0-dev", path = "../apfs" }

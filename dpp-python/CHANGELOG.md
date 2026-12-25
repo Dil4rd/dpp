@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Internal `dpp` pin follows its 0.9.1 bump
+- APFS names that are not UTF-8 are shown escaped (`x\xff`), not with `U+FFFD`
+- Internal `dpp` pin follows its 0.10.0 bump
 
 ## [0.7.0] - 2026-12-23
 

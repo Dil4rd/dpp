@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Internal pins follow the workspace crate bumps; `udif` 0.7.1 reads ADC
   (`UDCO`) images
-- `apfs tree` lists subdirectories by OID, not by a path built from names
+- `apfs tree` and `fs tree` list APFS subdirectories by OID, not by a path
+  built from names
 - `apfs` commands show invalid UTF-8, `\` and `/` in names as escapes
 
 ## [0.9.0] - 2026-12-23

@@ -146,7 +146,8 @@ fn tree(
     header(&format!("Tree: {dmg_str}:{base_path}"));
     outln!();
 
-    print_tree(&mut fs, base_path, "", 0, max_depth)?;
+    let entries = fs.list_directory(base_path)?;
+    print_tree(&mut fs, base_path, entries, "", 0, max_depth)?;
     outln!();
 
     Ok(())
@@ -155,6 +156,7 @@ fn tree(
 fn print_tree(
     fs: &mut dpp::FilesystemHandle,
     path: &str,
+    mut entries: Vec<dpp::FsDirEntry>,
     prefix: &str,
     depth: usize,
     max_depth: usize,
@@ -166,7 +168,6 @@ fn print_tree(
         return Ok(());
     }
 
-    let mut entries = fs.list_directory(path)?;
     entries.sort_by(|a, b| {
         let a_dir = a.kind == dpp::FsEntryKind::Directory;
         let b_dir = b.kind == dpp::FsEntryKind::Directory;
@@ -195,8 +196,8 @@ fn print_tree(
         );
 
         if entry.kind == dpp::FsEntryKind::Directory && !entry.name.starts_with('.') {
-            // HFS+ paths write a '/' in a name as ':'; APFS paths join names
-            // as stored, as apfs::walk does.
+            // HFS+ paths write a '/' in a name as ':'. APFS is listed by OID,
+            // so its path is not used to find anything.
             let component = match fs.fs_type() {
                 dpp::FsType::HfsPlus => dpp::hfsplus::catalog::name_to_path_component(&entry.name),
                 dpp::FsType::Apfs => entry.name.clone(),
@@ -206,7 +207,22 @@ fn print_tree(
             } else {
                 format!("{path}/{component}")
             };
-            print_tree(fs, &child_path, &child_prefix, depth + 1, max_depth)?;
+            let children = match fs {
+                dpp::FilesystemHandle::Apfs(apfs) => apfs
+                    .list_directory_by_oid(entry.id)?
+                    .iter()
+                    .map(dpp::FsDirEntry::from)
+                    .collect(),
+                dpp::FilesystemHandle::Hfs(_) => fs.list_directory(&child_path)?,
+            };
+            print_tree(
+                fs,
+                &child_path,
+                children,
+                &child_prefix,
+                depth + 1,
+                max_depth,
+            )?;
         }
     }
 

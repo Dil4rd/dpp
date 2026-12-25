@@ -704,7 +704,11 @@ impl From<apfs::EntryKind> for FsEntryKind {
 /// A unified directory entry from either HFS+ or APFS
 #[derive(Debug, Clone)]
 pub struct FsDirEntry {
+    /// The stored name. An APFS name that is not UTF-8 is shown escaped, as
+    /// [`apfs::DirEntry::name`], and cannot be used in a path: use `id`.
     pub name: String,
+    /// CNID (HFS+) or OID (APFS), for [`FilesystemHandle::read_file_to_by_id`].
+    pub id: u64,
     pub kind: FsEntryKind,
     pub size: u64,
 }
@@ -713,18 +717,41 @@ impl From<&hfsplus::DirEntry> for FsDirEntry {
     fn from(e: &hfsplus::DirEntry) -> Self {
         FsDirEntry {
             name: e.name.clone(),
+            id: u64::from(e.cnid),
             kind: e.kind.into(),
             size: e.size,
         }
     }
 }
 
+/// `stored` as it is when UTF-8, so that it still works in a path; otherwise
+/// `display`, which keeps names that differ only in invalid bytes apart.
+fn stored_or_display(stored: &[u8], display: &str) -> String {
+    std::str::from_utf8(stored).map_or_else(|_| display.to_string(), str::to_string)
+}
+
+/// [`stored_or_display`] for each component of a walk path. A stored name
+/// holding a `/` leaves the two unaligned, and the whole `display` path is
+/// used.
+fn stored_or_display_path(stored: &[u8], display: &str) -> String {
+    let stored: Vec<&[u8]> = stored.split(|&b| b == b'/').collect();
+    let shown: Vec<&str> = display.split('/').collect();
+    if stored.len() != shown.len() {
+        return display.to_string();
+    }
+    let names: Vec<String> = stored
+        .iter()
+        .zip(shown)
+        .map(|(s, d)| stored_or_display(s, d))
+        .collect();
+    names.join("/")
+}
+
 impl From<&apfs::DirEntry> for FsDirEntry {
     fn from(e: &apfs::DirEntry) -> Self {
         FsDirEntry {
-            // Not `e.name`: this layer's names are used as path components,
-            // which its escaped display form is not.
-            name: String::from_utf8_lossy(&e.name_bytes).into_owned(),
+            name: stored_or_display(&e.name_bytes, &e.name),
+            id: e.oid,
             kind: e.kind.into(),
             size: e.size,
         }
@@ -750,7 +777,7 @@ impl From<&hfsplus::WalkEntry> for FsWalkEntry {
 impl From<&apfs::WalkEntry> for FsWalkEntry {
     fn from(e: &apfs::WalkEntry) -> Self {
         FsWalkEntry {
-            path: String::from_utf8_lossy(&e.path_bytes).into_owned(),
+            path: stored_or_display_path(&e.path_bytes, &e.path),
             entry: FsDirEntry::from(&e.entry),
         }
     }
@@ -1014,6 +1041,23 @@ impl FilesystemHandle {
         }
     }
 
+    /// Stream the file with [`FsDirEntry::id`] `id` to a writer. No path is
+    /// involved, so this reads any listed file, whatever its name.
+    pub fn read_file_to_by_id<W: std::io::Write>(
+        &mut self,
+        id: u64,
+        writer: &mut W,
+    ) -> Result<u64> {
+        match self {
+            FilesystemHandle::Hfs(h) => {
+                let cnid = u32::try_from(id)
+                    .map_err(|_| hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")))?;
+                h.read_file_to_by_id(cnid, writer)
+            }
+            FilesystemHandle::Apfs(h) => h.read_file_to_by_oid(id, writer),
+        }
+    }
+
     /// Walk all files, returning unified entries
     pub fn walk(&mut self) -> Result<Vec<FsWalkEntry>> {
         match self {
@@ -1181,8 +1225,8 @@ impl FilesystemHandle {
         // (path, kind, size, id). Files are read by CNID (HFS+) or OID (APFS)
         // rather than by re-resolving the path, so the bytes always belong to
         // the entry the walk reported. An APFS name need not be UTF-8, and
-        // its display form is not a lookup key, so the path here is the
-        // stored bytes, decoded as the host path needs them. The size is the one `stat` reports, which
+        // its display form is not a lookup key. The path here names the host
+        // file: stored names, escaped where they are not UTF-8. The size is the one `stat` reports, which
         // each extracted file is checked against.
         let entries: Vec<(String, FsEntryKind, u64, Option<u64>)> = match self {
             FilesystemHandle::Hfs(h) => h
@@ -1203,7 +1247,7 @@ impl FilesystemHandle {
                 .into_iter()
                 .map(|e| {
                     let size = e.entry.size;
-                    let path = String::from_utf8_lossy(&e.path_bytes).into_owned();
+                    let path = stored_or_display_path(&e.path_bytes, &e.path);
                     (path, e.entry.kind.into(), size, Some(e.entry.oid))
                 })
                 .collect(),
@@ -1354,6 +1398,18 @@ pub fn extract_pkg_payload_with_limits(
     let mut fs = pipeline.open_filesystem()?;
     let mut pkg = fs.open_pkg_streaming(pkg_path)?;
     fs.open_payload(&mut pkg, component)
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn only_names_that_are_not_utf8_take_the_display_form() {
+        assert_eq!(super::stored_or_display(br"a\b", r"a\\b"), r"a\b");
+        assert_eq!(super::stored_or_display(b"x\xff", r"x\xff"), r"x\xff");
+        let path = |s, d| super::stored_or_display_path(s, d);
+        assert_eq!(path(b"/a\\b/x\xff", r"/a\\b/x\xff"), r"/a\b/x\xff");
+        assert_eq!(path(b"/a/b/x\xff", r"/a\x2fb/x\xff"), r"/a\x2fb/x\xff");
+    }
 }
 
 #[cfg(all(test, feature = "extract", unix))]

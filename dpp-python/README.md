@@ -289,8 +289,11 @@ with dpp.ApfsVolume.open("apfs_partition.img") as vol:
 | `fs_type` | `"hfsplus"` or `"apfs"` |
 | `volume_info` | `VolumeInfo` metadata |
 | `list_directory(path)` | List entries, returns `list[DirEntry]` |
+| `list_directory_by_id(id)` | List entries in directory with CNID/OID `id`, returns `list[DirEntry]` |
 | `read_file(path)` | Read file contents, returns `bytes` |
+| `read_file_by_id(id)` | Read file with CNID/OID `id`, returns `bytes` |
 | `stat(path)` | File metadata, returns `FileStat` |
+| `stat_by_id(id)` | Metadata for entry with CNID/OID `id`, returns `FileStat` |
 | `walk()` | Walk all entries, returns `list[WalkEntry]` |
 | `exists(path)` | Check if path exists |
 | `extract_all(dest, *, overwrite=False)` | Extract all files to directory, returns `ExtractStats` |
@@ -391,8 +394,11 @@ with dpp.ApfsVolume.open("apfs_partition.img") as vol:
 | Method | Description |
 |--------|-------------|
 | `list_directory(path)` | List entries |
+| `list_directory_by_id(id)` | List entries by CNID (HFS+) or OID (APFS) |
 | `read_file(path)` | Read file, returns `bytes` |
+| `read_file_by_id(id)` | Read file by CNID/OID, returns `bytes` |
 | `stat(path)` | File metadata |
+| `stat_by_id(id)` | File metadata by CNID/OID, returns `FileStat` |
 | `walk()` | Walk all entries |
 | `exists(path)` | Check path existence |
 | `volume_name()` | Volume name (`HfsVolume` only; `ApfsVolume` has `volume_info`) |
@@ -404,10 +410,10 @@ All data types are immutable (frozen) Python objects with `__repr__`.
 | Type | Fields |
 |------|--------|
 | `PartitionInfo` | `name`, `id`, `sectors`, `size`, `compressed_size`, `partition_type` |
-| `DirEntry` | `name`, `kind`, `size` |
+| `DirEntry` | `name`, `display_name`, `raw_name`, `id`, `kind`, `size` |
 | `FileStat` | `fs_type`, `id`, `kind`, `size`, `uid`, `gid`, `mode`, `create_time`, `modify_time`, `nlink`, `data_fork_extents`, `resource_fork_size` |
 | `VolumeInfo` | `fs_type`, `block_size`, `file_count`, `directory_count`, `name`, `symlink_count`, `total_blocks`, `free_blocks`, `version`, `is_hfsx` |
-| `WalkEntry` | `path`, `name`, `kind`, `size` |
+| `WalkEntry` | `path`, `display_path`, `name`, `display_name`, `raw_name`, `id`, `kind`, `size` |
 | `FileEntry` | `path`, `size`, `mode`, `mtime`, `uid`, `gid`, `is_dir`, `is_symlink`, `link_target` |
 | `CompressionInfo` | `zero_fill_blocks`, `raw_blocks`, `zlib_blocks`, `bzip2_blocks`, `lzfse_blocks`, `xz_blocks`, `adc_blocks` |
 | `DmgStats` | `version`, `sector_count`, `partition_count`, `total_uncompressed`, `total_compressed`, `data_fork_length`, `compression_ratio`, `space_savings` |
@@ -415,6 +421,14 @@ All data types are immutable (frozen) Python objects with `__repr__`.
 | `ChunkInfo` | `index`, `offset`, `compressed_size`, `uncompressed_size`, `is_compressed`, `compression_ratio` |
 | `ArchiveStats` | `chunk_count`, `compressed_size`, `uncompressed_size`, `file_count`, `directory_count`, `total_file_size`, `compression_ratio`, `space_savings` |
 | `ExtractStats` | `files`, `dirs`, `symlinks_skipped`, `bytes` |
+
+`DirEntry.name`, `WalkEntry.name`, and `WalkEntry.path` decode strictly and
+raise `InvalidFormatError` on invalid UTF-8 (APFS), unpaired UTF-16 surrogates
+(HFS+), or `/` inside an APFS walked component. `list_directory()` and `walk()`
+still succeed on malformed images; use `id`, `raw_name` (`bytes`: raw UTF-8
+bytes on APFS, big-endian UTF-16 on HFS+), `display_name` / `display_path`
+(injectively escaped), and the `*_by_id(id)` methods to inspect and read such
+entries without relying on a decoded path.
 
 ### Exceptions
 
@@ -447,8 +461,8 @@ PartitionInfo(name="Apple_HFSX : 3", id=2, size=1069593600, type="Hfsx")
 ...         for e in fs.list_directory("/"):
 ...             print(e)
 hfsplus
-DirEntry(name="Library", kind="directory", size=0)
-DirEntry(name=".DS_Store", kind="file", size=6148)
+DirEntry(name="Library", id=16, kind="directory", size=0)
+DirEntry(name=".DS_Store", id=17, kind="file", size=6148)
 ```
 
 ```python

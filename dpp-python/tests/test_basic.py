@@ -355,6 +355,9 @@ def test_pipeline_filesystem():
             for e in entries:
                 assert isinstance(e, dpp.DirEntry)
                 assert isinstance(e.name, str)
+                assert isinstance(e.id, int)
+                assert isinstance(e.display_name, str)
+                assert isinstance(e.raw_name, bytes)
                 assert e.kind in ("file", "directory", "symlink")
 
 
@@ -368,6 +371,7 @@ def test_pipeline_walk():
             for e in entries:
                 assert isinstance(e, dpp.WalkEntry)
                 assert isinstance(e.path, str)
+                assert isinstance(e.display_path, str)
 
 
 @pytest.mark.skipif(DMG_FIXTURE is None, reason="DPP_TEST_DMG not set")
@@ -404,6 +408,18 @@ def test_pipeline_xattrs_and_compression():
 
 def test_hfs_volume_has_volume_name():
     assert callable(getattr(dpp.HfsVolume, "volume_name", None))
+
+
+def test_raw_name_and_by_id_api_surface():
+    """By-ID methods and raw/display entry properties are exposed."""
+    for cls in (dpp.FilesystemHandle, dpp.HfsVolume, dpp.ApfsVolume):
+        for method in ("list_directory_by_id", "read_file_by_id", "stat_by_id"):
+            assert callable(getattr(cls, method, None))
+    for prop in ("name", "display_name", "raw_name", "id", "kind", "size"):
+        assert hasattr(dpp.DirEntry, prop)
+        assert hasattr(dpp.WalkEntry, prop)
+    for prop in ("path", "display_path"):
+        assert hasattr(dpp.WalkEntry, prop)
 
 
 HFS_FIXTURE = os.environ.get("DPP_TEST_HFS")

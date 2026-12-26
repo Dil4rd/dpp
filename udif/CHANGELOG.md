@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   recursively inside `plist::Value::from_reader`, aborting the process.
   `parse_plist` now accepts XML plists only and rejects nesting deeper than 64
   elements before parsing.
+- `decompress_partition` and `decompress_all` accepted duplicate, overlapping,
+  and repeated block runs, allowing CPU exhaustion bounded only by the plist
+  size. `decompress_partition` now shares `plan_stored_runs` validation with
+  the parallel path, `decompress_partition_to` caps cumulative stored bytes at
+  the data fork length (closing the zero-sector run gap), and `decompress_all`
+  enforces per-partition ordering, cumulative stored bytes against the data
+  fork, and cumulative decoded bytes against the image size.
+- Added `#![forbid(unsafe_code)]` to enforce the crate's unsafe-free invariant.
 
 ## [0.7.0] - 2026-12-23
 

@@ -163,7 +163,6 @@ fn decode_run(block_type: BlockType, stored: &[u8], output: &mut [u8]) -> Result
 }
 
 /// Whether a run carries stored bytes that must be read from the data fork.
-#[cfg(feature = "parallel")]
 fn has_stored_data(run: &BlockRun) -> bool {
     match run.block_type {
         BlockType::Raw | BlockType::Ignore => run.compressed_length > 0,
@@ -528,43 +527,85 @@ impl<R: Read + Seek> DmgReader<R> {
         }
     }
 
-    /// Decompress a specific partition to raw disk data
-    pub fn decompress_partition(&mut self, partition_id: i32) -> Result<Vec<u8>> {
-        let partition = self
-            .partitions
+    /// Look up a partition by ID.
+    fn find_partition(&self, partition_id: i32) -> Result<PartitionEntry> {
+        self.partitions
             .iter()
             .find(|p| p.id == partition_id)
-            .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
-            .clone();
+            .cloned()
+            .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))
+    }
 
+    /// Validate a partition's block map for the in-memory and parallel paths,
+    /// without reading or allocating, and list the runs that carry stored bytes
+    /// with their output window (byte offset, byte length).
+    ///
+    /// Runs must lie inside the partition and the data fork, come in order
+    /// without overlapping, store no more in total than the data fork holds,
+    /// and an uncompressed run must not store more than it declares.
+    fn plan_stored_runs<'p>(
+        &self,
+        partition: &'p PartitionEntry,
+    ) -> Result<Vec<(&'p BlockRun, u64, u64)>> {
+        let partition_sectors = partition.block_map.sector_count;
+        let mut runs = Vec::with_capacity(partition.block_map.block_runs.len());
+        let mut produced = 0u64;
+        let mut stored = 0u64;
+        for block_run in &partition.block_map.block_runs {
+            if matches!(block_run.block_type, BlockType::Comment | BlockType::End) {
+                continue;
+            }
+            let (out_offset, out_size) = run_window(block_run, partition_sectors, produced)?;
+            check_block_size(block_run, out_size)?;
+            // Cannot overflow: run_window keeps the run inside the partition.
+            produced = out_offset + out_size;
+            if !has_stored_data(block_run) {
+                continue;
+            }
+            if !block_run.block_type.is_compressed() && block_run.compressed_length > out_size {
+                return Err(DppError::InvalidBlockMap(format!(
+                    "block run stores {} bytes but declares only {out_size}",
+                    block_run.compressed_length
+                )));
+            }
+            run_source(&self.koly, partition.block_map.data_offset, block_run)?;
+            stored = stored
+                .checked_add(block_run.compressed_length)
+                .filter(|&s| s <= self.koly.data_fork_length)
+                .ok_or_else(|| {
+                    DppError::InvalidBlockMap(format!(
+                        "partition {}'s block runs store more than the {}-byte data fork",
+                        partition.id, self.koly.data_fork_length
+                    ))
+                })?;
+            runs.push((block_run, out_offset, out_size));
+        }
+        Ok(runs)
+    }
+
+    /// Decompress a specific partition to raw disk data.
+    ///
+    /// The block map is validated first, without allocating: runs must lie
+    /// inside the partition and the data fork, come in order without
+    /// overlapping, and store no more in total than the data fork holds.
+    pub fn decompress_partition(&mut self, partition_id: i32) -> Result<Vec<u8>> {
+        let partition = self.find_partition(partition_id)?;
         let total_bytes = sector_bytes(partition.block_map.sector_count)?;
         self.enforce_in_memory_limit(total_bytes)?;
         let total_size = usize::try_from(total_bytes).map_err(|_| {
             DppError::InvalidBlockMap("partition size exceeds this platform's address space".into())
         })?;
+        let runs = self.plan_stored_runs(&partition)?;
         let mut output = zeroed_output(total_size)?;
 
-        for block_run in &partition.block_map.block_runs {
-            let out_offset = sector_bytes(block_run.sector_number)?;
-            let out_size = sector_bytes(block_run.sector_count)?;
-            check_block_size(block_run, out_size)?;
-
+        for (block_run, out_offset, out_size) in runs {
             match block_run.block_type {
-                BlockType::ZeroFill => {
-                    // Already zero-filled
-                }
                 BlockType::Raw | BlockType::Ignore => {
-                    if block_run.compressed_length > 0 {
-                        self.seek_to_run(partition.block_map.data_offset, block_run)?;
-                        // Read only compressed_length bytes (actual stored size)
-                        // remaining bytes in the sector stay zero-filled
-                        let region =
-                            out_region(out_offset, block_run.compressed_length, output.len())?;
-                        self.reader.read_exact(&mut output[region])?;
-                    }
-                }
-                BlockType::Comment | BlockType::End => {
-                    // No data
+                    self.seek_to_run(partition.block_map.data_offset, block_run)?;
+                    // Read only compressed_length bytes (actual stored size)
+                    // remaining bytes in the sector stay zero-filled
+                    let region = out_region(out_offset, block_run.compressed_length, output.len())?;
+                    self.reader.read_exact(&mut output[region])?;
                 }
                 codec => {
                     let stored = self.read_stored(partition.block_map.data_offset, block_run)?;
@@ -586,12 +627,7 @@ impl<R: Read + Seek> DmgReader<R> {
         partition_id: i32,
         writer: &mut W,
     ) -> Result<u64> {
-        let partition = self
-            .partitions
-            .iter()
-            .find(|p| p.id == partition_id)
-            .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))?
-            .clone();
+        let partition = self.find_partition(partition_id)?;
 
         let partition_sectors = partition.block_map.sector_count;
         let block_size = sector_bytes(partition_sectors)?;
@@ -599,12 +635,24 @@ impl<R: Read + Seek> DmgReader<R> {
         // size bounds what is written; check it before writing anything.
         self.enforce_output_limit(block_size)?;
         let mut bytes_written = 0u64;
+        let mut stored_bytes = 0u64;
 
         for block_run in &partition.block_map.block_runs {
             if matches!(block_run.block_type, BlockType::Comment | BlockType::End) {
                 continue;
             }
             let (out_offset, out_size) = run_window(block_run, partition_sectors, bytes_written)?;
+            if has_stored_data(block_run) {
+                stored_bytes = stored_bytes
+                    .checked_add(block_run.compressed_length)
+                    .filter(|&s| s <= self.koly.data_fork_length)
+                    .ok_or_else(|| {
+                        DppError::InvalidBlockMap(format!(
+                            "partition {}'s block runs store more than the {}-byte data fork",
+                            partition.id, self.koly.data_fork_length
+                        ))
+                    })?;
+            }
 
             // Emit zero padding if there's a gap between the current position and this block
             if out_offset > bytes_written {
@@ -746,12 +794,21 @@ impl<R: Read + Seek> DmgReader<R> {
             DppError::InvalidBlockMap("image size exceeds this platform's address space".into())
         })?;
         let mut output = zeroed_output(total_size)?;
+        let mut decoded_bytes = 0u64;
+        let mut stored_bytes = 0u64;
 
         for partition in self.partitions.clone() {
+            let mut partition_produced = 0u64;
             for block_run in &partition.block_map.block_runs {
+                if matches!(block_run.block_type, BlockType::Comment | BlockType::End) {
+                    continue;
+                }
                 // A wild sector number/count is treated as an out-of-bounds
                 // block and skipped (this image is a best-effort assembly), not
                 // an error -- but the arithmetic must not overflow first.
+                let Some(run_offset) = block_run.sector_number.checked_mul(SECTOR_SIZE) else {
+                    continue;
+                };
                 let Some(out_offset) = partition
                     .block_map
                     .first_sector
@@ -764,25 +821,65 @@ impl<R: Read + Seek> DmgReader<R> {
                     continue;
                 };
                 check_block_size(block_run, out_size)?;
+                if matches!(block_run.block_type, BlockType::Raw | BlockType::Ignore)
+                    && block_run.compressed_length > out_size
+                {
+                    return Err(DppError::InvalidBlockMap(format!(
+                        "block run stores {} bytes but declares only {out_size}",
+                        block_run.compressed_length
+                    )));
+                }
+                let Ok(region) = out_region(out_offset, out_size, output.len()) else {
+                    continue;
+                };
+                if run_offset < partition_produced {
+                    return Err(DppError::InvalidBlockMap(format!(
+                        "block run at byte {run_offset} overlaps output already produced up to byte {partition_produced}"
+                    )));
+                }
+                partition_produced = run_offset.checked_add(out_size).ok_or_else(|| {
+                    DppError::InvalidBlockMap("block run overflows partition offset".into())
+                })?;
+                if has_stored_data(block_run) {
+                    stored_bytes = stored_bytes
+                        .checked_add(block_run.compressed_length)
+                        .filter(|&s| s <= self.koly.data_fork_length)
+                        .ok_or_else(|| {
+                            DppError::InvalidBlockMap(format!(
+                                "image block runs store more than the {}-byte data fork",
+                                self.koly.data_fork_length
+                            ))
+                        })?;
+                }
 
                 match block_run.block_type {
                     BlockType::ZeroFill => {}
                     BlockType::Raw | BlockType::Ignore => {
                         if block_run.compressed_length > 0 {
-                            let Ok(region) =
-                                out_region(out_offset, block_run.compressed_length, output.len())
-                            else {
-                                continue;
-                            };
+                            decoded_bytes = decoded_bytes
+                                .checked_add(block_run.compressed_length)
+                                .filter(|&d| d <= total_bytes)
+                                .ok_or_else(|| {
+                                    DppError::InvalidBlockMap(format!(
+                                        "image decodes more than its {total_bytes}-byte size"
+                                    ))
+                                })?;
+                            let raw_region =
+                                out_region(out_offset, block_run.compressed_length, output.len())?;
                             self.seek_to_run(partition.block_map.data_offset, block_run)?;
-                            self.reader.read_exact(&mut output[region])?;
+                            self.reader.read_exact(&mut output[raw_region])?;
                         }
                     }
                     BlockType::Comment | BlockType::End => {}
                     codec => {
-                        let Ok(region) = out_region(out_offset, out_size, output.len()) else {
-                            continue;
-                        };
+                        decoded_bytes = decoded_bytes
+                            .checked_add(out_size)
+                            .filter(|&d| d <= total_bytes)
+                            .ok_or_else(|| {
+                                DppError::InvalidBlockMap(format!(
+                                    "image decodes more than its {total_bytes}-byte size"
+                                ))
+                            })?;
                         let stored =
                             self.read_stored(partition.block_map.data_offset, block_run)?;
                         decode_run(codec, &stored, &mut output[region])?;
@@ -910,62 +1007,6 @@ fn decode_batch(batch: Vec<(ReadBlock, &mut [u8])>) -> Result<()> {
 
 #[cfg(feature = "parallel")]
 impl<R: Read + Seek> DmgReader<R> {
-    /// Look up a partition by ID.
-    fn find_partition(&self, partition_id: i32) -> Result<PartitionEntry> {
-        self.partitions
-            .iter()
-            .find(|p| p.id == partition_id)
-            .cloned()
-            .ok_or_else(|| DppError::FileNotFound(format!("partition {}", partition_id)))
-    }
-
-    /// Validate a partition's block map for the parallel paths, without
-    /// reading or allocating, and list the runs that carry stored bytes with
-    /// their output window (byte offset, byte length).
-    ///
-    /// Runs must lie inside the partition and the data fork, come in order
-    /// without overlapping, store no more in total than the data fork holds,
-    /// and an uncompressed run must not store more than it declares.
-    fn plan_stored_runs<'p>(
-        &self,
-        partition: &'p PartitionEntry,
-    ) -> Result<Vec<(&'p BlockRun, u64, u64)>> {
-        let partition_sectors = partition.block_map.sector_count;
-        let mut runs = Vec::with_capacity(partition.block_map.block_runs.len());
-        let mut produced = 0u64;
-        let mut stored = 0u64;
-        for block_run in &partition.block_map.block_runs {
-            if matches!(block_run.block_type, BlockType::Comment | BlockType::End) {
-                continue;
-            }
-            let (out_offset, out_size) = run_window(block_run, partition_sectors, produced)?;
-            check_block_size(block_run, out_size)?;
-            // Cannot overflow: run_window keeps the run inside the partition.
-            produced = out_offset + out_size;
-            if !has_stored_data(block_run) {
-                continue;
-            }
-            if !block_run.block_type.is_compressed() && block_run.compressed_length > out_size {
-                return Err(DppError::InvalidBlockMap(format!(
-                    "block run stores {} bytes but declares only {out_size}",
-                    block_run.compressed_length
-                )));
-            }
-            run_source(&self.koly, partition.block_map.data_offset, block_run)?;
-            stored = stored
-                .checked_add(block_run.compressed_length)
-                .filter(|&s| s <= self.koly.data_fork_length)
-                .ok_or_else(|| {
-                    DppError::InvalidBlockMap(format!(
-                        "partition {}'s block runs store more than the {}-byte data fork",
-                        partition.id, self.koly.data_fork_length
-                    ))
-                })?;
-            runs.push((block_run, out_offset, out_size));
-        }
-        Ok(runs)
-    }
-
     /// Decompress a specific partition using parallel block decompression.
     ///
     /// The block map is validated first, without reading or allocating: runs
@@ -1685,6 +1726,96 @@ mod tests {
             "</plist>",
         );
         check_xml_nesting_depth(xml.as_bytes(), MAX_PLIST_DEPTH).unwrap();
+    }
+
+    /// Repeated, overlapping, and over-fork-budget runs (including zero-sector
+    /// runs) are rejected in every read path.
+    #[test]
+    fn repeated_and_overlapping_runs_are_rejected_in_every_path() {
+        // Duplicate overlapping runs for ADC and Zlib.
+        for (block_type, stored) in [
+            (BlockType::Adc, adc_repeat_512(0xAB)),
+            (BlockType::Zlib, zlib_compress(&[0xAB; 512])),
+        ] {
+            let len = stored.len() as u64;
+            let runs = vec![run(block_type, 0, 1, 0, len), run(block_type, 0, 1, 0, len)];
+            let mut dmg = reader_with(1, runs, stored);
+            assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
+            assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+            assert_bad_block_map(dmg.decompress_all().unwrap_err());
+            #[cfg(feature = "parallel")]
+            {
+                assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+                assert_bad_block_map(
+                    dmg.decompress_partition_to_parallel(0, &mut Vec::new())
+                        .unwrap_err(),
+                );
+            }
+        }
+
+        // Non-overlapping runs pointing at the same stored extent so cumulative
+        // stored bytes exceed the data fork.
+        let stored = zlib_compress(&[0xCD; 512]);
+        let len = stored.len() as u64;
+        let runs = vec![
+            run(BlockType::Zlib, 0, 1, 0, len),
+            run(BlockType::Zlib, 1, 1, 0, len),
+        ];
+        let mut dmg = reader_with(2, runs, stored);
+        assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
+        assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+        assert_bad_block_map(dmg.decompress_all().unwrap_err());
+        #[cfg(feature = "parallel")]
+        {
+            assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+            assert_bad_block_map(
+                dmg.decompress_partition_to_parallel(0, &mut Vec::new())
+                    .unwrap_err(),
+            );
+        }
+
+        // Zero-sector compressed runs whose cumulative stored length exceeds
+        // the data fork.
+        let stored = zlib_compress(&[0xEF; 512]);
+        let len = stored.len() as u64;
+        let runs = vec![
+            run(BlockType::Zlib, 0, 0, 0, len),
+            run(BlockType::Zlib, 0, 0, 0, len),
+        ];
+        let mut dmg = reader_with(1, runs, stored);
+        assert_bad_block_map(dmg.decompress_partition(0).unwrap_err());
+        assert_bad_block_map(dmg.decompress_partition_to(0, &mut Vec::new()).unwrap_err());
+        assert_bad_block_map(dmg.decompress_all().unwrap_err());
+        #[cfg(feature = "parallel")]
+        {
+            assert_bad_block_map(dmg.decompress_partition_parallel(0).unwrap_err());
+            assert_bad_block_map(
+                dmg.decompress_partition_to_parallel(0, &mut Vec::new())
+                    .unwrap_err(),
+            );
+        }
+    }
+
+    /// Overlapping partitions in `decompress_all` with distinct stored bytes
+    /// are rejected once total decoded bytes exceed the image size.
+    #[test]
+    fn decompress_all_rejects_overlapping_partitions_exceeding_image_budget() {
+        let first = zlib_compress(&[0xAA; 512]);
+        let second = zlib_compress(&[0xBB; 512]);
+        let first_len = first.len() as u64;
+        let second_len = second.len() as u64;
+        let mut data = first;
+        data.extend_from_slice(&second);
+
+        let mut dmg = reader_with(1, vec![run(BlockType::Zlib, 0, 1, 0, first_len)], data);
+        let mut p2 = dmg.partitions[0].clone();
+        p2.id = 1;
+        p2.block_map.first_sector = 0;
+        p2.block_map.sector_count = 1;
+        p2.block_map.block_runs = vec![run(BlockType::Zlib, 0, 1, first_len, second_len)];
+        dmg.partitions.push(p2);
+
+        assert_bad_block_map(dmg.decompress_all().unwrap_err());
     }
 
     /// A length far beyond the input must fail promptly, not allocate it. If the

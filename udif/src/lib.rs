@@ -40,6 +40,8 @@
 //! }
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod adc;
 pub mod checksum;
 pub mod error;

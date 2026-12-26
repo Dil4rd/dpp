@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Internal pins follow the workspace crate bumps; `udif` 0.7.1 reads ADC
-  (`UDCO`) images
-- `apfs tree` and `fs tree` list APFS subdirectories by OID, not by a path
-  built from names
-- `apfs` commands show invalid UTF-8, `\` and `/` in names as escapes
+  (`UDCO`) images and `hfsplus` 0.7.0 / `apfs` 0.6.0 store raw entry names
+- `apfs tree`, `hfs tree`, and `fs tree` list subdirectories by OID/CNID, not
+  by a path built from names
+- `apfs`, `hfs`, and `fs` commands format raw `FsName` values with injective
+  display escaping for terminal output
 
 ## [0.9.0] - 2026-12-23
 

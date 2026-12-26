@@ -57,7 +57,8 @@ fn streams(image: &str, files: &mut [usize; 2]) -> Vec<Stream> {
             if !matches!(e.entry.kind, apfs::EntryKind::File) || !seen.insert(e.entry.oid) {
                 continue;
             }
-            let Some(x) = vol.get_xattr(&e.path, "com.apple.decmpfs").unwrap() else {
+            let path = e.path_str().unwrap();
+            let Some(x) = vol.get_xattr(&path, "com.apple.decmpfs").unwrap() else {
                 continue;
             };
             if x.get(..4) != Some(b"fpmc") {
@@ -73,15 +74,15 @@ fn streams(image: &str, files: &mut [usize; 2]) -> Vec<Stream> {
                 14 => {
                     files[1] += 1;
                     let fork = vol
-                        .get_xattr(&e.path, "com.apple.ResourceFork")
+                        .get_xattr(&path, "com.apple.ResourceFork")
                         .unwrap()
-                        .unwrap_or_else(|| panic!("{}: type 14 without a fork", e.path));
+                        .unwrap_or_else(|| panic!("{path}: type 14 without a fork"));
                     let n = usize::try_from(size.div_ceil(BLOCK)).unwrap();
                     let offsets: Vec<usize> = (0..=n)
                         .map(|k| le32(&fork, k * 4).unwrap() as usize)
                         .collect();
-                    assert_eq!(offsets[0], (n + 1) * 4, "{}: table size", e.path);
-                    assert_eq!(offsets[n], fork.len(), "{}: fork length", e.path);
+                    assert_eq!(offsets[0], (n + 1) * 4, "{path}: table size");
+                    assert_eq!(offsets[n], fork.len(), "{path}: fork length");
                     (0..n)
                         .map(|k| {
                             let left = size - k as u64 * BLOCK;
@@ -96,7 +97,7 @@ fn streams(image: &str, files: &mut [usize; 2]) -> Vec<Stream> {
                 // A block whose first byte is 'Z' is a stream; one whose low
                 // nibble is 0xF is stored. The fixtures hold no stored blocks,
                 // so meeting one fails the test rather than going unchecked.
-                assert_eq!(bytes.first(), Some(&b'Z'), "{}: block marker", e.path);
+                assert_eq!(bytes.first(), Some(&b'Z'), "{path}: block marker");
                 out.push(Stream { bytes, decoded_len });
             }
         }

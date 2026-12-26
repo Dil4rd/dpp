@@ -172,21 +172,6 @@ pub(crate) fn create_extracted_file(
     Ok(file)
 }
 
-/// Strip a normalized base prefix from a path, returning only the remainder.
-///
-/// Returns `""` when `path` is the base itself, and the relative tail when
-/// `path` starts with `base/`.
-#[cfg(feature = "extract")]
-fn strip_base_prefix<'a>(path: &'a str, base: &str) -> &'a str {
-    if base.is_empty() {
-        path
-    } else {
-        path.strip_prefix(base)
-            .and_then(|s| s.strip_prefix('/'))
-            .unwrap_or("")
-    }
-}
-
 /// Extraction mode for partition data
 #[derive(Debug, Clone, Copy, Default)]
 pub enum ExtractMode {
@@ -446,9 +431,21 @@ impl HfsHandle {
         Ok(dispatch!(self, list_directory, path)?)
     }
 
+    /// List the folder with catalog node ID `cnid`; see
+    /// [`hfsplus::HfsVolume::list_directory_by_id`].
+    pub fn list_directory_by_id(&mut self, cnid: u32) -> Result<Vec<hfsplus::DirEntry>> {
+        Ok(dispatch!(self, list_directory_by_id, cnid)?)
+    }
+
     /// Read a file into memory
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         Ok(dispatch!(self, read_file, path)?)
+    }
+
+    /// Read the file with catalog node ID `cnid` into memory; see
+    /// [`hfsplus::HfsVolume::read_file_by_id`].
+    pub fn read_file_by_id(&mut self, cnid: u32) -> Result<Vec<u8>> {
+        Ok(dispatch!(self, read_file_by_id, cnid)?)
     }
 
     /// Stream the file with catalog node ID `cnid` to a writer; see
@@ -471,14 +468,29 @@ impl HfsHandle {
         Ok(dispatch!(self, stat, path)?)
     }
 
+    /// Get metadata for the entry with catalog node ID `cnid`.
+    pub fn stat_by_id(&mut self, cnid: u32) -> Result<hfsplus::FileStat> {
+        Ok(dispatch!(self, stat_by_id, cnid)?)
+    }
+
     /// Read one extended attribute
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
         Ok(dispatch!(self, get_xattr, path, name)?)
     }
 
+    /// Read one extended attribute for the entry with catalog node ID `cnid`.
+    pub fn get_xattr_by_id(&mut self, cnid: u32, name: &str) -> Result<Option<Vec<u8>>> {
+        Ok(dispatch!(self, get_xattr_by_id, cnid, name)?)
+    }
+
     /// List a file's extended attributes, classified
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<hfsplus::XattrEntry>> {
         Ok(dispatch!(self, list_xattrs, path)?)
+    }
+
+    /// List extended attributes for the entry with catalog node ID `cnid`.
+    pub fn list_xattrs_by_id(&mut self, cnid: u32) -> Result<Vec<hfsplus::XattrEntry>> {
+        Ok(dispatch!(self, list_xattrs_by_id, cnid)?)
     }
 
     /// Walk all files
@@ -570,6 +582,12 @@ impl ApfsHandle {
         Ok(dispatch_apfs!(self, read_file, path)?)
     }
 
+    /// Read the file with OID `oid` into memory; see
+    /// [`apfs::ApfsVolume::read_file_by_oid`].
+    pub fn read_file_by_oid(&mut self, oid: u64) -> Result<Vec<u8>> {
+        Ok(dispatch_apfs!(self, read_file_by_oid, oid)?)
+    }
+
     /// Stream a file to a writer (low memory)
     pub fn read_file_to<W: std::io::Write>(&mut self, path: &str, writer: &mut W) -> Result<u64> {
         Ok(dispatch_apfs!(self, read_file_to, path, writer)?)
@@ -596,14 +614,29 @@ impl ApfsHandle {
         Ok(dispatch_apfs!(self, stat, path)?)
     }
 
+    /// Get metadata for the entry with OID `oid`.
+    pub fn stat_by_oid(&mut self, oid: u64) -> Result<apfs::FileStat> {
+        Ok(dispatch_apfs!(self, stat_by_oid, oid)?)
+    }
+
     /// Read one extended attribute
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
         Ok(dispatch_apfs!(self, get_xattr, path, name)?)
     }
 
+    /// Read one extended attribute for the entry with OID `oid`.
+    pub fn get_xattr_by_oid(&mut self, oid: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        Ok(dispatch_apfs!(self, get_xattr_by_oid, oid, name)?)
+    }
+
     /// List a file's extended attributes, classified
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<apfs::XattrEntry>> {
         Ok(dispatch_apfs!(self, list_xattrs, path)?)
+    }
+
+    /// List extended attributes for the entry with OID `oid`.
+    pub fn list_xattrs_by_oid(&mut self, oid: u64) -> Result<Vec<apfs::XattrEntry>> {
+        Ok(dispatch_apfs!(self, list_xattrs_by_oid, oid)?)
     }
 
     /// Walk all files
@@ -704,19 +737,27 @@ impl From<apfs::EntryKind> for FsEntryKind {
 /// A unified directory entry from either HFS+ or APFS
 #[derive(Debug, Clone)]
 pub struct FsDirEntry {
-    /// The stored name. An APFS name that is not UTF-8 is shown escaped, as
-    /// [`apfs::DirEntry::name`], and cannot be used in a path: use `id`.
-    pub name: String,
-    /// CNID (HFS+) or OID (APFS), for [`FilesystemHandle::read_file_to_by_id`].
+    /// Raw on-disk name. Use [`Self::name_str`] for strict decoding,
+    /// [`crate::FsName::to_escaped_display`] for display, or [`Self::id`] for
+    /// identity.
+    pub name: crate::FsName,
+    /// CNID (HFS+) or OID (APFS), for the `*_by_id` methods.
     pub id: u64,
     pub kind: FsEntryKind,
     pub size: u64,
 }
 
+impl FsDirEntry {
+    /// Decode the stored name strictly as UTF-8 (APFS) or UTF-16 (HFS+).
+    pub fn name_str(&self) -> Result<std::borrow::Cow<'_, str>> {
+        self.name.to_str()
+    }
+}
+
 impl From<&hfsplus::DirEntry> for FsDirEntry {
     fn from(e: &hfsplus::DirEntry) -> Self {
         FsDirEntry {
-            name: e.name.clone(),
+            name: crate::FsName::Utf16(e.name.clone()),
             id: u64::from(e.cnid),
             kind: e.kind.into(),
             size: e.size,
@@ -724,33 +765,10 @@ impl From<&hfsplus::DirEntry> for FsDirEntry {
     }
 }
 
-/// `stored` as it is when UTF-8, so that it still works in a path; otherwise
-/// `display`, which keeps names that differ only in invalid bytes apart.
-fn stored_or_display(stored: &[u8], display: &str) -> String {
-    std::str::from_utf8(stored).map_or_else(|_| display.to_string(), str::to_string)
-}
-
-/// [`stored_or_display`] for each component of a walk path. A stored name
-/// holding a `/` leaves the two unaligned, and the whole `display` path is
-/// used.
-fn stored_or_display_path(stored: &[u8], display: &str) -> String {
-    let stored: Vec<&[u8]> = stored.split(|&b| b == b'/').collect();
-    let shown: Vec<&str> = display.split('/').collect();
-    if stored.len() != shown.len() {
-        return display.to_string();
-    }
-    let names: Vec<String> = stored
-        .iter()
-        .zip(shown)
-        .map(|(s, d)| stored_or_display(s, d))
-        .collect();
-    names.join("/")
-}
-
 impl From<&apfs::DirEntry> for FsDirEntry {
     fn from(e: &apfs::DirEntry) -> Self {
         FsDirEntry {
-            name: stored_or_display(&e.name_bytes, &e.name),
+            name: crate::FsName::Bytes(e.name.clone()),
             id: e.oid,
             kind: e.kind.into(),
             size: e.size,
@@ -758,17 +776,60 @@ impl From<&apfs::DirEntry> for FsDirEntry {
     }
 }
 
-/// A walk entry with full path + directory entry
+/// A walk entry with raw path components + directory entry
 #[derive(Debug, Clone)]
 pub struct FsWalkEntry {
-    pub path: String,
+    pub components: Vec<crate::FsName>,
     pub entry: FsDirEntry,
+}
+
+impl FsWalkEntry {
+    /// Format the walked path strictly as a `/`-separated UTF-8 string.
+    /// Fails loudly on invalid Unicode, or on `/` inside an APFS component.
+    /// HFS+ components swap `/` for `:` per macOS convention.
+    pub fn path_str(&self) -> Result<String> {
+        let mut out = String::new();
+        for comp in &self.components {
+            let s = comp.to_str()?;
+            match comp {
+                crate::FsName::Bytes(_) => {
+                    if s.contains('/') {
+                        return Err(crate::DppError::InvalidPath(format!(
+                            "entry ID {} has a path component containing '/': {s:?}",
+                            self.entry.id
+                        )));
+                    }
+                    out.push('/');
+                    out.push_str(&s);
+                }
+                crate::FsName::Utf16(_) => {
+                    out.push('/');
+                    out.push_str(&hfsplus::catalog::name_to_path_component(&s));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Injective `/`-separated path for display and host extraction.
+    pub fn display_path(&self) -> String {
+        let mut out = String::new();
+        for comp in &self.components {
+            out.push('/');
+            out.push_str(&comp.to_escaped_path_component());
+        }
+        out
+    }
 }
 
 impl From<&hfsplus::WalkEntry> for FsWalkEntry {
     fn from(e: &hfsplus::WalkEntry) -> Self {
         FsWalkEntry {
-            path: e.path.clone(),
+            components: e
+                .components
+                .iter()
+                .map(|c| crate::FsName::Utf16(c.clone()))
+                .collect(),
             entry: FsDirEntry::from(&e.entry),
         }
     }
@@ -777,7 +838,11 @@ impl From<&hfsplus::WalkEntry> for FsWalkEntry {
 impl From<&apfs::WalkEntry> for FsWalkEntry {
     fn from(e: &apfs::WalkEntry) -> Self {
         FsWalkEntry {
-            path: stored_or_display_path(&e.path_bytes, &e.path),
+            components: e
+                .components
+                .iter()
+                .map(|c| crate::FsName::Bytes(c.clone()))
+                .collect(),
             entry: FsDirEntry::from(&e.entry),
         }
     }
@@ -1025,11 +1090,92 @@ impl FilesystemHandle {
         }
     }
 
+    /// List the directory with [`FsDirEntry::id`] `id`, returning unified
+    /// entries. No path is involved.
+    pub fn list_directory_by_id(&mut self, id: u64) -> Result<Vec<FsDirEntry>> {
+        match self {
+            FilesystemHandle::Hfs(h) => {
+                let cnid = u32::try_from(id)
+                    .map_err(|_| hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")))?;
+                Ok(h.list_directory_by_id(cnid)?
+                    .iter()
+                    .map(FsDirEntry::from)
+                    .collect())
+            }
+            FilesystemHandle::Apfs(h) => Ok(h
+                .list_directory_by_oid(id)?
+                .iter()
+                .map(FsDirEntry::from)
+                .collect()),
+        }
+    }
+
     /// Read a file into memory
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         match self {
             FilesystemHandle::Hfs(h) => h.read_file(path),
             FilesystemHandle::Apfs(h) => h.read_file(path),
+        }
+    }
+
+    /// Read the file with [`FsDirEntry::id`] `id` into memory.
+    pub fn read_file_by_id(&mut self, id: u64) -> Result<Vec<u8>> {
+        match self {
+            FilesystemHandle::Hfs(h) => {
+                let cnid = u32::try_from(id)
+                    .map_err(|_| hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")))?;
+                h.read_file_by_id(cnid)
+            }
+            FilesystemHandle::Apfs(h) => h.read_file_by_oid(id),
+        }
+    }
+
+    /// Get metadata for the entry with [`FsDirEntry::id`] `id`.
+    pub fn stat_by_id(&mut self, id: u64) -> Result<FsFileStat> {
+        match self {
+            FilesystemHandle::Hfs(h) => {
+                let cnid = u32::try_from(id)
+                    .map_err(|_| hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")))?;
+                Ok(FsFileStat::from(&h.stat_by_id(cnid)?))
+            }
+            FilesystemHandle::Apfs(h) => Ok(FsFileStat::from(&h.stat_by_oid(id)?)),
+        }
+    }
+
+    /// Read one extended attribute for the entry with [`FsDirEntry::id`] `id`.
+    pub fn get_xattr_by_id(&mut self, id: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        match self {
+            FilesystemHandle::Hfs(h) => {
+                let cnid = u32::try_from(id)
+                    .map_err(|_| hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")))?;
+                h.get_xattr_by_id(cnid, name)
+            }
+            FilesystemHandle::Apfs(h) => h.get_xattr_by_oid(id, name),
+        }
+    }
+
+    /// List extended attributes for the entry with [`FsDirEntry::id`] `id`.
+    pub fn list_xattrs_by_id(&mut self, id: u64) -> Result<Vec<FsXattr>> {
+        match self {
+            FilesystemHandle::Hfs(h) => {
+                let cnid = u32::try_from(id)
+                    .map_err(|_| hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")))?;
+                Ok(h.list_xattrs_by_id(cnid)?
+                    .into_iter()
+                    .map(|a| FsXattr {
+                        name: a.name,
+                        kind: a.kind,
+                    })
+                    .collect())
+            }
+            FilesystemHandle::Apfs(h) => Ok(h
+                .list_xattrs_by_oid(id)?
+                .into_iter()
+                .map(|a| FsXattr {
+                    name: a.name,
+                    kind: a.kind,
+                })
+                .collect()),
         }
     }
 
@@ -1222,46 +1368,42 @@ impl FilesystemHandle {
             b.trim_end_matches('/').to_string()
         };
 
-        // (path, kind, size, id). Files are read by CNID (HFS+) or OID (APFS)
-        // rather than by re-resolving the path, so the bytes always belong to
-        // the entry the walk reported. An APFS name need not be UTF-8, and
-        // its display form is not a lookup key. The path here names the host
-        // file: stored names, escaped where they are not UTF-8. The size is the one `stat` reports, which
-        // each extracted file is checked against.
-        let entries: Vec<(String, FsEntryKind, u64, Option<u64>)> = match self {
-            FilesystemHandle::Hfs(h) => h
-                .walk()?
-                .into_iter()
-                .map(|e| {
-                    let size = e.entry.size;
-                    (
-                        e.path,
-                        e.entry.kind.into(),
-                        size,
-                        Some(u64::from(e.entry.cnid)),
-                    )
-                })
-                .collect(),
-            FilesystemHandle::Apfs(h) => h
-                .walk()?
-                .into_iter()
-                .map(|e| {
-                    let size = e.entry.size;
-                    let path = stored_or_display_path(&e.path_bytes, &e.path);
-                    (path, e.entry.kind.into(), size, Some(e.entry.oid))
-                })
-                .collect(),
+        let base_components: Vec<&str> = if is_root {
+            Vec::new()
+        } else {
+            normalized_base
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect()
         };
 
-        // Filter entries to those under base_path
-        let matching: Vec<_> = entries
+        // Files are read by CNID (HFS+) or OID (APFS) rather than by
+        // re-resolving a path, so the bytes always belong to the entry the
+        // walk reported. Host paths are built injectively from raw components.
+        let entries = self.walk()?;
+        let matching: Vec<FsWalkEntry> = entries
             .into_iter()
-            .filter(|(path, _, _, _)| {
-                if is_root {
+            .filter(|entry| {
+                if base_components.is_empty() {
                     return true;
                 }
-                let ep = path.strip_prefix('/').unwrap_or(path);
-                ep == normalized_base || ep.starts_with(&format!("{normalized_base}/"))
+                if entry.components.len() < base_components.len() {
+                    return false;
+                }
+                entry
+                    .components
+                    .iter()
+                    .zip(&base_components)
+                    .all(|(raw, want)| match raw {
+                        crate::FsName::Bytes(b) => b.as_slice() == want.as_bytes(),
+                        crate::FsName::Utf16(u) => {
+                            String::from_utf16(u)
+                                .ok()
+                                .map(|s| hfsplus::catalog::name_to_path_component(&s))
+                                .as_deref()
+                                == Some(*want)
+                        }
+                    })
             })
             .collect();
 
@@ -1277,56 +1419,42 @@ impl FilesystemHandle {
         let host = crate::host_path::HostOs::current();
         let mut created = CreatedSet::default();
 
-        for (path, kind, size, id) in &matching {
-            let rel = path.strip_prefix('/').unwrap_or(path);
-            if rel.is_empty() {
-                continue;
-            }
-
-            // Strip base prefix so only the relative remainder is extracted
-            let rel = if is_root {
-                rel
-            } else {
-                strip_base_prefix(rel, &normalized_base)
-            };
-
-            // The base dir itself maps to dest (already created above)
-            if rel.is_empty() {
-                if *kind == FsEntryKind::Directory {
+        for entry in &matching {
+            let rel_components = &entry.components[base_components.len()..];
+            if rel_components.is_empty() {
+                if entry.entry.kind == FsEntryKind::Directory {
                     stats.dirs += 1;
                 }
                 continue;
             }
 
-            let dest_path = dest.join(crate::host_path::host_relative_path(rel, host)?);
+            let display = entry.display_path();
+            let dest_path = dest.join(crate::host_path::host_relative_components(
+                rel_components,
+                host,
+            )?);
+            let kind = entry.entry.kind;
+            let size = entry.entry.size;
             match kind {
                 FsEntryKind::Directory => {
-                    create_extracted_dir(&dest_path, path, options, &mut created)?;
+                    create_extracted_dir(&dest_path, &display, options, &mut created)?;
                     stats.dirs += 1;
                 }
                 FsEntryKind::File => {
-                    let mut file = create_extracted_file(&dest_path, path, options, &mut created)?;
-                    let read = match (&mut *self, id) {
-                        (FilesystemHandle::Hfs(h), Some(cnid)) => {
-                            // The id came from a `u32` CNID above.
-                            h.read_file_to_by_id(*cnid as u32, &mut file)
-                        }
-                        (FilesystemHandle::Apfs(h), Some(oid)) => {
-                            h.read_file_to_by_oid(*oid, &mut file)
-                        }
-                        _ => self.read_file_to(path, &mut file),
-                    };
+                    let mut file =
+                        create_extracted_file(&dest_path, &display, options, &mut created)?;
+                    let read = self.read_file_to_by_id(entry.entry.id, &mut file);
                     // `read_file_to` returns what it recovered, which is short
                     // when a file's extents end early. A short file must not
                     // pass as extracted, nor stay behind looking complete.
                     let n = match read {
-                        Ok(n) if n == *size => n,
+                        Ok(n) if n == size => n,
                         outcome => {
                             drop(file);
                             let _ = std::fs::remove_file(&dest_path);
                             let n = outcome?;
                             let msg = format!(
-                                "{path}: recovered {n} of {size} bytes; extraction stopped"
+                                "{display}: recovered {n} of {size} bytes; extraction stopped"
                             );
                             return Err(match self {
                                 FilesystemHandle::Hfs(_) => {
@@ -1367,8 +1495,8 @@ pub fn find_packages_with_limits(
     let entries = fs.walk()?;
     let pkgs: Vec<String> = entries
         .into_iter()
-        .filter(|e| e.entry.kind == FsEntryKind::File && e.path.ends_with(".pkg"))
-        .map(|e| e.path)
+        .filter(|e| e.entry.kind == FsEntryKind::File)
+        .filter_map(|e| e.path_str().ok().filter(|p| p.ends_with(".pkg")))
         .collect();
 
     Ok(pkgs)
@@ -1398,18 +1526,6 @@ pub fn extract_pkg_payload_with_limits(
     let mut fs = pipeline.open_filesystem()?;
     let mut pkg = fs.open_pkg_streaming(pkg_path)?;
     fs.open_payload(&mut pkg, component)
-}
-
-#[cfg(test)]
-mod name_tests {
-    #[test]
-    fn only_names_that_are_not_utf8_take_the_display_form() {
-        assert_eq!(super::stored_or_display(br"a\b", r"a\\b"), r"a\b");
-        assert_eq!(super::stored_or_display(b"x\xff", r"x\xff"), r"x\xff");
-        let path = |s, d| super::stored_or_display_path(s, d);
-        assert_eq!(path(b"/a\\b/x\xff", r"/a\\b/x\xff"), r"/a\b/x\xff");
-        assert_eq!(path(b"/a/b/x\xff", r"/a\x2fb/x\xff"), r"/a\x2fb/x\xff");
-    }
 }
 
 #[cfg(all(test, feature = "extract", unix))]

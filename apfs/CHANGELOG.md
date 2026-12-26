@@ -9,21 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `DirEntry::name_bytes` and `WalkEntry::path_bytes`: the stored bytes, which
-  need not be UTF-8. `name` and `path` replace invalid bytes for display, so
-  two different names can look alike; the bytes are the identity.
-- `ApfsVolume::read_file_to_by_oid` and `list_directory_by_oid`, which take an
-  OID from a listing and involve no name.
+- `DirEntry::name_str` and `WalkEntry::path_str`: strict UTF-8 decoding
+  accessors that fail loudly with `CorruptedData` on invalid UTF-8 (and on `/`
+  in a walked path component).
+- `ApfsVolume::resolve_components`, `read_file_by_oid`,
+  `read_file_to_by_oid`, `list_directory_by_oid`, `stat_by_oid`,
+  `list_xattrs_by_oid`, and `get_xattr_by_oid`, which operate on raw bytes or
+  OIDs from a listing.
 
 ### Changed
 
-- **Breaking:** the new `DirEntry` and `WalkEntry` fields break struct
-  literals.
-- **Breaking:** `DirEntry::name`, and so `WalkEntry::path`, shows each byte of
-  invalid UTF-8 as `\xNN`, `\` as `\\` and `/` as `\x2f`, instead of
-  replacing invalid bytes with `U+FFFD`. Names with none of these are
-  unchanged. For the others the display form no longer resolves as a path:
-  use the bytes or the OID.
+- **Breaking:** `DirEntry::name` is now `Vec<u8>` (the raw stored bytes,
+  without its terminating NUL) instead of `String`, and `WalkEntry::components`
+  is `Vec<Vec<u8>>` instead of `path: String`. Listings and `walk` never fail
+  or escape on invalid UTF-8; display escaping belongs to callers.
 
 ### Fixed
 

@@ -53,11 +53,12 @@ fn read_everything(vol: &mut ApfsVolume<BufReader<File>>) -> Tally {
             EntryKind::Symlink => {}
             EntryKind::File => {
                 tally.files += 1;
-                let stat = vol.stat(&entry.path).unwrap();
+                let path = entry.path_str().unwrap();
+                let stat = vol.stat(&path).unwrap();
                 // Seal verification is on, so a resource-fork file is also
                 // checked against its data hashes, over the decompressed bytes.
                 // No file may come back as Unsupported.
-                let result = vol.read_file(&entry.path);
+                let result = vol.read_file(&path);
                 if stat
                     .compression
                     .as_ref()
@@ -65,13 +66,12 @@ fn read_everything(vol: &mut ApfsVolume<BufReader<File>>) -> Tally {
                 {
                     tally.lzbitmap += 1;
                 }
-                let data = result.unwrap_or_else(|e| panic!("{}: {e}", entry.path));
-                assert_eq!(data.len() as u64, stat.size, "{}", entry.path);
+                let data = result.unwrap_or_else(|e| panic!("{path}: {e}"));
+                assert_eq!(data.len() as u64, stat.size, "{path}");
                 if data.len() > 4096 {
                     assert!(
                         data.iter().any(|&b| b != 0),
-                        "{}: {} bytes, all zero",
-                        entry.path,
+                        "{path}: {} bytes, all zero",
                         data.len()
                     );
                 }
@@ -79,14 +79,14 @@ fn read_everything(vol: &mut ApfsVolume<BufReader<File>>) -> Tally {
                 // to the same bytes.
                 if stat.compression.is_none() && data.len() > CHUNK {
                     let mut streamed = Vec::new();
-                    vol.open_file(&entry.path)
+                    vol.open_file(&path)
                         .unwrap()
                         .read_to_end(&mut streamed)
                         .unwrap();
-                    assert!(streamed == data, "{}: open_file differs", entry.path);
+                    assert!(streamed == data, "{path}: open_file differs");
                     let mut written = Vec::new();
-                    vol.read_file_to(&entry.path, &mut written).unwrap();
-                    assert!(written == data, "{}: read_file_to differs", entry.path);
+                    vol.read_file_to(&path, &mut written).unwrap();
+                    assert!(written == data, "{path}: read_file_to differs");
                     tally.streamed += 1;
                 }
                 tally.read += 1;
@@ -201,12 +201,12 @@ fn sealed_data_stream_xattrs_are_refused() {
         .iter()
         .filter(|entry| entry.entry.kind == EntryKind::File)
         .find(|entry| {
-            vol.stat(&entry.path)
+            vol.stat(&entry.path_str().unwrap())
                 .unwrap()
                 .compression
                 .is_some_and(|h| h.compression_type == 14)
         })
-        .map(|entry| entry.path.clone())
+        .map(|entry| entry.path_str().unwrap())
         .unwrap();
     match vol.get_xattr(&path, "com.apple.ResourceFork") {
         Err(ApfsError::Unsupported(msg)) => assert!(msg.contains("sealed"), "{msg}"),

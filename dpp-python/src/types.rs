@@ -1,4 +1,7 @@
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+use crate::error::to_pyerr;
 
 // ── Partition Info ──────────────────────────────────────────────────────
 
@@ -47,8 +50,9 @@ impl From<&dpp::udif::PartitionInfo> for PyPartitionInfo {
 #[pyclass(frozen, name = "DirEntry")]
 #[derive(Clone)]
 pub struct PyDirEntry {
+    raw_name: dpp::FsName,
     #[pyo3(get)]
-    pub name: String,
+    pub id: u64,
     #[pyo3(get)]
     pub kind: String,
     #[pyo3(get)]
@@ -57,10 +61,31 @@ pub struct PyDirEntry {
 
 #[pymethods]
 impl PyDirEntry {
+    #[getter]
+    fn name(&self) -> PyResult<String> {
+        self.raw_name
+            .to_str()
+            .map(|s| s.into_owned())
+            .map_err(to_pyerr)
+    }
+
+    #[getter]
+    fn display_name(&self) -> String {
+        self.raw_name.to_escaped_display()
+    }
+
+    #[getter]
+    fn raw_name<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.raw_name.raw_bytes())
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "DirEntry(name={:?}, kind={:?}, size={})",
-            self.name, self.kind, self.size
+            "DirEntry(name={:?}, id={}, kind={:?}, size={})",
+            self.raw_name.to_escaped_display(),
+            self.id,
+            self.kind,
+            self.size
         )
     }
 }
@@ -68,7 +93,8 @@ impl PyDirEntry {
 impl From<&dpp::FsDirEntry> for PyDirEntry {
     fn from(e: &dpp::FsDirEntry) -> Self {
         PyDirEntry {
-            name: e.name.clone(),
+            raw_name: e.name.clone(),
+            id: e.id,
             kind: format!("{:?}", e.kind).to_lowercase(),
             size: e.size,
         }
@@ -229,34 +255,69 @@ impl From<&dpp::FsVolumeInfo> for PyVolumeInfo {
 #[pyclass(frozen, name = "WalkEntry")]
 #[derive(Clone)]
 pub struct PyWalkEntry {
-    #[pyo3(get)]
-    pub path: String,
-    #[pyo3(get)]
-    pub name: String,
-    #[pyo3(get)]
-    pub kind: String,
-    #[pyo3(get)]
-    pub size: u64,
+    inner: dpp::FsWalkEntry,
 }
 
 #[pymethods]
 impl PyWalkEntry {
+    #[getter]
+    fn path(&self) -> PyResult<String> {
+        self.inner.path_str().map_err(to_pyerr)
+    }
+
+    #[getter]
+    fn display_path(&self) -> String {
+        self.inner.display_path()
+    }
+
+    #[getter]
+    fn name(&self) -> PyResult<String> {
+        self.inner
+            .entry
+            .name_str()
+            .map(|s| s.into_owned())
+            .map_err(to_pyerr)
+    }
+
+    #[getter]
+    fn display_name(&self) -> String {
+        self.inner.entry.name.to_escaped_display()
+    }
+
+    #[getter]
+    fn raw_name<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.entry.name.raw_bytes())
+    }
+
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.entry.id
+    }
+
+    #[getter]
+    fn kind(&self) -> String {
+        format!("{:?}", self.inner.entry.kind).to_lowercase()
+    }
+
+    #[getter]
+    fn size(&self) -> u64 {
+        self.inner.entry.size
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "WalkEntry(path={:?}, kind={:?}, size={})",
-            self.path, self.kind, self.size
+            "WalkEntry(path={:?}, id={}, kind={:?}, size={})",
+            self.inner.display_path(),
+            self.inner.entry.id,
+            self.kind(),
+            self.inner.entry.size
         )
     }
 }
 
 impl From<&dpp::FsWalkEntry> for PyWalkEntry {
     fn from(e: &dpp::FsWalkEntry) -> Self {
-        PyWalkEntry {
-            path: e.path.clone(),
-            name: e.entry.name.clone(),
-            kind: format!("{:?}", e.entry.kind).to_lowercase(),
-            size: e.entry.size,
-        }
+        PyWalkEntry { inner: e.clone() }
     }
 }
 

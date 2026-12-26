@@ -836,7 +836,7 @@ fn a_sealed_catalog_is_listed() {
         .list_directory("/")
         .unwrap()
         .into_iter()
-        .map(|e| e.name)
+        .map(|e| e.name_str().unwrap().to_owned())
         .collect();
     assert_eq!(names, ["f", "short", "z"]);
 }

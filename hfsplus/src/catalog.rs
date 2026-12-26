@@ -67,7 +67,7 @@ pub struct CatalogFolder {
 #[derive(Debug, Clone)]
 pub struct CatalogThread {
     pub parent_id: u32,
-    pub node_name: String,
+    pub node_name: Vec<u16>,
 }
 
 /// Parsed catalog record
@@ -86,11 +86,25 @@ pub struct CatalogKey {
     pub node_name: Vec<u16>, // UTF-16 code points
 }
 
-/// A file or folder record of a directory, with its name.
+/// A file or folder record of a directory, with its raw UTF-16 name.
 #[derive(Debug, Clone)]
 pub struct DirRecord {
-    pub name: String,
+    /// Raw UTF-16 code units as stored in the catalog key.
+    pub name: Vec<u16>,
     pub record: CatalogRecord,
+}
+
+impl DirRecord {
+    /// Decode the stored UTF-16 name strictly, failing loudly if it contains
+    /// unpaired surrogates.
+    pub fn name_str(&self) -> Result<String> {
+        String::from_utf16(&self.name).map_err(|_| {
+            HfsPlusError::CorruptedData(format!(
+                "catalog record has invalid UTF-16 name: {:04X?}",
+                self.name
+            ))
+        })
+    }
 }
 
 /// Parse a catalog key from raw record data.
@@ -257,8 +271,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             }))
         }
         RECORD_TYPE_FOLDER_THREAD | RECORD_TYPE_FILE_THREAD => {
-            let (parent_id, name_u16) = parse_thread_body(&mut cursor)?;
-            let node_name = unicode::utf16_to_string(&name_u16);
+            let (parent_id, node_name) = parse_thread_body(&mut cursor)?;
 
             let record = CatalogThread {
                 parent_id,
@@ -276,6 +289,16 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             other
         ))),
     }
+}
+
+fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::cmp::Ordering {
+    a.parent_id.cmp(&b.parent_id).then_with(|| {
+        if is_hfsx {
+            unicode::compare_binary(&a.node_name, &b.node_name)
+        } else {
+            unicode::compare_case_insensitive(&a.node_name, &b.node_name)
+        }
+    })
 }
 
 /// Compare a catalog key in a B-tree record against a target (parent_id, name).
@@ -331,7 +354,7 @@ pub fn lookup_catalog<R: Read + Seek>(
 
 /// [`lookup_catalog`] with the name as raw UTF-16, so a name that is not valid
 /// UTF-16 can still be found.
-fn lookup_catalog_utf16<R: Read + Seek>(
+pub fn lookup_catalog_utf16<R: Read + Seek>(
     reader: &mut R,
     vol: &VolumeHeader,
     btree_header: &BTreeHeaderRecord,
@@ -543,7 +566,7 @@ pub fn list_directory_records<R: Read + Seek>(
                     let record = parse_catalog_record(&record_data[record_offset..])?;
                     if matches!(record, CatalogRecord::Folder(_) | CatalogRecord::File(_)) {
                         entries.push(DirRecord {
-                            name: unicode::utf16_to_string(&key.node_name),
+                            name: key.node_name,
                             record,
                         });
                     }
@@ -557,16 +580,6 @@ pub fn list_directory_records<R: Read + Seek>(
     }
 
     Ok(entries)
-}
-
-fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::cmp::Ordering {
-    a.parent_id.cmp(&b.parent_id).then_with(|| {
-        if is_hfsx {
-            unicode::compare_binary(&a.node_name, &b.node_name)
-        } else {
-            unicode::compare_case_insensitive(&a.node_name, &b.node_name)
-        }
-    })
 }
 
 /// Find the leaf node that should contain (or precede) records for a given parent CNID
@@ -697,9 +710,9 @@ pub(crate) fn path_component_to_name(component: &str) -> String {
 /// and fails if that record is missing. This does the same.
 ///
 /// The name is returned as stored, without the `/` to `:` swap of
-/// [`name_to_path_component`]. Unlike directory listings, which decode names
-/// lossily, it is decoded strictly: a name that is not valid UTF-16, or longer
-/// than the 255 units of TN1150's `HFSUniStr255`, fails with
+/// [`name_to_path_component`]. Unlike directory listings, which keep raw
+/// UTF-16 code units, it is decoded strictly: a name that is not valid UTF-16,
+/// or longer than the 255 units of TN1150's `HFSUniStr255`, fails with
 /// [`HfsPlusError::CorruptedData`] rather than coming back altered.
 pub fn volume_name<R: Read + Seek>(
     reader: &mut R,
@@ -822,9 +835,9 @@ fn lookup_root_folder<R: Read + Seek>(
     // We need to list parent_id=1 to find the root folder record
     let entries = list_directory(reader, vol, btree_header, CNID_ROOT_PARENT)?;
     if let Some(entry) = entries.first() {
-        // Look up the root folder properly
-        match lookup_catalog(reader, vol, btree_header, CNID_ROOT_PARENT, &entry.name)? {
-            Some(record) => Ok((record, entry.name.clone())),
+        // Look up the root folder properly using its raw UTF-16 name
+        match lookup_catalog_utf16(reader, vol, btree_header, CNID_ROOT_PARENT, &entry.name)? {
+            Some(record) => Ok((record, entry.name_str().unwrap_or_default())),
             None => Err(HfsPlusError::FileNotFound("root folder".into())),
         }
     } else {

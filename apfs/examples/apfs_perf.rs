@@ -50,14 +50,19 @@ fn kind(kind: EntryKind) -> &'static str {
 
 fn golden(image: &str) {
     let mut vol = open(image);
-    let mut entries = vol.walk().expect("walk");
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut entries: Vec<(String, apfs::WalkEntry)> = vol
+        .walk()
+        .expect("walk")
+        .into_iter()
+        .map(|e| (e.path_str().expect("UTF-8 path"), e))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let out = std::io::stdout();
     let mut out = out.lock();
-    for e in &entries {
+    for (path, e) in &entries {
         let hash = if e.entry.kind == EntryKind::File {
             let mut hasher = HashWriter(Sha256::new());
-            match vol.read_file_to(&e.path, &mut hasher) {
+            match vol.read_file_to(path, &mut hasher) {
                 Ok(n) => format!("{n} {}", hex(&hasher.0.finalize())),
                 Err(err) => format!("ERR {err}"),
             }
@@ -66,9 +71,8 @@ fn golden(image: &str) {
         };
         writeln!(
             out,
-            "{} {} oid={} size={} {}",
+            "{} {path} oid={} size={} {}",
             kind(e.entry.kind),
-            e.path,
             e.entry.oid,
             e.entry.size,
             hash
@@ -107,13 +111,13 @@ fn select(image: &str) {
     let mut dirs: Vec<(u64, String)> = entries
         .iter()
         .filter(|e| e.entry.kind == EntryKind::Directory)
-        .map(|e| (e.entry.oid, e.path.clone()))
+        .map(|e| (e.entry.oid, e.path_str().expect("UTF-8 path")))
         .collect();
     dirs.sort();
     let mut files: Vec<String> = entries
         .iter()
         .filter(|e| e.entry.kind == EntryKind::File)
-        .map(|e| e.path.clone())
+        .map(|e| e.path_str().expect("UTF-8 path"))
         .collect();
     files.sort();
 

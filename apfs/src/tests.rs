@@ -64,8 +64,7 @@ fn xattr_stream_within_its_extents_and_limit_is_read() {
 
 fn dir(name: &str, oid: u64) -> DirEntry {
     DirEntry {
-        name: name.to_string(),
-        name_bytes: name.as_bytes().to_vec(),
+        name: name.as_bytes().to_vec(),
         oid,
         kind: EntryKind::Directory,
         size: 0,
@@ -92,18 +91,41 @@ fn walk_lists_a_tree_depth_first() {
         (2, vec![dir("a", 10), file("b", 11)]),
         (10, vec![file("c", 12)]),
     ]);
-    let paths: Vec<String> = walk_map(map).unwrap().into_iter().map(|e| e.path).collect();
+    let paths: Vec<String> = walk_map(map)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path_str().unwrap())
+        .collect();
     assert_eq!(paths, ["/a", "/a/c", "/b"]);
 }
 
 #[test]
 fn walk_carries_the_stored_bytes_of_every_path() {
-    let mut bad = file("x\u{FFFD}", 12);
-    bad.name_bytes = b"x\xff".to_vec();
+    let mut bad = file("", 12);
+    bad.name = b"x\xff".to_vec();
     let map = HashMap::from([(2, vec![dir("a", 10)]), (10, vec![bad])]);
     let walked = walk_map(map).unwrap();
-    assert_eq!(walked[1].path, "/a/x\u{FFFD}");
-    assert_eq!(walked[1].path_bytes, b"/a/x\xff");
+    assert_eq!(walked[1].components, vec![b"a".to_vec(), b"x\xff".to_vec()]);
+    assert!(matches!(
+        walked[1].entry.name_str(),
+        Err(ApfsError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        walked[1].path_str(),
+        Err(ApfsError::CorruptedData(_))
+    ));
+}
+
+#[test]
+fn path_str_rejects_slash_in_component() {
+    let map = HashMap::from([(2, vec![file("a/b", 10)])]);
+    let walked = walk_map(map).unwrap();
+    assert_eq!(walked[0].components, vec![b"a/b".to_vec()]);
+    assert_eq!(walked[0].entry.name_str().unwrap(), "a/b");
+    assert!(matches!(
+        walked[0].path_str(),
+        Err(ApfsError::CorruptedData(_))
+    ));
 }
 
 /// A directory record naming the root as its child used to recurse until the

@@ -34,7 +34,7 @@ fn test_synthetic_list_root() {
     let mut vol = HfsVolume::open(cursor).unwrap();
 
     let entries = vol.list_directory("/").unwrap();
-    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<String> = entries.iter().map(|e| e.name_str().unwrap()).collect();
     assert_eq!(names, vec!["hello.txt", "test.pkg"]);
 
     assert_eq!(entries[0].kind, EntryKind::File);
@@ -62,7 +62,7 @@ fn test_list_directory_records_match_list_directory() {
     for (r, entry) in records.iter().zip(&entries) {
         assert_eq!(r.name, entry.name);
         let crate::catalog::CatalogRecord::File(f) = &r.record else {
-            panic!("{} is not a file record", r.name);
+            panic!("{:04X?} is not a file record", r.name);
         };
         assert_eq!(f.file_id, entry.cnid);
         assert_eq!(f.data_fork.logical_size, entry.size);
@@ -131,8 +131,8 @@ fn test_synthetic_walk() {
 
     let entries = vol.walk().unwrap();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].path, "/hello.txt");
-    assert_eq!(entries[1].path, "/test.pkg");
+    assert_eq!(entries[0].path_str().unwrap(), "/hello.txt");
+    assert_eq!(entries[1].path_str().unwrap(), "/test.pkg");
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn test_synthetic_empty_file() {
 
     let entries = vol.list_directory("/").unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "empty.txt");
+    assert_eq!(entries[0].name_str().unwrap(), "empty.txt");
     assert_eq!(entries[0].size, 0);
 
     let data = vol.read_file("/empty.txt").unwrap();
@@ -371,14 +371,16 @@ fn test_list_directory_and_walk_agree_with_stat() {
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
 
     for entry in vol.list_directory("/").unwrap() {
-        let stat = vol.stat(&format!("/{}", entry.name)).unwrap();
-        assert_eq!(entry.size, stat.size, "{}", entry.name);
-        assert_eq!(entry.kind, stat.kind, "{}", entry.name);
+        let name = entry.name_str().unwrap();
+        let stat = vol.stat(&format!("/{name}")).unwrap();
+        assert_eq!(entry.size, stat.size, "{name}");
+        assert_eq!(entry.kind, stat.kind, "{name}");
     }
     for walked in vol.walk().unwrap() {
-        let stat = vol.stat(&walked.path).unwrap();
-        assert_eq!(walked.entry.size, stat.size, "{}", walked.path);
-        assert_eq!(walked.entry.kind, stat.kind, "{}", walked.path);
+        let path = walked.path_str().unwrap();
+        let stat = vol.stat(&path).unwrap();
+        assert_eq!(walked.entry.size, stat.size, "{path}");
+        assert_eq!(walked.entry.kind, stat.kind, "{path}");
     }
 }
 
@@ -642,7 +644,12 @@ fn walk_still_visits_nested_folders_in_order() {
     let image = with_catalog_records(&records);
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
-    let paths: Vec<String> = vol.walk().unwrap().into_iter().map(|e| e.path).collect();
+    let paths: Vec<String> = vol
+        .walk()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path_str().unwrap())
+        .collect();
     assert_eq!(paths, ["/a", "/a/b", "/z"]);
 }
 
@@ -663,16 +670,19 @@ fn nested_folder_with_slash_round_trips() {
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
     let walked = vol.walk().unwrap();
-    let paths: Vec<&str> = walked.iter().map(|e| e.path.as_str()).collect();
+    let paths: Vec<String> = walked.iter().map(|e| e.path_str().unwrap()).collect();
     assert_eq!(paths, ["/x:y", "/x:y/in"]);
     for entry in &walked {
-        assert_eq!(vol.stat(&entry.path).unwrap().cnid, entry.entry.cnid);
+        assert_eq!(
+            vol.stat(&entry.path_str().unwrap()).unwrap().cnid,
+            entry.entry.cnid
+        );
     }
     let names: Vec<String> = vol
         .list_directory("/x:y")
         .unwrap()
         .into_iter()
-        .map(|e| e.name)
+        .map(|e| e.name_str().unwrap())
         .collect();
     assert_eq!(names, ["in"]);
 }
@@ -1005,7 +1015,7 @@ fn large_block_volumes_open_and_read() {
             .list_directory("/")
             .unwrap()
             .into_iter()
-            .map(|e| e.name)
+            .map(|e| e.name_str().unwrap())
             .collect();
         assert_eq!(names, ["big.bin", "small.txt"]);
 
@@ -1078,12 +1088,17 @@ fn names_with_slash_are_presented_with_colon() {
         .list_directory("/")
         .unwrap()
         .into_iter()
-        .map(|e| e.name)
+        .map(|e| e.name_str().unwrap())
         .collect();
     assert_eq!(names, ["a/b", "c:d", "plain"]);
 
     // Paths swap '/' for ':', as macOS does.
-    let paths: Vec<String> = vol.walk().unwrap().into_iter().map(|e| e.path).collect();
+    let paths: Vec<String> = vol
+        .walk()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path_str().unwrap())
+        .collect();
     assert_eq!(paths, ["/a:b", "/c:d", "/plain"]);
 
     assert_eq!(vol.read_file("/a:b").unwrap(), b"slash");
@@ -1100,19 +1115,20 @@ fn names_with_slash_are_presented_with_colon() {
 fn walk_paths_round_trip() {
     let mut vol = HfsVolume::open(Cursor::new(slash_colon_image())).unwrap();
     for entry in vol.walk().unwrap() {
-        let stat = vol.stat(&entry.path).unwrap();
-        assert_eq!(stat.cnid, entry.entry.cnid, "{}", entry.path);
-        assert!(vol.exists(&entry.path).unwrap());
-        let data = vol.read_file(&entry.path).unwrap();
-        assert_eq!(data.len() as u64, entry.entry.size, "{}", entry.path);
+        let path = entry.path_str().unwrap();
+        let stat = vol.stat(&path).unwrap();
+        assert_eq!(stat.cnid, entry.entry.cnid, "{path}");
+        assert!(vol.exists(&path).unwrap());
+        let data = vol.read_file(&path).unwrap();
+        assert_eq!(data.len() as u64, entry.entry.size, "{path}");
         let (_, name) = crate::catalog::resolve_path(
             &mut vol.reader,
             &vol.header,
             &vol.catalog_btree_header,
-            &entry.path,
+            &path,
         )
         .unwrap();
-        assert_eq!(name, entry.entry.name);
+        assert_eq!(name, entry.entry.name_str().unwrap());
     }
 }
 
@@ -1162,47 +1178,92 @@ fn lookup_by_parent_and_raw_name() {
     .unwrap();
     assert_eq!(records.len(), 3);
     for listed in records {
-        let crate::catalog::CatalogRecord::File(listed_file) = listed.record else {
-            panic!("{} is not a file", listed.name);
+        let crate::catalog::CatalogRecord::File(ref listed_file) = listed.record else {
+            panic!("{:04X?} is not a file", listed.name);
         };
         let found = crate::catalog::lookup_catalog(
             &mut vol.reader,
             &vol.header,
             &vol.catalog_btree_header,
             crate::catalog::CNID_ROOT_FOLDER,
-            &listed.name,
+            &listed.name_str().unwrap(),
         )
         .unwrap();
         let Some(crate::catalog::CatalogRecord::File(found)) = found else {
-            panic!("{} not found by its raw name", listed.name);
+            panic!("{:04X?} not found by its raw name", listed.name);
         };
         assert_eq!(found.file_id, listed_file.file_id);
     }
 }
 
 #[test]
-fn undecodable_name_lists_lossily_and_does_not_resolve() {
-    // "a" plus an unpaired high surrogate. Listings decode names lossily
-    // (a known gap, TODO.md Tier 2); the path built from the lossy name
-    // must resolve to nothing rather than to some other file.
+fn undecodable_names_stay_distinct_and_keep_raw_utf16() {
     let mut builder = HfsPlusImageBuilder::new();
     builder
-        .add_file_utf16(&[0x0061, 0xD800], b"bad", 0o644)
+        .add_file_utf16(&[0x0061, 0xD800], b"bad1", 0o644)
+        .add_file_utf16(&[0x0061, 0xD801], b"bad2", 0o644)
+        .add_file(r"a\u{d800}", b"escaped", 0o644)
+        .add_file("a\u{FFFD}", b"fffd", 0o644)
         .add_file("ok", b"ok", 0o644);
     let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
-    let entries = vol.walk().unwrap();
-    assert_eq!(entries[0].entry.name, "a\u{FFFD}");
-    assert_eq!(entries[0].path, "/a\u{FFFD}");
+
+    let entries = vol.list_directory("/").unwrap();
+    let walked = vol.walk().unwrap();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(walked.len(), 5);
+
+    // Valid entries decode strictly without escaping backslashes.
+    let valid_names: Vec<String> = entries.iter().filter_map(|e| e.name_str().ok()).collect();
+    assert_eq!(valid_names, [r"a\u{d800}", "a\u{FFFD}", "ok"]);
+
+    for (raw, expected) in [
+        (&[0x0061, 0xD800][..], &b"bad1"[..]),
+        (&[0x0061, 0xD801][..], &b"bad2"[..]),
+    ] {
+        let entry = entries.iter().find(|e| e.name == raw).unwrap();
+        assert!(matches!(
+            entry.name_str(),
+            Err(crate::HfsPlusError::CorruptedData(_))
+        ));
+        let w = walked.iter().find(|w| w.entry.cnid == entry.cnid).unwrap();
+        assert_eq!(w.components, vec![raw.to_vec()]);
+        assert!(matches!(
+            w.path_str(),
+            Err(crate::HfsPlusError::CorruptedData(_))
+        ));
+        let found = crate::catalog::lookup_catalog_utf16(
+            &mut vol.reader,
+            &vol.header,
+            &vol.catalog_btree_header,
+            crate::catalog::CNID_ROOT_FOLDER,
+            &entry.name,
+        )
+        .unwrap();
+        assert!(matches!(
+            found,
+            Some(crate::catalog::CatalogRecord::File(f)) if f.file_id == entry.cnid
+        ));
+        assert_eq!(vol.read_file_by_id(entry.cnid).unwrap(), expected);
+        assert_eq!(vol.stat_by_id(entry.cnid).unwrap().cnid, entry.cnid);
+        let mut data = Vec::new();
+        vol.read_file_to_by_id(entry.cnid, &mut data).unwrap();
+        assert_eq!(data, expected);
+    }
+
+    // list_directory_by_id lists folders without going through a path, and
+    // rejects file or missing CNIDs.
+    let by_id = vol
+        .list_directory_by_id(crate::catalog::CNID_ROOT_FOLDER)
+        .unwrap();
+    assert_eq!(by_id.len(), 5);
     assert!(matches!(
-        vol.read_file(&entries[0].path),
+        vol.list_directory_by_id(entries[0].cnid),
+        Err(crate::HfsPlusError::NotADirectory(_))
+    ));
+    assert!(matches!(
+        vol.list_directory_by_id(9999),
         Err(crate::HfsPlusError::FileNotFound(_))
     ));
-    assert_eq!(vol.read_file("/ok").unwrap(), b"ok");
-    // By CNID, which needs no decoded name, the file reads.
-    let mut data = Vec::new();
-    vol.read_file_to_by_id(entries[0].entry.cnid, &mut data)
-        .unwrap();
-    assert_eq!(data, b"bad");
 }
 
 #[test]
@@ -1415,7 +1476,12 @@ fn read_by_id_matches_read_by_path() {
         let mut by_id = Vec::new();
         vol.read_file_to_by_id(entry.entry.cnid, &mut by_id)
             .unwrap();
-        assert_eq!(by_id, vol.read_file(&entry.path).unwrap(), "{}", entry.path);
+        assert_eq!(
+            by_id,
+            vol.read_file(&entry.path_str().unwrap()).unwrap(),
+            "{}",
+            entry.path_str().unwrap()
+        );
     }
     assert!(matches!(
         vol.read_file_to_by_id(crate::catalog::CNID_ROOT_FOLDER, Vec::new()),

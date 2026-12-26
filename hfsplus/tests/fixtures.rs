@@ -116,7 +116,7 @@ fn test_resolve_root_path() {
 
     let entries = list_directory(&mut reader, &vol, &catalog_header, CNID_ROOT_FOLDER).unwrap();
     let first = entries.first().expect("Root should have entries");
-    let path = format!("/{}", first.name);
+    let path = format!("/{}", first.name_str().unwrap());
     let (_record, _name) = resolve_path(&mut reader, &vol, &catalog_header, &path).unwrap();
 }
 /// Requires ../tests/hfsp.raw fixture. Run with `cargo test -- --ignored`.
@@ -170,10 +170,11 @@ fn test_walk_entries_agree_with_stat() {
     let entries = vol.walk().unwrap();
     let mut symlinks = 0usize;
     for entry in &entries {
-        let stat = vol.stat(&entry.path).unwrap();
-        assert_eq!(entry.entry.cnid, stat.cnid, "cnid of {}", entry.path);
-        assert_eq!(entry.entry.size, stat.size, "size of {}", entry.path);
-        assert_eq!(entry.entry.kind, stat.kind, "kind of {}", entry.path);
+        let path = entry.path_str().unwrap();
+        let stat = vol.stat(&path).unwrap();
+        assert_eq!(entry.entry.cnid, stat.cnid, "cnid of {path}");
+        assert_eq!(entry.entry.size, stat.size, "size of {path}");
+        assert_eq!(entry.entry.kind, stat.kind, "kind of {path}");
         if entry.entry.kind == EntryKind::Symlink {
             symlinks += 1;
         }
@@ -194,7 +195,7 @@ fn test_volume_name_matches_root_folder_record() {
     let under_root_parent =
         list_directory_records(&mut reader, &vol, &catalog_header, CNID_ROOT_PARENT).unwrap();
     assert_eq!(under_root_parent.len(), 1);
-    assert_eq!(under_root_parent[0].name, name);
+    assert_eq!(under_root_parent[0].name_str().unwrap(), name);
     assert_eq!(name, "Google Chrome");
 
     let file = std::fs::File::open("../tests/hfsp.raw").unwrap();

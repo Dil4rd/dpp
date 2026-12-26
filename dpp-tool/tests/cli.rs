@@ -77,25 +77,18 @@ fn fs_cat_and_extract_lzbitmap_files() {
     dpp_tool(&["fs", "extract", dmg, SUBTREE, "-o", out_str]);
     let (mut files, mut lzbitmap) = (0, 0);
     for entry in vol.walk().unwrap() {
-        let Some(rest) = entry
-            .path
-            .strip_prefix(SUBTREE)
-            .and_then(|r| r.strip_prefix('/'))
-        else {
+        let path = entry.path_str().unwrap();
+        let Some(rest) = path.strip_prefix(SUBTREE).and_then(|r| r.strip_prefix('/')) else {
             continue;
         };
         if entry.entry.kind != apfs::EntryKind::File {
             continue;
         }
         let extracted = std::fs::read(out.join(rest)).unwrap_or_else(|e| panic!("{rest}: {e}"));
-        assert!(
-            extracted == vol.read_file(&entry.path).unwrap(),
-            "{}",
-            entry.path
-        );
+        assert!(extracted == vol.read_file(&path).unwrap(), "{path}");
         files += 1;
         if vol
-            .stat(&entry.path)
+            .stat(&path)
             .unwrap()
             .compression
             .is_some_and(|h| matches!(h.compression_type, 13 | 14))

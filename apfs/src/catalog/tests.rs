@@ -239,24 +239,6 @@ mod byte_names {
     }
 }
 
-#[test]
-fn display_names_are_distinct_for_distinct_bytes() {
-    let cases: [(&[u8], &str); 7] = [
-        ("caf\u{e9}".as_bytes(), "caf\u{e9}"),
-        (b"x\xff", r"x\xff"),
-        (b"x\xfe", r"x\xfe"),
-        // The text of an escape is not an escape.
-        (br"x\xff", r"x\\xff"),
-        (br"a\b", r"a\\b"),
-        (b"a/b", r"a\x2fb"),
-        // A truncated sequence escapes byte by byte.
-        (b"\xe2\x82z", r"\xe2\x82z"),
-    ];
-    for (bytes, shown) in cases {
-        assert_eq!(display_name(bytes), shown, "{bytes:?}");
-    }
-}
-
 mod large_tree {
     use super::*;
     use crate::stats;
@@ -432,7 +414,7 @@ mod inode_and_xattr {
             assert_eq!(
                 xattr,
                 Some(XattrValue::Embedded(target(entry.oid))),
-                "{}",
+                "{:?}",
                 entry.name
             );
         }

@@ -145,7 +145,9 @@ pub(crate) fn run(
             let entries = fs.walk()?;
             let pkg_files: Vec<_> = entries
                 .iter()
-                .filter(|e| e.entry.kind == dpp::FsEntryKind::File && e.path.ends_with(".pkg"))
+                .filter(|e| {
+                    e.entry.kind == dpp::FsEntryKind::File && e.display_path().ends_with(".pkg")
+                })
                 .collect();
             spinner_done(&format!(" ({})", format_duration(t.elapsed())));
 
@@ -158,7 +160,7 @@ pub(crate) fn run(
                     let connector = if i == pkg_files.len() - 1 { ELBOW } else { TEE };
                     outln!(
                         "  {d}{connector}{r} {b}{}{r}  {d}{}{r}",
-                        pkg.path,
+                        pkg.display_path(),
                         format_size(pkg.entry.size),
                     );
                 }

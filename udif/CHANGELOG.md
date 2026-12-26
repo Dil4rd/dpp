@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   parallel, instead of failing with `Unsupported` (#29). The decoder is
   bounded: a length past the block or a match before its start is an error.
 
+### Fixed
+
+- A closed deeply nested XML plist subtree followed by a parse error dropped
+  recursively inside `plist::Value::from_reader`, aborting the process.
+  `parse_plist` now accepts XML plists only and rejects nesting deeper than 64
+  elements before parsing.
+
 ## [0.7.0] - 2026-12-23
 
 ### Changed

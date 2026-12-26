@@ -1210,33 +1210,195 @@ pub struct CompressionInfo {
     pub adc_blocks: u32,
 }
 
-/// Parse the DMG plist to extract partition info.
+/// Maximum element nesting depth accepted in a DMG XML plist.
 ///
-/// Nesting depth is bounded by the input, not by a limit, so this neither
-/// rejects deep plists nor recurses on them. The event-based reader builds the
-/// tree with an explicit stack, and `drop_iteratively` frees it the same way.
-/// `plist::from_bytes` would recurse once per nesting level and overflow the
-/// stack, aborting the process.
-fn parse_plist(plist_data: &[u8]) -> Result<Vec<PartitionEntry>> {
-    let plist = plist::Value::from_reader(std::io::Cursor::new(plist_data))
-        .map_err(|e| DppError::InvalidPlist(format!("plist parse error: {}", e)))?;
+/// Real UDIF plists nest 6 elements deep; 64 leaves wide headroom while
+/// bounding recursive drops inside `plist::Value::from_reader_xml` on parse
+/// errors to at most 64 stack frames.
+const MAX_PLIST_DEPTH: usize = 64;
 
-    let result = partitions_from_plist(&plist);
-    drop_iteratively(plist);
-    result
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Free a plist value without recursing: children move onto an explicit stack,
-/// so dropping a deeply nested value uses constant stack.
-fn drop_iteratively(root: plist::Value) {
-    let mut pending = vec![root];
-    while let Some(value) = pending.pop() {
-        match value {
-            plist::Value::Array(items) => pending.extend(items),
-            plist::Value::Dictionary(dict) => pending.extend(dict.into_iter().map(|(_, v)| v)),
-            _ => {}
+fn is_xml_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Skip from the byte after `<!` past the closing `>` of a declaration such
+/// as `<!DOCTYPE ...>`, respecting quotes, `[...]` internal subsets, and
+/// comments inside the internal subset.
+fn skip_xml_decl(xml: &[u8], mut i: usize) -> Result<usize> {
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+
+    while i < xml.len() {
+        let b = xml[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 && xml[i..].starts_with(b"<!--") {
+            let end = find_bytes(&xml[i + 4..], b"-->")
+                .ok_or_else(|| DppError::InvalidPlist("unterminated XML comment".into()))?;
+            i = i + 4 + end + 3;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'>' if bracket_depth == 0 => return Ok(i + 1),
+            _ => i += 1,
         }
     }
+
+    Err(DppError::InvalidPlist(
+        "unterminated XML declaration".into(),
+    ))
+}
+
+/// Verify that XML element nesting never exceeds `max_depth` before handing
+/// the bytes to the `plist` crate, whose internal builder drops completed
+/// subtrees recursively on parse errors.
+fn check_xml_nesting_depth(xml: &[u8], max_depth: usize) -> Result<()> {
+    let mut stack: Vec<&[u8]> = Vec::new();
+    let mut i = 0;
+
+    while let Some(rel) = xml[i..].iter().position(|&b| b == b'<') {
+        i += rel;
+        let rest = &xml[i..];
+
+        if rest.starts_with(b"<!--") {
+            let end = find_bytes(&rest[4..], b"-->")
+                .ok_or_else(|| DppError::InvalidPlist("unterminated XML comment".into()))?;
+            i += 4 + end + 3;
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            let end = find_bytes(&rest[9..], b"]]>")
+                .ok_or_else(|| DppError::InvalidPlist("unterminated CDATA section".into()))?;
+            i += 9 + end + 3;
+            continue;
+        }
+        if rest.starts_with(b"<?") {
+            let end = find_bytes(&rest[2..], b"?>").ok_or_else(|| {
+                DppError::InvalidPlist("unterminated processing instruction".into())
+            })?;
+            i += 2 + end + 2;
+            continue;
+        }
+        if rest.starts_with(b"<!") {
+            i = skip_xml_decl(xml, i + 2)?;
+            continue;
+        }
+        if rest.starts_with(b"</") {
+            let mut j = i + 2;
+            let name_start = j;
+            while j < xml.len() && !is_xml_whitespace(xml[j]) && xml[j] != b'>' {
+                j += 1;
+            }
+            let name = &xml[name_start..j];
+            while j < xml.len() && is_xml_whitespace(xml[j]) {
+                j += 1;
+            }
+            if name.is_empty() || xml.get(j) != Some(&b'>') {
+                return Err(DppError::InvalidPlist("malformed closing XML tag".into()));
+            }
+            if stack.pop() != Some(name) {
+                return Err(DppError::InvalidPlist("mismatched closing XML tag".into()));
+            }
+            i = j + 1;
+            continue;
+        }
+
+        // Start tag or self-closing tag.
+        let mut j = i + 1;
+        let name_start = j;
+        while j < xml.len() && !is_xml_whitespace(xml[j]) && xml[j] != b'/' && xml[j] != b'>' {
+            j += 1;
+        }
+        let name = &xml[name_start..j];
+        if name.is_empty() {
+            return Err(DppError::InvalidPlist("malformed opening XML tag".into()));
+        }
+
+        let mut quote: Option<u8> = None;
+        let mut prev_unquoted: Option<u8> = None;
+        let mut closed = false;
+        while j < xml.len() {
+            let b = xml[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                    prev_unquoted = None;
+                }
+                j += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    prev_unquoted = None;
+                    j += 1;
+                }
+                b'<' => {
+                    return Err(DppError::InvalidPlist(
+                        "unexpected '<' in XML start tag".into(),
+                    ));
+                }
+                b'>' => {
+                    closed = true;
+                    break;
+                }
+                other => {
+                    prev_unquoted = Some(other);
+                    j += 1;
+                }
+            }
+        }
+        if !closed {
+            return Err(DppError::InvalidPlist("unterminated XML start tag".into()));
+        }
+        let self_closing = prev_unquoted == Some(b'/');
+        if stack.len() >= max_depth {
+            return Err(DppError::InvalidPlist(format!(
+                "XML nesting depth exceeds limit of {max_depth} elements"
+            )));
+        }
+        if !self_closing {
+            stack.push(name);
+        }
+        i = j + 1;
+    }
+
+    Ok(())
+}
+
+/// Parse the DMG XML plist to extract partition info.
+///
+/// Only XML plists are accepted (UDIF koly plists are XML by specification), and
+/// nesting depth is capped at `MAX_PLIST_DEPTH` before parsing so an error
+/// inside `plist::Value::from_reader_xml` cannot trigger a deep recursive drop
+/// in its internal builder.
+fn parse_plist(plist_data: &[u8]) -> Result<Vec<PartitionEntry>> {
+    check_xml_nesting_depth(plist_data, MAX_PLIST_DEPTH)?;
+    let plist = plist::Value::from_reader_xml(std::io::Cursor::new(plist_data))
+        .map_err(|e| DppError::InvalidPlist(format!("plist parse error: {}", e)))?;
+
+    partitions_from_plist(&plist)
 }
 
 fn partitions_from_plist(plist: &plist::Value) -> Result<Vec<PartitionEntry>> {
@@ -1322,6 +1484,18 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn assert_plist_depth_error(err: DppError) {
+        assert!(
+            matches!(
+                &err,
+                DppError::InvalidPlist(msg)
+                    if msg.contains("nesting depth")
+                        && msg.contains(&MAX_PLIST_DEPTH.to_string())
+            ),
+            "expected clear depth-limit InvalidPlist error, got {err:?}"
+        );
+    }
+
     /// A plist nested far deeper than the old serde path could parse. It has no
     /// resource fork, so it must fail with `InvalidPlist`, not overflow the
     /// stack. The 256 KiB thread stack is far below what recursion would need.
@@ -1341,7 +1515,7 @@ mod tests {
             .join()
             .expect("parse_plist must not panic or overflow the stack");
 
-        assert!(matches!(result, Err(DppError::InvalidPlist(_))));
+        assert_plist_depth_error(result.unwrap_err());
     }
 
     /// A minimal image: the plist at offset 0, then a koly trailer describing it.
@@ -1430,7 +1604,87 @@ mod tests {
             .join()
             .expect("parse_plist must not panic or overflow the stack");
 
-        assert!(matches!(result, Err(DppError::InvalidPlist(_))));
+        assert_plist_depth_error(result.unwrap_err());
+    }
+
+    /// A closed deep subtree inside a dict followed by a parse error used to
+    /// drop recursively inside `plist::Value::from_reader` and abort the
+    /// process before `drop_iteratively` could run.
+    #[test]
+    fn parse_plist_survives_closed_deep_subtree_then_error() {
+        const DEPTH: usize = 500_000;
+        let mut xml = String::with_capacity(DEPTH * 15 + 128);
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">");
+        xml.push_str("<dict><key>a</key>");
+        xml.push_str(&"<array>".repeat(DEPTH));
+        xml.push_str(&"</array>".repeat(DEPTH));
+        xml.push_str("<integer>1</integer></dict></plist>");
+
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || parse_plist(xml.as_bytes()).map(|_| ()))
+            .expect("spawn")
+            .join()
+            .expect("parse_plist must not panic or overflow the stack");
+
+        assert_plist_depth_error(result.unwrap_err());
+    }
+
+    /// Edge cases must not fool the depth pre-check, and non-XML plists
+    /// (binary and ASCII) must be rejected.
+    #[test]
+    fn parse_plist_rejects_deep_nesting_with_xml_edge_cases() {
+        let fake_closes = format!(
+            "{}{}{}{}<integer>1</integer>{}",
+            "<array>".repeat(MAX_PLIST_DEPTH + 5),
+            "<!-- </array> -->",
+            "<![CDATA[ </array> ]]>",
+            "<dict x=\"></array>\">",
+            "</dict>".to_string() + &"</array>".repeat(MAX_PLIST_DEPTH + 5),
+        );
+        let xml = format!("<?xml version=\"1.0\"?><plist version=\"1.0\">{fake_closes}</plist>");
+        assert_plist_depth_error(parse_plist(xml.as_bytes()).unwrap_err());
+
+        let namespaced = format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\">{}{}</plist>",
+            "<ns:array>".repeat(MAX_PLIST_DEPTH + 5),
+            "</ns:array>".repeat(MAX_PLIST_DEPTH + 5),
+        );
+        assert_plist_depth_error(parse_plist(namespaced.as_bytes()).unwrap_err());
+
+        let self_closing_at_limit = format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\">{}<array/>{}</plist>",
+            "<array>".repeat(MAX_PLIST_DEPTH),
+            "</array>".repeat(MAX_PLIST_DEPTH),
+        );
+        assert_plist_depth_error(parse_plist(self_closing_at_limit.as_bytes()).unwrap_err());
+
+        // Binary plist header/payload and ASCII plist are rejected (XML only).
+        assert!(matches!(
+            parse_plist(b"bplist00\x00\x00\x00\x00\x00\x00\x00\x00"),
+            Err(DppError::InvalidPlist(_))
+        ));
+        assert!(matches!(
+            parse_plist(b"{ a = (((1))); }"),
+            Err(DppError::InvalidPlist(_))
+        ));
+    }
+
+    /// Valid XML constructs (PI, DOCTYPE with internal subset, comments, quoted
+    /// `>` and `/`, self-closing tags) must pass the depth pre-check.
+    #[test]
+    fn check_xml_nesting_depth_accepts_valid_xml_constructs() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\" ",
+            "[ <!-- ]> --> <!ENTITY x \"y\"> ]>",
+            "<!-- <array><array><array> -->",
+            "<plist version=\"1.0\">",
+            "<dict a=\">\" b=\"/\"><key>ok</key><true/><key>empty</key><array/></dict>",
+            "</plist>",
+        );
+        check_xml_nesting_depth(xml.as_bytes(), MAX_PLIST_DEPTH).unwrap();
     }
 
     /// A length far beyond the input must fail promptly, not allocate it. If the

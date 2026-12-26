@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `MAX_WALK_PATH_BYTES` (128 MiB) and `MAX_DECMPFS_XATTR_BYTES` (64 KiB).
+
+### Fixed
+
+- `ForkReader::seek` uses `u64::checked_add_signed` instead of `as i64` casts
+  and unchecked addition, eliminating overflow on large offsets or sizes.
+- `HfsVolume::walk` caps cumulative path bytes at `MAX_WALK_PATH_BYTES`,
+  preventing memory amplification in deep catalogs with many leaves.
+- `com.apple.decmpfs` fork-type attributes larger than `MAX_DECMPFS_XATTR_BYTES`
+  are rejected with `CorruptedData`, and listings and `stat` read only the
+  16-byte header instead of buffering up to `max_in_memory`.
+- `catalog::list_directory_records` and `find_leaf_for_parent` validate index
+  key order, reject non-leaf or empty continuation nodes and corrupt keys, and
+  stop misdirected indexes after the starting leaf instead of scanning
+  quadratically.
+- `attributes::lookup_extents` formats the original `&str` attribute name on
+  error instead of calling `String::from_utf16_lossy`.
+- Added `#![forbid(unsafe_code)]` to enforce the crate's unsafe-free invariant.
+
 ## [0.6.1] - 2026-12-23
 
 ### Changed

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod attributes;
 pub mod btree;
 pub mod catalog;
@@ -28,6 +30,22 @@ use std::io::{Read, Seek, Write};
 /// its ancestors' path, so an unbounded depth costs quadratic memory in a
 /// crafted tree; real volumes stay far shallower.
 pub const MAX_WALK_DEPTH: usize = 1024;
+
+/// Largest cumulative path bytes [`HfsVolume::walk`] will retain across all
+/// entries. Each entry carries its full path, so a deep tree with many leaves
+/// can amplify a small catalog into gigabytes even under [`MAX_WALK_DEPTH`].
+pub const MAX_WALK_PATH_BYTES: usize = 128 << 20; // 128 MiB
+
+/// Largest `com.apple.decmpfs` extended attribute value this reader will
+/// buffer. macOS caps inline `decmpfs` attributes at 3802 bytes
+/// (`MAX_DECMPFS_XATTR_SIZE`); 64 KiB leaves wide headroom while stopping a
+/// crafted fork-type `com.apple.decmpfs` attribute from buffering gigabytes
+/// during listings or decompression.
+pub const MAX_DECMPFS_XATTR_BYTES: u64 = 64 << 10;
+
+/// Fixed `com.apple.decmpfs` header length (`magic`, `compression_type`,
+/// `uncompressed_size`).
+const DECMPFS_HEADER_BYTES: u64 = 16;
 
 /// Entry kind in the filesystem
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,10 +318,63 @@ impl<R: Read + Seek> HfsVolume<R> {
         }
     }
 
+    /// Read `com.apple.decmpfs`, rejecting fork-type values over
+    /// [`MAX_DECMPFS_XATTR_BYTES`]. When `header_only` is set, a fork-type
+    /// attribute is capped to its 16-byte header so listings and `stat` avoid
+    /// reading the full payload.
+    fn read_decmpfs_xattr(&mut self, file_id: u32, header_only: bool) -> Result<Option<Vec<u8>>> {
+        let Some(attributes) = self.attributes_btree()? else {
+            return Ok(None);
+        };
+        match attributes::lookup(&mut self.reader, &attributes, file_id, cmpfs::XATTR_NAME)? {
+            None => Ok(None),
+            Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
+            Some(attributes::AttrValue::Fork(mut fork)) => {
+                if fork.logical_size > MAX_DECMPFS_XATTR_BYTES {
+                    return Err(HfsPlusError::CorruptedData(format!(
+                        "file {file_id}: com.apple.decmpfs attribute declares {} bytes, \
+                         exceeding the {MAX_DECMPFS_XATTR_BYTES}-byte limit",
+                        fork.logical_size
+                    )));
+                }
+                if let Some(limit) = self.max_in_memory
+                    && fork.logical_size > limit
+                {
+                    return Err(HfsPlusError::OutputTooLarge {
+                        size: fork.logical_size,
+                        limit,
+                    });
+                }
+                if header_only {
+                    fork.logical_size = fork.logical_size.min(DECMPFS_HEADER_BYTES);
+                }
+                let mut data = Vec::new();
+                extents::read_fork_with(
+                    &mut self.reader,
+                    self.header.block_size,
+                    &fork,
+                    file_id,
+                    self.max_in_memory,
+                    &mut data,
+                    |reader, start| {
+                        attributes::lookup_extents(
+                            reader,
+                            &attributes,
+                            file_id,
+                            cmpfs::XATTR_NAME,
+                            start,
+                        )
+                    },
+                )?;
+                Ok(Some(data))
+            }
+        }
+    }
+
     /// The `com.apple.decmpfs` header of a transparently compressed file, or
     /// `None` when the file stores its bytes in the data fork as usual.
     fn compression(&mut self, file_id: u32) -> Result<Option<CompressionHeader>> {
-        let Some(attr) = self.read_xattr(file_id, cmpfs::XATTR_NAME)? else {
+        let Some(attr) = self.read_decmpfs_xattr(file_id, true)? else {
             return Ok(None);
         };
         Ok(Some(CompressionHeader::parse(&attr)?))
@@ -335,7 +406,7 @@ impl<R: Read + Seek> HfsVolume<R> {
         }
 
         let attr = self
-            .read_xattr(file_record.file_id, cmpfs::XATTR_NAME)?
+            .read_decmpfs_xattr(file_record.file_id, false)?
             .ok_or_else(|| {
                 HfsPlusError::CorruptedData(format!(
                     "file {} lost its decmpfs attribute",
@@ -564,12 +635,20 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Paths swap `/` in names for `:`; see [`WalkEntry::path`].
     ///
     /// Fails with [`HfsPlusError::CorruptedData`] on a folder that appears
-    /// twice in the tree (a cycle) or nests deeper than [`MAX_WALK_DEPTH`],
-    /// and on a folder where two entries share a path component, such as
-    /// `a/b` and `a:b` (both `a:b`).
+    /// twice in the tree (a cycle), nests deeper than [`MAX_WALK_DEPTH`],
+    /// exceeds [`MAX_WALK_PATH_BYTES`] of cumulative path data, or holds two
+    /// entries sharing a path component such as `a/b` and `a:b` (both `a:b`).
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>> {
+        self.walk_with_max_path_bytes(MAX_WALK_PATH_BYTES)
+    }
+
+    pub(crate) fn walk_with_max_path_bytes(
+        &mut self,
+        max_path_bytes: usize,
+    ) -> Result<Vec<WalkEntry>> {
         let mut entries = Vec::new();
         let mut visited = HashSet::from([catalog::CNID_ROOT_FOLDER]);
+        let mut total_path_bytes: usize = 0;
         // One frame per open folder: its remaining entries and its path.
         // Iterating instead of recursing keeps a deep tree off the call stack.
         let mut stack = vec![(
@@ -586,6 +665,14 @@ impl<R: Read + Seek> HfsVolume<R> {
                 "{parent_path}/{}",
                 catalog::name_to_path_component(&entry.name)
             );
+            total_path_bytes = total_path_bytes
+                .checked_add(path.len())
+                .filter(|&n| n <= max_path_bytes)
+                .ok_or_else(|| {
+                    HfsPlusError::CorruptedData(format!(
+                        "walk path data exceeds the {max_path_bytes}-byte limit"
+                    ))
+                })?;
             let folder = (entry.kind == EntryKind::Directory).then_some(entry.cnid);
             entries.push(WalkEntry {
                 path: path.clone(),

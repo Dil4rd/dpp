@@ -58,9 +58,10 @@ pub enum EntryKind {
 /// A directory entry returned by list_directory
 #[derive(Debug, Clone)]
 pub struct DirEntry {
-    /// File or folder name, as stored on disk. It may contain `/`; use
-    /// [`catalog::name_to_path_component`] to join it into a path.
-    pub name: String,
+    /// Raw UTF-16 code units as stored in the catalog key. Use
+    /// [`Self::name_str`] for strict UTF-16 decoding or [`Self::cnid`] as the
+    /// catalog identity.
+    pub name: Vec<u16>,
     /// Catalog Node ID
     pub cnid: u32,
     /// Entry type
@@ -71,6 +72,19 @@ pub struct DirEntry {
     pub create_date: u32,
     /// HFS+ modification date
     pub modify_date: u32,
+}
+
+impl DirEntry {
+    /// Decode the stored UTF-16 name strictly, failing loudly if it contains
+    /// unpaired surrogates.
+    pub fn name_str(&self) -> Result<String> {
+        String::from_utf16(&self.name).map_err(|_| {
+            HfsPlusError::CorruptedData(format!(
+                "entry CNID {} has invalid UTF-16 name: {:04X?}",
+                self.cnid, self.name
+            ))
+        })
+    }
 }
 
 /// HFS+ permissions (BSD-style)
@@ -111,16 +125,32 @@ pub struct XattrEntry {
     pub kind: XattrKind,
 }
 
-/// Entry from walk() — includes full path
+/// Entry from walk() — includes raw UTF-16 path components
 #[derive(Debug, Clone)]
 pub struct WalkEntry {
-    /// Absolute path, each component as [`catalog::name_to_path_component`]
-    /// presents it: a `/` in a name appears as `:`, as on macOS. The path
-    /// resolves back to this entry through [`HfsVolume::stat`] and the other
-    /// path-taking methods, except for the cases [`catalog::resolve_path`]
-    /// lists and names that are not valid UTF-16 (decoded lossily).
-    pub path: String,
+    /// Raw UTF-16 code units of each path component from the volume root.
+    pub components: Vec<Vec<u16>>,
     pub entry: DirEntry,
+}
+
+impl WalkEntry {
+    /// Format the walked path strictly as a `/`-separated UTF-8 string
+    /// (swapping `/` inside a component to `:`, as macOS does). Fails loudly
+    /// if any component contains unpaired UTF-16 surrogates.
+    pub fn path_str(&self) -> Result<String> {
+        let mut out = String::new();
+        for comp in &self.components {
+            let s = String::from_utf16(comp).map_err(|_| {
+                HfsPlusError::CorruptedData(format!(
+                    "entry CNID {} has invalid UTF-16 path component: {:04X?}",
+                    self.entry.cnid, comp
+                ))
+            })?;
+            out.push('/');
+            out.push_str(&catalog::name_to_path_component(&s));
+        }
+        Ok(out)
+    }
 }
 
 /// Pair each attribute name with its kind.
@@ -232,6 +262,24 @@ impl<R: Read + Seek> HfsVolume<R> {
         self.list_folder(cnid)
     }
 
+    /// [`Self::list_directory`] for the folder with catalog node ID `cnid`, as
+    /// [`DirEntry::cnid`] reports it. No path is involved, so this lists any
+    /// folder, whatever its name.
+    pub fn list_directory_by_id(&mut self, cnid: u32) -> Result<Vec<DirEntry>> {
+        if cnid != catalog::CNID_ROOT_FOLDER {
+            let record = catalog::lookup_by_id(
+                &mut self.reader,
+                &self.header,
+                &self.catalog_btree_header,
+                cnid,
+            )?;
+            if !matches!(record, catalog::CatalogRecord::Folder(_)) {
+                return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
+            }
+        }
+        self.list_folder(cnid)
+    }
+
     /// Make listed sizes agree with `stat`: a compressed file's data fork is
     /// empty, so its listed size is the decmpfs header's uncompressed size,
     /// exactly as `stat` reports it.
@@ -268,7 +316,34 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// that name.
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
         let file_id = self.resolve_path_to_cnid(path)?;
-        self.read_xattr(file_id, name)
+        self.get_xattr_by_id(file_id, name)
+    }
+
+    /// [`Self::get_xattr`] for the entry with catalog node ID `cnid`, as
+    /// [`DirEntry::cnid`] reports it.
+    pub fn get_xattr_by_id(&mut self, cnid: u32, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(attributes) = self.attributes_btree()? else {
+            return Ok(None);
+        };
+        match attributes::lookup(&mut self.reader, &attributes, cnid, name)? {
+            None => Ok(None),
+            Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
+            Some(attributes::AttrValue::Fork(fork)) => {
+                let mut data = Vec::new();
+                extents::read_fork_with(
+                    &mut self.reader,
+                    self.header.block_size,
+                    &fork,
+                    cnid,
+                    self.max_in_memory,
+                    &mut data,
+                    |reader, start| {
+                        attributes::lookup_extents(reader, &attributes, cnid, name, start)
+                    },
+                )?;
+                Ok(Some(data))
+            }
+        }
     }
 
     /// Every extended attribute on a file or directory, classified.
@@ -286,36 +361,17 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// `com.apple.ResourceFork`; see [`FileStat::resource_fork_size`].
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<XattrEntry>> {
         let file_id = self.resolve_path_to_cnid(path)?;
+        self.list_xattrs_by_id(file_id)
+    }
+
+    /// [`Self::list_xattrs`] for the entry with catalog node ID `cnid`, as
+    /// [`DirEntry::cnid`] reports it.
+    pub fn list_xattrs_by_id(&mut self, cnid: u32) -> Result<Vec<XattrEntry>> {
         let Some(attributes) = self.attributes_btree()? else {
             return Ok(Vec::new());
         };
-        let names = attributes::list_names(&mut self.reader, &attributes, file_id)?;
+        let names = attributes::list_names(&mut self.reader, &attributes, cnid)?;
         Ok(classify(names))
-    }
-
-    fn read_xattr(&mut self, file_id: u32, name: &str) -> Result<Option<Vec<u8>>> {
-        let Some(attributes) = self.attributes_btree()? else {
-            return Ok(None);
-        };
-        match attributes::lookup(&mut self.reader, &attributes, file_id, name)? {
-            None => Ok(None),
-            Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
-            Some(attributes::AttrValue::Fork(fork)) => {
-                let mut data = Vec::new();
-                extents::read_fork_with(
-                    &mut self.reader,
-                    self.header.block_size,
-                    &fork,
-                    file_id,
-                    self.max_in_memory,
-                    &mut data,
-                    |reader, start| {
-                        attributes::lookup_extents(reader, &attributes, file_id, name, start)
-                    },
-                )?;
-                Ok(Some(data))
-            }
-        }
     }
 
     /// Read `com.apple.decmpfs`, rejecting fork-type values over
@@ -473,17 +529,37 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Fails with [`HfsPlusError::OutputTooLarge`] for a file larger than the
     /// in-memory limit; see [`Self::set_max_in_memory`].
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        let file_record = self.resolve_path_to_file(path)?;
+        self.read_record(&file_record, path)
+    }
+
+    /// [`Self::read_file`] for the file with catalog node ID `cnid`, as
+    /// [`DirEntry::cnid`] reports it. No path is involved, so this reads any
+    /// listed file, whatever its name.
+    pub fn read_file_by_id(&mut self, cnid: u32) -> Result<Vec<u8>> {
+        let record = catalog::lookup_by_id(
+            &mut self.reader,
+            &self.header,
+            &self.catalog_btree_header,
+            cnid,
+        )?;
+        let catalog::CatalogRecord::File(file_record) = record else {
+            return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
+        };
+        self.read_record(&file_record, &format!("CNID {cnid}"))
+    }
+
+    fn read_record(&mut self, file_record: &catalog::CatalogFile, label: &str) -> Result<Vec<u8>> {
+        let compression = self.compression(file_record.file_id)?;
         if let Some(limit) = self.max_in_memory {
-            let size = self.stat(path)?.size;
+            let size =
+                compression.map_or(file_record.data_fork.logical_size, |h| h.uncompressed_size);
             if size > limit {
                 return Err(HfsPlusError::OutputTooLarge { size, limit });
             }
         }
-
-        let file_record = self.resolve_path_to_file(path)?;
-
-        if let Some(header) = self.compression(file_record.file_id)? {
-            return self.read_compressed(&file_record, &header);
+        if let Some(header) = compression {
+            return self.read_compressed(file_record, &header);
         }
 
         let declared_size = file_record.data_fork.logical_size;
@@ -496,7 +572,7 @@ impl<R: Read + Seek> HfsVolume<R> {
 
         if bytes_read != declared_size {
             return Err(HfsPlusError::CorruptedData(format!(
-                "file {path:?} declares {declared_size} bytes but only {bytes_read} \
+                "file {label:?} declares {declared_size} bytes but only {bytes_read} \
                  could be read; its extent chain ends early"
             )));
         }
@@ -577,6 +653,22 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Get metadata for a file or directory
     pub fn stat(&mut self, path: &str) -> Result<FileStat> {
         let (record, _name) = self.resolve_path_to_record(path)?;
+        self.stat_record(record)
+    }
+
+    /// [`Self::stat`] for the entry with catalog node ID `cnid`, as
+    /// [`DirEntry::cnid`] reports it.
+    pub fn stat_by_id(&mut self, cnid: u32) -> Result<FileStat> {
+        let record = catalog::lookup_by_id(
+            &mut self.reader,
+            &self.header,
+            &self.catalog_btree_header,
+            cnid,
+        )?;
+        self.stat_record(record)
+    }
+
+    fn stat_record(&mut self, record: catalog::CatalogRecord) -> Result<FileStat> {
         match record {
             catalog::CatalogRecord::File(f) => {
                 // A compressed file's data fork is empty; the real length is
@@ -632,7 +724,8 @@ impl<R: Read + Seek> HfsVolume<R> {
 
     /// Walk every entry under the root, depth first: each folder's entries in
     /// catalog order, each subfolder's contents straight after the subfolder.
-    /// Paths swap `/` in names for `:`; see [`WalkEntry::path`].
+    /// Entries keep raw UTF-16 path components; see [`WalkEntry::path_str`]
+    /// for strict string paths.
     ///
     /// Fails with [`HfsPlusError::CorruptedData`] on a folder that appears
     /// twice in the tree (a cycle), nests deeper than [`MAX_WALK_DEPTH`],
@@ -649,51 +742,58 @@ impl<R: Read + Seek> HfsVolume<R> {
         let mut entries = Vec::new();
         let mut visited = HashSet::from([catalog::CNID_ROOT_FOLDER]);
         let mut total_path_bytes: usize = 0;
-        // One frame per open folder: its remaining entries and its path.
+        // One frame per open folder: its remaining entries, its components,
+        // and the UTF-16 byte length of those components.
         // Iterating instead of recursing keeps a deep tree off the call stack.
         let mut stack = vec![(
             self.list_folder(catalog::CNID_ROOT_FOLDER)?.into_iter(),
-            String::new(),
+            Vec::<Vec<u16>>::new(),
+            0usize,
         )];
 
-        while let Some((pending, parent_path)) = stack.last_mut() {
+        while let Some((pending, parent_components, parent_bytes)) = stack.last_mut() {
             let Some(entry) = pending.next() else {
                 stack.pop();
                 continue;
             };
-            let path = format!(
-                "{parent_path}/{}",
-                catalog::name_to_path_component(&entry.name)
-            );
-            total_path_bytes = total_path_bytes
-                .checked_add(path.len())
+            let entry_bytes = entry
+                .name
+                .len()
+                .checked_mul(2)
+                .and_then(|n| parent_bytes.checked_add(n));
+            total_path_bytes = entry_bytes
+                .and_then(|n| total_path_bytes.checked_add(n))
                 .filter(|&n| n <= max_path_bytes)
                 .ok_or_else(|| {
                     HfsPlusError::CorruptedData(format!(
                         "walk path data exceeds the {max_path_bytes}-byte limit"
                     ))
                 })?;
+            let mut components = Vec::with_capacity(parent_components.len() + 1);
+            components.extend_from_slice(parent_components);
+            components.push(entry.name.clone());
             let folder = (entry.kind == EntryKind::Directory).then_some(entry.cnid);
-            entries.push(WalkEntry {
-                path: path.clone(),
-                entry,
-            });
 
             let Some(cnid) = folder else {
+                entries.push(WalkEntry { components, entry });
                 continue;
             };
             if !visited.insert(cnid) {
                 return Err(HfsPlusError::CorruptedData(format!(
-                    "folder {cnid} at {path:?} also appears higher in the tree"
+                    "folder {cnid} also appears higher in the tree"
                 )));
             }
             if stack.len() >= MAX_WALK_DEPTH {
                 return Err(HfsPlusError::CorruptedData(format!(
-                    "{path:?} nests deeper than {MAX_WALK_DEPTH} folders"
+                    "folder {cnid} nests deeper than {MAX_WALK_DEPTH} folders"
                 )));
             }
+            entries.push(WalkEntry {
+                components: components.clone(),
+                entry,
+            });
             let children = self.list_folder(cnid)?;
-            stack.push((children.into_iter(), path));
+            stack.push((children.into_iter(), components, entry_bytes.unwrap_or(0)));
         }
 
         Ok(entries)
@@ -756,8 +856,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     }
 
     /// Fail when two entries of folder `cnid` would have the same path
-    /// component: `a/b` and `a:b` both present as `a:b`, two names that are
-    /// not valid UTF-16 can decode to the same string, and on a
+    /// component: `a/b` and `a:b` both present as `a:b`, and on a
     /// case-insensitive volume the components compare as the volume does.
     /// A path, or anything keyed by one, would then reach only one of them.
     ///
@@ -768,8 +867,10 @@ impl<R: Read + Seek> HfsVolume<R> {
     fn check_unique_paths(&self, cnid: u32, entries: &[DirEntry]) -> Result<()> {
         let mut seen = HashSet::new();
         for entry in entries {
-            let component = catalog::name_to_path_component(&entry.name);
-            let units = unicode::string_to_utf16(&component);
+            let units = match String::from_utf16(&entry.name) {
+                Ok(s) => unicode::string_to_utf16(&catalog::name_to_path_component(&s)),
+                Err(_) => entry.name.clone(),
+            };
             let key = if self.header.is_hfsx {
                 units
             } else {
@@ -777,7 +878,8 @@ impl<R: Read + Seek> HfsVolume<R> {
             };
             if !seen.insert(key) {
                 return Err(HfsPlusError::CorruptedData(format!(
-                    "folder {cnid} holds more than one entry with the path component                      {component:?}"
+                    "folder {cnid} holds more than one entry with the path component {:04X?}",
+                    entry.name
                 )));
             }
         }

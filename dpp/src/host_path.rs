@@ -134,6 +134,26 @@ pub(crate) fn host_relative_path(path: &str, os: HostOs) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Raw filesystem path components as a host path, mapping each component
+/// injectively with [`crate::FsName::to_escaped_path_component`] before
+/// applying [`host_component`].
+pub(crate) fn host_relative_components(
+    components: &[crate::FsName],
+    os: HostOs,
+) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in components {
+        let escaped = component.to_escaped_path_component();
+        out.push(host_component(&escaped, os)?);
+    }
+    if out.as_os_str().is_empty() {
+        return Err(DppError::InvalidPath(
+            "empty path after sanitization".into(),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +226,32 @@ mod tests {
         assert!(host_relative_path("/", HostOs::Unix).is_err());
         let p = host_relative_path("dir/a:b", HostOs::Windows).unwrap();
         assert_eq!(p, PathBuf::from("dir").join("a\u{F022}b"));
+    }
+
+    #[test]
+    fn raw_components_map_distinctly_on_every_host() {
+        use crate::FsName;
+        for os in [HostOs::Unix, HostOs::Windows] {
+            let ff = host_relative_components(&[FsName::Bytes(b"x\xff".to_vec())], os).unwrap();
+            let fe = host_relative_components(&[FsName::Bytes(b"x\xfe".to_vec())], os).unwrap();
+            let lit = host_relative_components(&[FsName::Bytes(br"x\xff".to_vec())], os).unwrap();
+            assert_ne!(ff, fe);
+            assert_ne!(ff, lit);
+            assert_ne!(fe, lit);
+
+            let slash = host_relative_components(&[FsName::Bytes(b"a/b".to_vec())], os).unwrap();
+            let lit_2f =
+                host_relative_components(&[FsName::Bytes(br"a\x2fb".to_vec())], os).unwrap();
+            assert_ne!(slash, lit_2f);
+
+            let s1 = host_relative_components(&[FsName::Utf16(vec![0x0061, 0xD800])], os).unwrap();
+            let s_lit = host_relative_components(
+                &[FsName::Utf16(r"a\u{d800}".encode_utf16().collect())],
+                os,
+            )
+            .unwrap();
+            assert_ne!(s1, s_lit);
+        }
+        assert!(host_relative_components(&[], HostOs::Unix).is_err());
     }
 }

@@ -45,18 +45,28 @@ pub enum EntryKind {
 /// A directory entry returned by list_directory
 #[derive(Debug, Clone)]
 pub struct DirEntry {
-    /// The name for display, distinct for distinct names: each byte of invalid
-    /// UTF-8 shows as `\xNN`, `\` as `\\` and `/` as `\x2f`. A name with none
-    /// of these is unchanged. It is not a lookup key for the rest; use
-    /// `name_bytes` or `oid`.
-    pub name: String,
     /// The name as stored, without its terminating NUL. Not necessarily UTF-8.
-    pub name_bytes: Vec<u8>,
+    /// Use [`Self::name_str`] for strict UTF-8 decoding or [`Self::oid`] as the
+    /// catalog identity.
+    pub name: Vec<u8>,
     pub oid: u64,
     pub kind: EntryKind,
     pub size: u64,
     pub create_time: i64,
     pub modify_time: i64,
+}
+
+impl DirEntry {
+    /// Decode the stored name strictly as UTF-8, failing loudly if it
+    /// contains invalid UTF-8 bytes.
+    pub fn name_str(&self) -> Result<&str> {
+        std::str::from_utf8(&self.name).map_err(|_| {
+            ApfsError::CorruptedData(format!(
+                "entry OID {} has a non-UTF-8 name: {:02x?}",
+                self.oid, self.name
+            ))
+        })
+    }
 }
 
 /// Detailed file/directory metadata
@@ -90,14 +100,37 @@ pub struct XattrEntry {
     pub kind: XattrKind,
 }
 
-/// Entry from walk() — includes full path
+/// Entry from walk() — includes raw path components
 #[derive(Debug, Clone)]
 pub struct WalkEntry {
-    /// The path for display, built from [`DirEntry::name`].
-    pub path: String,
-    /// The path as stored: each [`DirEntry::name_bytes`] joined with `/`.
-    pub path_bytes: Vec<u8>,
+    /// Raw stored name bytes of each path component from the volume root.
+    pub components: Vec<Vec<u8>>,
     pub entry: DirEntry,
+}
+
+impl WalkEntry {
+    /// Format the walked path strictly as a `/`-separated UTF-8 string.
+    /// Fails loudly if any component is not valid UTF-8 or contains `/`.
+    pub fn path_str(&self) -> Result<String> {
+        let mut out = String::new();
+        for comp in &self.components {
+            let s = std::str::from_utf8(comp).map_err(|_| {
+                ApfsError::CorruptedData(format!(
+                    "entry OID {} has a non-UTF-8 path component: {:02x?}",
+                    self.entry.oid, comp
+                ))
+            })?;
+            if s.contains('/') {
+                return Err(ApfsError::CorruptedData(format!(
+                    "entry OID {} has a path component containing '/': {s:?}",
+                    self.entry.oid
+                )));
+            }
+            out.push('/');
+            out.push_str(s);
+        }
+        Ok(out)
+    }
 }
 
 /// Volume information
@@ -451,14 +484,13 @@ where
 {
     let mut entries = Vec::new();
     let mut visited = HashSet::from([root]);
-    walk_level(root, "", &[], 0, &mut list, &mut visited, &mut entries)?;
+    walk_level(root, &[], 0, &mut list, &mut visited, &mut entries)?;
     Ok(entries)
 }
 
 fn walk_level<F>(
     parent_oid: u64,
-    parent_path: &str,
-    parent_bytes: &[u8],
+    parent_components: &[Vec<u8>],
     depth: usize,
     list: &mut F,
     visited: &mut HashSet<u64>,
@@ -469,44 +501,30 @@ where
 {
     if depth >= MAX_WALK_DEPTH {
         return Err(ApfsError::CorruptedData(format!(
-            "directory nesting under {parent_path} exceeds {MAX_WALK_DEPTH} levels"
+            "directory nesting under OID {parent_oid} exceeds {MAX_WALK_DEPTH} levels"
         )));
     }
     for entry in list(parent_oid)? {
-        let full_path = if parent_path.is_empty() {
-            format!("/{}", entry.name)
-        } else {
-            format!("{}/{}", parent_path, entry.name)
-        };
-
-        let mut full_bytes = parent_bytes.to_vec();
-        full_bytes.push(b'/');
-        full_bytes.extend_from_slice(&entry.name_bytes);
+        let mut components = Vec::with_capacity(parent_components.len() + 1);
+        components.extend_from_slice(parent_components);
+        components.push(entry.name.clone());
 
         let is_dir = entry.kind == EntryKind::Directory;
         let oid = entry.oid;
         if is_dir && !visited.insert(oid) {
             return Err(ApfsError::CorruptedData(format!(
-                "directory {oid} at {full_path} is reachable from more than one parent"
+                "directory {oid} under OID {parent_oid} is reachable from more than one parent"
             )));
         }
 
-        entries.push(WalkEntry {
-            path: full_path.clone(),
-            path_bytes: full_bytes.clone(),
-            entry,
-        });
-
         if is_dir {
-            walk_level(
-                oid,
-                &full_path,
-                &full_bytes,
-                depth + 1,
-                list,
-                visited,
-                entries,
-            )?;
+            entries.push(WalkEntry {
+                components: components.clone(),
+                entry,
+            });
+            walk_level(oid, &components, depth + 1, list, visited, entries)?;
+        } else {
+            entries.push(WalkEntry { components, entry });
         }
     }
     Ok(())
@@ -753,41 +771,29 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
     /// List entries in a directory by path
     pub fn list_directory(&mut self, path: &str) -> Result<Vec<DirEntry>> {
-        let (oid, _inode) = if path == "/" || path.is_empty() {
+        let parent = if path == "/" || path.is_empty() {
             // Root directory has a well-known OID
-            (catalog::ROOT_DIR_PARENT, catalog::ROOT_DIR_RECORD)
+            catalog::ROOT_DIR_RECORD
         } else {
             let (oid, inode) =
                 catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
             if inode.kind() != catalog::INODE_DIR_TYPE {
                 return Err(ApfsError::NotADirectory(path.to_string()));
             }
-            (oid, oid)
-        };
-
-        let parent = if path == "/" || path.is_empty() {
-            catalog::ROOT_DIR_RECORD
-        } else {
             oid
         };
 
-        self.list_resolved(parent)
+        self.list_directory_by_oid(parent)
     }
 
     /// [`Self::list_directory`] for the directory with OID `oid`, as
     /// [`DirEntry::oid`] reports it. No path is involved, so this lists any
     /// directory, whatever its name.
     pub fn list_directory_by_oid(&mut self, oid: u64) -> Result<Vec<DirEntry>> {
-        self.list_resolved(oid)
-    }
-
-    /// The entries of directory `parent`, sizes resolved as `stat` reports
-    /// them; see [`Self::resolve_entry_sizes`].
-    fn list_resolved(&mut self, parent: u64) -> Result<Vec<DirEntry>> {
         let records = catalog::list_directory_with_xattr_in(
             &mut self.reader,
             catalog_tree!(self),
-            parent,
+            oid,
             size_xattr,
         )?;
         self.resolve_entry_sizes(records)
@@ -822,6 +828,11 @@ impl<R: Read + Seek> ApfsVolume<R> {
         Ok(entries)
     }
 
+    /// Resolve raw path `components` to an object ID without requiring UTF-8.
+    pub fn resolve_components(&mut self, components: &[&[u8]]) -> Result<u64> {
+        catalog::resolve_components_in(&mut self.reader, catalog_tree!(self), components)
+    }
+
     /// Read an entire file into memory.
     ///
     /// A file whose resolved size (decompressed, for a compressed file) exceeds
@@ -836,10 +847,18 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// tail", so a short buffer is never returned as the file. Holes inside
     /// the size read as zeros.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
-        let (oid, inode, xattr) = catalog::resolve_path_with_xattr_in(
+        let oid = catalog::resolve_oid_in(&mut self.reader, catalog_tree!(self), path)?;
+        self.read_file_by_oid(oid)
+    }
+
+    /// [`Self::read_file`] for the file with OID `oid`, as [`DirEntry::oid`]
+    /// reports it. No path is involved, so this reads any listed file,
+    /// whatever its name.
+    pub fn read_file_by_oid(&mut self, oid: u64) -> Result<Vec<u8>> {
+        let (oid, inode, xattr) = catalog::resolve_oid_with_xattr_in(
             &mut self.reader,
             catalog_tree!(self),
-            path,
+            oid,
             inode_xattr,
         )?;
         let mut buf = Vec::new();
@@ -861,6 +880,16 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// it is returned, unverified.
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
         let (oid, _inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
+        self.get_xattr_resolved(oid, name, path)
+    }
+
+    /// [`Self::get_xattr`] for the entry with OID `oid`, as [`DirEntry::oid`]
+    /// reports it.
+    pub fn get_xattr_by_oid(&mut self, oid: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        self.get_xattr_resolved(oid, name, &format!("OID {oid}"))
+    }
+
+    fn get_xattr_resolved(&mut self, oid: u64, name: &str, label: &str) -> Result<Option<Vec<u8>>> {
         let Some(value) = self.read_xattr(oid, name)? else {
             return Ok(None);
         };
@@ -868,7 +897,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             && let XattrData::Stream(stream) = value.source
         {
             return Err(ApfsError::Unsupported(format!(
-                "xattr {name} of {path} is data stream {stream} on a sealed volume, \
+                "xattr {name} of {label} is data stream {stream} on a sealed volume, \
                  which holds no hashes to verify its bytes against"
             )));
         }
@@ -883,6 +912,12 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// not be copied onto an extracted file.
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<XattrEntry>> {
         let (oid, _inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
+        self.list_xattrs_by_oid(oid)
+    }
+
+    /// [`Self::list_xattrs`] for the entry with OID `oid`, as [`DirEntry::oid`]
+    /// reports it.
+    pub fn list_xattrs_by_oid(&mut self, oid: u64) -> Result<Vec<XattrEntry>> {
         let names = catalog::list_xattr_names_in(&mut self.reader, catalog_tree!(self), oid)?;
         Ok(classify(names))
     }
@@ -1042,13 +1077,8 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// streamed and the shorter count is returned, so compare it with
     /// [`FileStat::size`] to detect the shortfall.
     pub fn read_file_to<W: Write>(&mut self, path: &str, writer: &mut W) -> Result<u64> {
-        let (oid, inode, xattr) = catalog::resolve_path_with_xattr_in(
-            &mut self.reader,
-            catalog_tree!(self),
-            path,
-            inode_xattr,
-        )?;
-        self.read_inode(oid, &inode, xattr, writer, None, false)
+        let oid = catalog::resolve_oid_in(&mut self.reader, catalog_tree!(self), path)?;
+        self.read_file_to_by_oid(oid, writer)
     }
 
     /// [`Self::read_file_to`] for the file with OID `oid`, as [`DirEntry::oid`]
@@ -1218,13 +1248,19 @@ impl<R: Read + Seek> ApfsVolume<R> {
 
     /// Get metadata for a file or directory
     pub fn stat(&mut self, path: &str) -> Result<FileStat> {
-        let (oid, inode, xattr) = catalog::resolve_path_with_xattr_in(
+        let oid = catalog::resolve_oid_in(&mut self.reader, catalog_tree!(self), path)?;
+        self.stat_by_oid(oid)
+    }
+
+    /// [`Self::stat`] for the entry with OID `oid`, as [`DirEntry::oid`]
+    /// reports it.
+    pub fn stat_by_oid(&mut self, oid: u64) -> Result<FileStat> {
+        let (oid, inode, xattr) = catalog::resolve_oid_with_xattr_in(
             &mut self.reader,
             catalog_tree!(self),
-            path,
+            oid,
             inode_xattr,
         )?;
-
         // Symlink inodes report size 0; use the xattr target length instead.
         let mut compression = None;
         let size = if inode.kind() == catalog::INODE_SYMLINK_TYPE {
@@ -1259,7 +1295,9 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// Fails with [`ApfsError::CorruptedData`] on a directory cycle, or nesting
     /// deeper than [`MAX_WALK_DEPTH`].
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>> {
-        walk_tree(catalog::ROOT_DIR_RECORD, |oid| self.list_resolved(oid))
+        walk_tree(catalog::ROOT_DIR_RECORD, |oid| {
+            self.list_directory_by_oid(oid)
+        })
     }
 
     /// Check if a path exists

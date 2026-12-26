@@ -35,9 +35,10 @@ fn lzbitmap_files(vol: &mut ApfsVolume<BufReader<File>>) -> Vec<(String, u32, u3
     walk.into_iter()
         .filter(|entry| entry.entry.kind == EntryKind::File)
         .filter_map(|entry| {
-            let stat = vol.stat(&entry.path).unwrap();
+            let path = entry.path_str().unwrap();
+            let stat = vol.stat(&path).unwrap();
             let kind = stat.compression?.compression_type;
-            matches!(kind, 13 | 14).then_some((entry.path, kind, stat.nlink))
+            matches!(kind, 13 | 14).then_some((path, kind, stat.nlink))
         })
         .collect()
 }
@@ -225,7 +226,7 @@ fn ios_tampered_lzbitmap_resource_fork() {
         .unwrap()
         .into_iter()
         .filter(|e| e.entry.kind == EntryKind::File)
-        .map(|e| e.path)
+        .map(|e| e.path_str().unwrap())
         .collect();
     let mut failed = Vec::new();
     for path in &paths {

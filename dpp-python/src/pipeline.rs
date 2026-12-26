@@ -182,6 +182,13 @@ impl PyFilesystemHandle {
         Ok(entries.iter().map(PyDirEntry::from).collect())
     }
 
+    /// List entries in the directory with ID `id` (CNID for HFS+, OID for APFS).
+    fn list_directory_by_id(&mut self, id: u64) -> PyResult<Vec<PyDirEntry>> {
+        let handle = self.handle()?;
+        let entries = handle.list_directory_by_id(id).map_err(to_pyerr)?;
+        Ok(entries.iter().map(PyDirEntry::from).collect())
+    }
+
     /// Read a file into bytes.
     fn read_file<'py>(&mut self, py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyBytes>> {
         let path = path.to_string();
@@ -194,10 +201,28 @@ impl PyFilesystemHandle {
         Ok(PyBytes::new(py, &data))
     }
 
+    /// Read the file with ID `id` (CNID for HFS+, OID for APFS) into bytes.
+    fn read_file_by_id<'py>(&mut self, py: Python<'py>, id: u64) -> PyResult<Bound<'py, PyBytes>> {
+        let mut handle = self.inner.take().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("FilesystemHandle is closed")
+        })?;
+        let result = py.detach(|| handle.read_file_by_id(id));
+        self.inner = Some(handle);
+        let data = result.map_err(to_pyerr)?;
+        Ok(PyBytes::new(py, &data))
+    }
+
     /// Get file metadata.
     fn stat(&mut self, path: &str) -> PyResult<PyFileStat> {
         let handle = self.handle()?;
         let stat = handle.stat(path).map_err(to_pyerr)?;
+        Ok(PyFileStat::from(&stat))
+    }
+
+    /// Get metadata for the entry with ID `id` (CNID for HFS+, OID for APFS).
+    fn stat_by_id(&mut self, id: u64) -> PyResult<PyFileStat> {
+        let handle = self.handle()?;
+        let stat = handle.stat_by_id(id).map_err(to_pyerr)?;
         Ok(PyFileStat::from(&stat))
     }
 

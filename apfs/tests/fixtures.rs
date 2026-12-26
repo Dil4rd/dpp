@@ -61,7 +61,7 @@ fn test_read_file() {
     });
 
     let entry = small_file.expect("Should find a small file in the test image");
-    let data = vol.read_file(&entry.path).unwrap();
+    let data = vol.read_file(&entry.path_str().unwrap()).unwrap();
     assert!(!data.is_empty(), "File data should not be empty");
     assert_eq!(data.len() as u64, entry.entry.size);
 }
@@ -158,7 +158,7 @@ fn test_resolve_path() {
     )
     .unwrap();
     let first = entries.first().expect("Root should have entries");
-    let path = format!("/{}", first.name);
+    let path = format!("/{}", first.name_str().unwrap());
     let (oid, inode) =
         resolve_path(&mut reader, catalog_root, omap_root, block_size, &path).unwrap();
     assert!(oid > 0);
@@ -244,14 +244,15 @@ fn test_read_file_data() {
         .find(|e| e.entry.kind == EntryKind::File && e.entry.size > 0 && e.entry.size < 1_000_000);
 
     let entry = small_file.expect("Should find a small file in the test image");
-    let data = vol.read_file(&entry.path).unwrap();
+    let path = entry.path_str().unwrap();
+    let data = vol.read_file(&path).unwrap();
     assert_eq!(
         data.len() as u64,
         entry.entry.size,
         "Read size should match stat size"
     );
 
-    let stat = vol.stat(&entry.path).unwrap();
+    let stat = vol.stat(&path).unwrap();
     assert_eq!(stat.size, entry.entry.size);
 }
 /// Requires ../tests/appfs.raw fixture. Run with `cargo test -- --ignored`.
@@ -267,7 +268,7 @@ fn test_read_symlink_targets() {
     let symlinks: Vec<_> = walk
         .iter()
         .filter(|e| e.entry.kind == EntryKind::Symlink)
-        .map(|e| e.path.clone())
+        .map(|e| e.path_str().unwrap())
         .collect();
     assert!(
         !symlinks.is_empty(),
@@ -318,19 +319,19 @@ fn lists_and_reads_every_xattr_on_the_fixture() {
     let mut fetched = 0usize;
 
     for entry in &entries {
-        for attr in vol.list_xattrs(&entry.path).unwrap() {
+        let path = entry.path_str().unwrap();
+        for attr in vol.list_xattrs(&path).unwrap() {
             listed += 1;
-            let value = vol.get_xattr(&entry.path, &attr.name).unwrap();
+            let value = vol.get_xattr(&path, &attr.name).unwrap();
             assert!(
                 value.is_some(),
-                "{} listed {} but it could not be read back",
-                entry.path,
+                "{path} listed {} but it could not be read back",
                 attr.name
             );
             // The fixture holds no compressed file, so every attribute on
             // it is user data. A future fixture with one would trip this,
             // which is the point.
-            assert_eq!(attr.kind, XattrKind::User, "{} {}", entry.path, attr.name);
+            assert_eq!(attr.kind, XattrKind::User, "{path} {}", attr.name);
             fetched += 1;
         }
     }
@@ -356,9 +357,10 @@ fn test_walk_entries_agree_with_stat() {
     let entries = vol.walk().unwrap();
     let mut symlinks = 0usize;
     for entry in &entries {
-        let stat = vol.stat(&entry.path).unwrap();
-        assert_eq!(entry.entry.size, stat.size, "size of {}", entry.path);
-        assert_eq!(entry.entry.kind, stat.kind, "kind of {}", entry.path);
+        let path = entry.path_str().unwrap();
+        let stat = vol.stat(&path).unwrap();
+        assert_eq!(entry.entry.size, stat.size, "size of {path}");
+        assert_eq!(entry.entry.kind, stat.kind, "kind of {path}");
         if entry.entry.kind == EntryKind::Symlink {
             symlinks += 1;
         }

@@ -66,7 +66,7 @@ fn bench_stat(c: &mut Criterion) {
     let file_path = walk
         .iter()
         .find(|e| e.entry.kind == apfs::EntryKind::File && e.entry.size > 0)
-        .map(|e| e.path.clone());
+        .map(|e| e.path_str().unwrap());
 
     if let Some(path) = file_path {
         c.bench_function("apfs_stat", |b| {
@@ -92,7 +92,7 @@ fn bench_read_small_file(c: &mut Criterion) {
         .find(|e| {
             e.entry.kind == apfs::EntryKind::File && e.entry.size > 0 && e.entry.size < 100_000
         })
-        .map(|e| e.path.clone());
+        .map(|e| e.path_str().unwrap());
 
     if let Some(path) = file_path {
         c.bench_function("apfs_read_small_file", |b| {

@@ -9,7 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `DirEntry::name_str`, `catalog::DirRecord::name_str`, and
+  `WalkEntry::path_str`: strict UTF-16 decoding accessors that fail loudly
+  with `CorruptedData` on unpaired surrogates.
+- `catalog::lookup_catalog_utf16` is now public.
+- `HfsVolume::list_directory_by_id`, `read_file_by_id`, `stat_by_id`,
+  `list_xattrs_by_id`, and `get_xattr_by_id` operate on CNIDs without going
+  through a path.
 - `MAX_WALK_PATH_BYTES` (128 MiB) and `MAX_DECMPFS_XATTR_BYTES` (64 KiB).
+
+### Changed
+
+- **Breaking:** `DirEntry::name`, `catalog::DirRecord::name`, and
+  `CatalogThread::node_name` are now `Vec<u16>` (the raw UTF-16 code units as
+  stored), and `WalkEntry::components` is `Vec<Vec<u16>>` instead of
+  `path: String`. Listings and `walk` never fail or escape on unpaired
+  surrogates; display escaping belongs to callers.
 
 ### Fixed
 
@@ -26,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   quadratically.
 - `attributes::lookup_extents` formats the original `&str` attribute name on
   error instead of calling `String::from_utf16_lossy`.
+- `catalog::lookup_root_folder` resolves the root folder using its raw UTF-16
+  name.
 - Added `#![forbid(unsafe_code)]` to enforce the crate's unsafe-free invariant.
 
 ## [0.6.1] - 2026-12-23

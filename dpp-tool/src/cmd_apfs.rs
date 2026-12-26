@@ -59,7 +59,9 @@ fn ls(
     entries.sort_by(|a, b| {
         let a_dir = a.kind == apfs::EntryKind::Directory;
         let b_dir = b.kind == apfs::EntryKind::Directory;
-        b_dir.cmp(&a_dir).then(a.name.cmp(&b.name))
+        let a_name = dpp::FsName::Bytes(a.name.clone()).to_escaped_display();
+        let b_name = dpp::FsName::Bytes(b.name.clone()).to_escaped_display();
+        b_dir.cmp(&a_dir).then_with(|| a_name.cmp(&b_name))
     });
 
     let (d, r) = (dim(), reset());
@@ -76,12 +78,9 @@ fn ls(
         } else {
             "-".to_string()
         };
+        let display = dpp::FsName::Bytes(entry.name.clone()).to_escaped_display();
 
-        outln!(
-            "  {d}{icon}{r}   {:>12}  {color}{}{r}",
-            size_str,
-            entry.name
-        );
+        outln!("  {d}{icon}{r}   {:>12}  {color}{display}{r}", size_str);
     }
 
     outln!();
@@ -144,7 +143,9 @@ fn print_tree(
     entries.sort_by(|a, b| {
         let a_dir = a.kind == apfs::EntryKind::Directory;
         let b_dir = b.kind == apfs::EntryKind::Directory;
-        b_dir.cmp(&a_dir).then(a.name.cmp(&b.name))
+        let a_name = dpp::FsName::Bytes(a.name.clone()).to_escaped_display();
+        let b_name = dpp::FsName::Bytes(b.name.clone()).to_escaped_display();
+        b_dir.cmp(&a_dir).then_with(|| a_name.cmp(&b_name))
     });
 
     for (i, entry) in entries.iter().enumerate() {
@@ -162,13 +163,11 @@ fn print_tree(
         } else {
             String::new()
         };
+        let display = dpp::FsName::Bytes(entry.name.clone()).to_escaped_display();
 
-        outln!(
-            "  {prefix}{d}{connector}{r} {color}{b}{}{r}{size_str}",
-            entry.name
-        );
+        outln!("  {prefix}{d}{connector}{r} {color}{b}{display}{r}{size_str}");
 
-        if entry.kind == apfs::EntryKind::Directory && !entry.name.starts_with('.') {
+        if entry.kind == apfs::EntryKind::Directory && !entry.name.starts_with(b".") {
             let children = apfs.list_directory_by_oid(entry.oid)?;
             print_tree(apfs, children, &child_prefix, depth + 1, max_depth)?;
         }
@@ -295,8 +294,8 @@ fn find(
                 return false;
             }
             if let Some(ref pattern) = name_pattern {
-                let basename = e.path.rsplit('/').next().unwrap_or(&e.path);
-                if !glob_match(pattern, basename) {
+                let basename = dpp::FsName::Bytes(e.entry.name.clone()).to_escaped_display();
+                if !glob_match(pattern, &basename) {
                     return false;
                 }
             }
@@ -316,10 +315,10 @@ fn find(
             } else {
                 String::new()
             };
+            let display_path = dpp::FsWalkEntry::from(*entry).display_path();
             outln!(
-                "  {d}{}{r} {color}{}{r}{size_str}",
+                "  {d}{}{r} {color}{display_path}{r}{size_str}",
                 apfs_kind_icon(entry.entry.kind),
-                entry.path,
             );
         }
         outln!();

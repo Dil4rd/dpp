@@ -87,7 +87,9 @@ fn ls(
     entries.sort_by(|a, b| {
         let a_dir = a.kind == dpp::FsEntryKind::Directory;
         let b_dir = b.kind == dpp::FsEntryKind::Directory;
-        b_dir.cmp(&a_dir).then(a.name.cmp(&b.name))
+        let a_name = a.name.to_escaped_display();
+        let b_name = b.name.to_escaped_display();
+        b_dir.cmp(&a_dir).then_with(|| a_name.cmp(&b_name))
     });
 
     let (d, r) = (dim(), reset());
@@ -104,12 +106,9 @@ fn ls(
         } else {
             "-".to_string()
         };
+        let display = entry.name.to_escaped_display();
 
-        outln!(
-            "  {d}{icon}{r}   {:>12}  {color}{}{r}",
-            size_str,
-            entry.name
-        );
+        outln!("  {d}{icon}{r}   {:>12}  {color}{display}{r}", size_str);
     }
 
     outln!();
@@ -147,7 +146,7 @@ fn tree(
     outln!();
 
     let entries = fs.list_directory(base_path)?;
-    print_tree(&mut fs, base_path, entries, "", 0, max_depth)?;
+    print_tree(&mut fs, entries, "", 0, max_depth)?;
     outln!();
 
     Ok(())
@@ -155,7 +154,6 @@ fn tree(
 
 fn print_tree(
     fs: &mut dpp::FilesystemHandle,
-    path: &str,
     mut entries: Vec<dpp::FsDirEntry>,
     prefix: &str,
     depth: usize,
@@ -171,7 +169,9 @@ fn print_tree(
     entries.sort_by(|a, b| {
         let a_dir = a.kind == dpp::FsEntryKind::Directory;
         let b_dir = b.kind == dpp::FsEntryKind::Directory;
-        b_dir.cmp(&a_dir).then(a.name.cmp(&b.name))
+        let a_name = a.name.to_escaped_display();
+        let b_name = b.name.to_escaped_display();
+        b_dir.cmp(&a_dir).then_with(|| a_name.cmp(&b_name))
     });
 
     for (i, entry) in entries.iter().enumerate() {
@@ -189,40 +189,13 @@ fn print_tree(
         } else {
             String::new()
         };
+        let display = entry.name.to_escaped_display();
 
-        outln!(
-            "  {prefix}{d}{connector}{r} {color}{b}{}{r}{size_str}",
-            entry.name
-        );
+        outln!("  {prefix}{d}{connector}{r} {color}{b}{display}{r}{size_str}");
 
-        if entry.kind == dpp::FsEntryKind::Directory && !entry.name.starts_with('.') {
-            // HFS+ paths write a '/' in a name as ':'. APFS is listed by OID,
-            // so its path is not used to find anything.
-            let component = match fs.fs_type() {
-                dpp::FsType::HfsPlus => dpp::hfsplus::catalog::name_to_path_component(&entry.name),
-                dpp::FsType::Apfs => entry.name.clone(),
-            };
-            let child_path = if path == "/" {
-                format!("/{component}")
-            } else {
-                format!("{path}/{component}")
-            };
-            let children = match fs {
-                dpp::FilesystemHandle::Apfs(apfs) => apfs
-                    .list_directory_by_oid(entry.id)?
-                    .iter()
-                    .map(dpp::FsDirEntry::from)
-                    .collect(),
-                dpp::FilesystemHandle::Hfs(_) => fs.list_directory(&child_path)?,
-            };
-            print_tree(
-                fs,
-                &child_path,
-                children,
-                &child_prefix,
-                depth + 1,
-                max_depth,
-            )?;
+        if entry.kind == dpp::FsEntryKind::Directory && !entry.name.is_dotfile() {
+            let children = fs.list_directory_by_id(entry.id)?;
+            print_tree(fs, children, &child_prefix, depth + 1, max_depth)?;
         }
     }
 
@@ -381,8 +354,8 @@ fn find(
                 return false;
             }
             if let Some(ref pattern) = name_pattern {
-                let basename = e.path.rsplit('/').next().unwrap_or(&e.path);
-                if !glob_match(pattern, basename) {
+                let basename = e.entry.name.to_escaped_display();
+                if !glob_match(pattern, &basename) {
                     return false;
                 }
             }
@@ -405,7 +378,7 @@ fn find(
             outln!(
                 "  {d}{}{r} {color}{}{r}{size_str}",
                 fs_kind_icon(entry.entry.kind),
-                entry.path,
+                entry.display_path(),
             );
         }
         outln!();

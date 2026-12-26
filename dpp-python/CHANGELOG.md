@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `DirEntry` and `WalkEntry`: `id`, `display_name`, `raw_name` (`bytes`), and
+  `display_path` (on `WalkEntry`). `name` and `path` are now strict getters
+  that raise `InvalidFormatError` on invalid Unicode (or `/` in an APFS
+  component).
+- `list_directory_by_id`, `read_file_by_id`, and `stat_by_id` on
+  `FilesystemHandle`, `HfsVolume`, and `ApfsVolume`.
+
 ### Changed
 
-- APFS names that are not UTF-8 are shown escaped (`x\xff`), not with `U+FFFD`
 - Internal `dpp` pin follows its 0.10.0 bump
 
 ## [0.7.0] - 2026-12-23

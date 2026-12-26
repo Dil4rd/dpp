@@ -352,29 +352,6 @@ fn drec_name_bytes(key_bytes: &[u8]) -> Result<&[u8]> {
     Ok(&name_bytes[..nul_pos])
 }
 
-/// A name's display form, distinct for distinct names: valid UTF-8 is kept,
-/// except that `\` becomes `\\` and `/` becomes `\x2f`, and each byte of
-/// invalid UTF-8 becomes `\xNN`.
-fn display_name(name: &[u8]) -> String {
-    use std::fmt::Write;
-
-    let mut out = String::with_capacity(name.len());
-    for chunk in name.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '/' => out.push_str("\\x2f"),
-                c => out.push(c),
-            }
-        }
-        for byte in chunk.invalid() {
-            // Writing to a `String` cannot fail.
-            let _ = write!(out, "\\x{byte:02x}");
-        }
-    }
-    out
-}
-
 /// Where a volume's catalog lives and how its nodes are authenticated.
 ///
 /// The public functions below take the root, object map and block size
@@ -546,7 +523,6 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
             Ok(n) => n,
             Err(_) => continue,
         };
-        let name = display_name(name_bytes);
 
         let drec = match DrecVal::parse(val) {
             Ok(d) => d,
@@ -582,8 +558,7 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
 
         dir_entries.push((
             DirEntry {
-                name,
-                name_bytes: name_bytes.to_vec(),
+                name: name_bytes.to_vec(),
                 oid: drec.file_id,
                 kind,
                 size,
@@ -972,22 +947,9 @@ pub(crate) fn resolve_path_in<R: Read + Seek>(
     Ok((oid, lookup_inode_in(reader, tree, oid)?))
 }
 
-/// [`resolve_path_in`], plus the xattr `name_for` names for the inode, from
+/// Look up the inode for `oid` and the xattr `name_for` names for it, from
 /// the same descent; see [`lookup_inode_and_xattr_in`]. If that fails, the
 /// separate lookups run instead, with their own errors.
-pub(crate) fn resolve_path_with_xattr_in<R: Read + Seek>(
-    reader: &mut R,
-    tree: &mut CatalogTree<'_>,
-    path: &str,
-    name_for: impl Fn(&InodeVal) -> Option<&'static str>,
-) -> Result<(u64, InodeVal, Option<XattrValue>)> {
-    let oid = resolve_oid_in(reader, tree, path)?;
-    let (inode, xattr) = lookup_inode_and_xattr_or_separate_in(reader, tree, oid, name_for)?;
-    Ok((oid, inode, xattr))
-}
-
-/// [`resolve_path_with_xattr_in`] for an OID already in hand, such as a listed
-/// entry's, so no name is involved.
 pub(crate) fn resolve_oid_with_xattr_in<R: Read + Seek>(
     reader: &mut R,
     tree: &mut CatalogTree<'_>,
@@ -1015,24 +977,21 @@ fn lookup_inode_and_xattr_or_separate_in<R: Read + Seek>(
     Ok((inode, xattr))
 }
 
-/// The OID `path` names, following its directory records from the root.
-fn resolve_oid_in<R: Read + Seek>(
+/// The OID named by raw path `components`, following directory records from the root.
+pub(crate) fn resolve_components_in<R: Read + Seek>(
     reader: &mut R,
     tree: &mut CatalogTree<'_>,
-    path: &str,
+    components: &[&[u8]],
 ) -> Result<u64> {
-    let path = path.trim_matches('/');
-
-    if path.is_empty() {
+    if components.is_empty() {
         return Ok(ROOT_DIR_RECORD);
     }
 
-    let components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut current_parent = ROOT_DIR_RECORD;
 
     for (i, component) in components.iter().enumerate() {
         // Look up the directory record for this component under current_parent
-        let drec = lookup_drec(reader, tree, current_parent, component.as_bytes())?;
+        let drec = lookup_drec(reader, tree, current_parent, component)?;
 
         if i == components.len() - 1 {
             return Ok(drec.file_id);
@@ -1040,13 +999,33 @@ fn resolve_oid_in<R: Read + Seek>(
 
         // Not the final component — it must be a directory
         if drec.file_type() != DT_DIR {
-            return Err(ApfsError::NotADirectory(components[..=i].join("/")));
+            let prefix = components[..=i]
+                .iter()
+                .map(|c| String::from_utf8_lossy(c))
+                .collect::<Vec<_>>()
+                .join("/");
+            return Err(ApfsError::NotADirectory(prefix));
         }
 
         current_parent = drec.file_id;
     }
 
     unreachable!()
+}
+
+/// The OID `path` names, following its directory records from the root.
+pub(crate) fn resolve_oid_in<R: Read + Seek>(
+    reader: &mut R,
+    tree: &mut CatalogTree<'_>,
+    path: &str,
+) -> Result<u64> {
+    let path = path.trim_matches('/');
+    let components: Vec<&[u8]> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    resolve_components_in(reader, tree, &components)
 }
 
 /// Look up a specific directory record by name under a parent OID.

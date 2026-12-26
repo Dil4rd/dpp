@@ -145,7 +145,7 @@ fn test_pipeline_dmg_to_hfs() {
         .unwrap();
 
     let entries = hfs.list_directory("/").unwrap();
-    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<String> = entries.iter().map(|e| e.name_str().unwrap()).collect();
     assert_eq!(names, vec!["hello.txt", "test.pkg"]);
 
     let data = hfs.read_file("/hello.txt").unwrap();
@@ -262,11 +262,11 @@ fn hfs_dmg(files: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
 }
 
 /// The host file name extraction writes for path component `name`: as is on
-/// Unix; on Windows ':' takes its Services for Macintosh code point, so no
-/// drive prefix or alternate data stream can arise.
+/// Unix; on Windows ':' and '\' take their Services for Macintosh code
+/// points (`U+F022` and `U+F026`), matching `host_path::host_component`.
 fn host_name(name: &str) -> String {
     if cfg!(windows) {
-        name.replace(':', "\u{F022}")
+        name.replace(':', "\u{F022}").replace('\\', "\u{F026}")
     } else {
         name.to_string()
     }
@@ -281,7 +281,12 @@ fn test_extract_names_containing_slash() {
     let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
     let mut fs = pipeline.open_filesystem().unwrap();
 
-    let paths: Vec<String> = fs.walk().unwrap().into_iter().map(|e| e.path).collect();
+    let paths: Vec<String> = fs
+        .walk()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path_str().unwrap())
+        .collect();
     assert_eq!(paths, ["/..:evil", "/a:b"]);
 
     let out = tempfile::tempdir().unwrap();
@@ -389,10 +394,10 @@ fn test_hfsplus_to_xar_to_pbzx() {
     let entries = volume.list_directory("/").unwrap();
     let pkg_entry = entries
         .iter()
-        .find(|e| e.name.ends_with(".pkg"))
+        .find(|e| e.name_str().ok().is_some_and(|n| n.ends_with(".pkg")))
         .expect("Should find a .pkg in root directory");
 
-    let pkg_path = format!("/{}", pkg_entry.name);
+    let pkg_path = format!("/{}", pkg_entry.name_str().unwrap());
     let mut fork_reader = volume.open_file(&pkg_path).unwrap();
     let mut xar = xara::XarArchive::open(&mut fork_reader).unwrap();
 
@@ -446,10 +451,10 @@ fn test_dmg_pipeline() {
     let entries = hfs.list_directory("/").unwrap();
     let pkg_entry = entries
         .iter()
-        .find(|e| e.name.ends_with(".pkg"))
+        .find(|e| e.name_str().ok().is_some_and(|n| n.ends_with(".pkg")))
         .expect("Should find a .pkg in root directory");
 
-    let pkg_path = format!("/{}", pkg_entry.name);
+    let pkg_path = format!("/{}", pkg_entry.name_str().unwrap());
     let mut pkg = hfs.open_pkg_streaming(&pkg_path).unwrap();
 
     let components = pkg.components();
@@ -586,16 +591,17 @@ fn test_apfs_open_and_read() {
     });
 
     if let Some(entry) = small_file {
-        let data = vol.read_file(&entry.path).unwrap();
+        let path = entry.path_str().unwrap();
+        let data = vol.read_file(&path).unwrap();
         assert_eq!(
             data.len() as u64,
             entry.entry.size,
             "Read size should match stat size"
         );
 
-        let stat = vol.stat(&entry.path).unwrap();
+        let stat = vol.stat(&path).unwrap();
         assert_eq!(stat.size, entry.entry.size);
-        assert!(vol.exists(&entry.path).unwrap());
+        assert!(vol.exists(&path).unwrap());
     }
 }
 
@@ -956,7 +962,7 @@ fn test_apfs_sealed_verify_seal_flag() {
         .unwrap()
         .into_iter()
         .filter(|e| e.entry.kind == apfs::EntryKind::File)
-        .map(|e| e.path)
+        .map(|e| e.path_str().unwrap())
         .find(|p| {
             apfs.stat(p)
                 .unwrap()
@@ -998,7 +1004,7 @@ fn extract_cryptex_matches_apfs(raw: &str) -> (u64, usize) {
         .unwrap()
         .into_iter()
         .filter(|e| e.entry.kind == apfs::EntryKind::File)
-        .map(|e| e.path)
+        .map(|e| e.path_str().unwrap())
         .collect();
 
     let tmp = cryptex_dmg(raw);
@@ -1076,5 +1082,44 @@ fn test_extract_refuses_a_short_file() {
     assert!(
         !out.path().join("short").exists(),
         "no short file left behind"
+    );
+}
+
+#[test]
+fn test_extract_invalid_utf16_names_stay_distinct() {
+    let mut builder = hfsplus::testutil::HfsPlusImageBuilder::new();
+    builder
+        .add_file_utf16(&[0x0061, 0xD800], b"bad1", 0o644)
+        .add_file_utf16(&[0x0061, 0xD801], b"bad2", 0o644)
+        .add_file(r"a\u{d800}", b"escaped", 0o644);
+    let hfs_image = builder.build();
+
+    let mut dmg_bytes = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut dmg_bytes);
+        let mut writer = udif::DmgWriter::new(cursor)
+            .compression(udif::CompressionMethod::Raw)
+            .skip_checksums(true);
+        writer.add_partition("Apple_HFSX", &hfs_image).unwrap();
+        writer.finish().unwrap();
+    }
+    let tmp = write_dmg_to_file(&dmg_bytes);
+    let mut pipeline = dpp::DmgPipeline::open(tmp.path()).unwrap();
+    let mut fs = pipeline.open_filesystem().unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let stats = fs.extract_all(out.path()).unwrap();
+    assert_eq!(stats.files, 3);
+    assert_eq!(
+        std::fs::read(out.path().join(host_name(r"a\u{d800}"))).unwrap(),
+        b"bad1"
+    );
+    assert_eq!(
+        std::fs::read(out.path().join(host_name(r"a\u{d801}"))).unwrap(),
+        b"bad2"
+    );
+    assert_eq!(
+        std::fs::read(out.path().join(host_name(r"a\\u{d800}"))).unwrap(),
+        b"escaped"
     );
 }

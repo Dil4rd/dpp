@@ -72,7 +72,9 @@ fn ls(
     entries.sort_by(|a, b| {
         let a_dir = a.kind == hfsplus::EntryKind::Directory;
         let b_dir = b.kind == hfsplus::EntryKind::Directory;
-        b_dir.cmp(&a_dir).then(a.name.cmp(&b.name))
+        let a_name = dpp::FsName::Utf16(a.name.clone()).to_escaped_display();
+        let b_name = dpp::FsName::Utf16(b.name.clone()).to_escaped_display();
+        b_dir.cmp(&a_dir).then_with(|| a_name.cmp(&b_name))
     });
 
     let (d, r) = (dim(), reset());
@@ -89,12 +91,9 @@ fn ls(
         } else {
             "-".to_string()
         };
+        let display = dpp::FsName::Utf16(entry.name.clone()).to_escaped_display();
 
-        outln!(
-            "  {d}{icon}{r}   {:>12}  {color}{}{r}",
-            size_str,
-            entry.name
-        );
+        outln!("  {d}{icon}{r}   {:>12}  {color}{display}{r}", size_str);
     }
 
     outln!();
@@ -131,7 +130,8 @@ fn tree(
     header(&format!("Tree: {dmg_str}:{base_path}"));
     outln!();
 
-    print_tree(&mut hfs, base_path, "", 0, max_depth)?;
+    let entries = hfs.list_directory(base_path)?;
+    print_tree(&mut hfs, entries, "", 0, max_depth)?;
     outln!();
 
     Ok(())
@@ -139,7 +139,7 @@ fn tree(
 
 fn print_tree(
     hfs: &mut dpp::HfsHandle,
-    path: &str,
+    mut entries: Vec<hfsplus::DirEntry>,
     prefix: &str,
     depth: usize,
     max_depth: usize,
@@ -151,11 +151,12 @@ fn print_tree(
         return Ok(());
     }
 
-    let mut entries = hfs.list_directory(path)?;
     entries.sort_by(|a, b| {
         let a_dir = a.kind == hfsplus::EntryKind::Directory;
         let b_dir = b.kind == hfsplus::EntryKind::Directory;
-        b_dir.cmp(&a_dir).then(a.name.cmp(&b.name))
+        let a_name = dpp::FsName::Utf16(a.name.clone()).to_escaped_display();
+        let b_name = dpp::FsName::Utf16(b.name.clone()).to_escaped_display();
+        b_dir.cmp(&a_dir).then_with(|| a_name.cmp(&b_name))
     });
 
     for (i, entry) in entries.iter().enumerate() {
@@ -173,20 +174,15 @@ fn print_tree(
         } else {
             String::new()
         };
+        let display = dpp::FsName::Utf16(entry.name.clone()).to_escaped_display();
 
-        outln!(
-            "  {prefix}{d}{connector}{r} {color}{b}{}{r}{size_str}",
-            entry.name
-        );
+        outln!("  {prefix}{d}{connector}{r} {color}{b}{display}{r}{size_str}");
 
-        if entry.kind == hfsplus::EntryKind::Directory && !entry.name.starts_with('.') {
-            let component = hfsplus::catalog::name_to_path_component(&entry.name);
-            let child_path = if path == "/" {
-                format!("/{component}")
-            } else {
-                format!("{path}/{component}")
-            };
-            print_tree(hfs, &child_path, &child_prefix, depth + 1, max_depth)?;
+        if entry.kind == hfsplus::EntryKind::Directory
+            && entry.name.first() != Some(&u16::from(b'.'))
+        {
+            let children = hfs.list_directory_by_id(entry.cnid)?;
+            print_tree(hfs, children, &child_prefix, depth + 1, max_depth)?;
         }
     }
 
@@ -322,8 +318,8 @@ fn find(
                 return false;
             }
             if let Some(ref pattern) = name_pattern {
-                let basename = e.path.rsplit('/').next().unwrap_or(&e.path);
-                if !glob_match(pattern, basename) {
+                let basename = dpp::FsName::Utf16(e.entry.name.clone()).to_escaped_display();
+                if !glob_match(pattern, &basename) {
                     return false;
                 }
             }
@@ -343,10 +339,10 @@ fn find(
             } else {
                 String::new()
             };
+            let display_path = dpp::FsWalkEntry::from(*entry).display_path();
             outln!(
-                "  {d}{}{r} {color}{}{r}{size_str}",
+                "  {d}{}{r} {color}{display_path}{r}{size_str}",
                 kind_icon(entry.entry.kind),
-                entry.path,
             );
         }
         outln!();

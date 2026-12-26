@@ -99,14 +99,15 @@ pub(crate) fn run(
             let mut pkg_time = None;
             let mut pbzx_total_time = None;
             let mut payload_label = "PBZX payload";
-            let pkg_files: Vec<_> = entries
+            let pkg_files: Vec<String> = entries
                 .iter()
-                .filter(|e| e.entry.kind == dpp::FsEntryKind::File && e.path.ends_with(".pkg"))
+                .filter(|e| e.entry.kind == dpp::FsEntryKind::File)
+                .filter_map(|e| e.path_str().ok().filter(|p| p.ends_with(".pkg")))
                 .collect();
 
             if !pkg_files.is_empty() {
                 section("Stage 4: PKG Open (XAR parse)");
-                let pkg_path = &pkg_files[0].path;
+                let pkg_path = &pkg_files[0];
                 let t = Instant::now();
                 let pkg = fs.open_pkg_with_mode(pkg_path, mode)?;
                 let pkg_time_local = t.elapsed();
@@ -144,7 +145,7 @@ pub(crate) fn run(
                         kv("Uncompressed payload", &format_size(data.size));
                     }
 
-                    let mut pkg_mut = fs.open_pkg_with_mode(&pkg_files[0].path, mode)?;
+                    let mut pkg_mut = fs.open_pkg_with_mode(pkg_path, mode)?;
                     let t = Instant::now();
                     let payload = pkg_mut.payload(comp)?;
                     let payload_time = t.elapsed();

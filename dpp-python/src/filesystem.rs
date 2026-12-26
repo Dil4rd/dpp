@@ -84,11 +84,24 @@ impl PyHfsVolume {
             .map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))?;
         Ok(entries
             .iter()
-            .map(|e| PyDirEntry {
-                name: e.name.clone(),
-                kind: format!("{:?}", e.kind).to_lowercase(),
-                size: e.size,
-            })
+            .map(|e| PyDirEntry::from(&dpp::FsDirEntry::from(e)))
+            .collect())
+    }
+
+    /// List entries in the folder with catalog node ID `id`.
+    fn list_directory_by_id(&mut self, id: u64) -> PyResult<Vec<PyDirEntry>> {
+        let cnid = u32::try_from(id).map_err(|_| {
+            to_pyerr(dpp::DppError::Hfs(
+                dpp::hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")),
+            ))
+        })?;
+        let vol = self.vol()?;
+        let entries = vol
+            .list_directory_by_id(cnid)
+            .map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))?;
+        Ok(entries
+            .iter()
+            .map(|e| PyDirEntry::from(&dpp::FsDirEntry::from(e)))
             .collect())
     }
 
@@ -101,11 +114,40 @@ impl PyHfsVolume {
         Ok(PyBytes::new(py, &data))
     }
 
+    /// Read the file with catalog node ID `id` into bytes.
+    fn read_file_by_id<'py>(&mut self, py: Python<'py>, id: u64) -> PyResult<Bound<'py, PyBytes>> {
+        let cnid = u32::try_from(id).map_err(|_| {
+            to_pyerr(dpp::DppError::Hfs(
+                dpp::hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")),
+            ))
+        })?;
+        let vol = self.vol()?;
+        let data = vol
+            .read_file_by_id(cnid)
+            .map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))?;
+        Ok(PyBytes::new(py, &data))
+    }
+
     /// Get file metadata.
     fn stat(&mut self, path: &str) -> PyResult<PyFileStat> {
         let vol = self.vol()?;
         let stat = vol
             .stat(path)
+            .map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))?;
+        let fs_stat = dpp::FsFileStat::from(&stat);
+        Ok(PyFileStat::from(&fs_stat))
+    }
+
+    /// Get metadata for the entry with catalog node ID `id`.
+    fn stat_by_id(&mut self, id: u64) -> PyResult<PyFileStat> {
+        let cnid = u32::try_from(id).map_err(|_| {
+            to_pyerr(dpp::DppError::Hfs(
+                dpp::hfsplus::HfsPlusError::FileNotFound(format!("CNID {id}")),
+            ))
+        })?;
+        let vol = self.vol()?;
+        let stat = vol
+            .stat_by_id(cnid)
             .map_err(|e| to_pyerr(dpp::DppError::Hfs(e)))?;
         let fs_stat = dpp::FsFileStat::from(&stat);
         Ok(PyFileStat::from(&fs_stat))
@@ -235,11 +277,19 @@ impl PyApfsVolume {
             .map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
         Ok(entries
             .iter()
-            .map(|e| PyDirEntry {
-                name: dpp::FsDirEntry::from(e).name,
-                kind: format!("{:?}", e.kind).to_lowercase(),
-                size: e.size,
-            })
+            .map(|e| PyDirEntry::from(&dpp::FsDirEntry::from(e)))
+            .collect())
+    }
+
+    /// List entries in the directory with OID `id`.
+    fn list_directory_by_id(&mut self, id: u64) -> PyResult<Vec<PyDirEntry>> {
+        let vol = self.vol()?;
+        let entries = vol
+            .list_directory_by_oid(id)
+            .map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
+        Ok(entries
+            .iter()
+            .map(|e| PyDirEntry::from(&dpp::FsDirEntry::from(e)))
             .collect())
     }
 
@@ -252,11 +302,30 @@ impl PyApfsVolume {
         Ok(PyBytes::new(py, &data))
     }
 
+    /// Read the file with OID `id` into bytes.
+    fn read_file_by_id<'py>(&mut self, py: Python<'py>, id: u64) -> PyResult<Bound<'py, PyBytes>> {
+        let vol = self.vol()?;
+        let data = vol
+            .read_file_by_oid(id)
+            .map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
+        Ok(PyBytes::new(py, &data))
+    }
+
     /// Get file metadata.
     fn stat(&mut self, path: &str) -> PyResult<PyFileStat> {
         let vol = self.vol()?;
         let stat = vol
             .stat(path)
+            .map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
+        let fs_stat = dpp::FsFileStat::from(&stat);
+        Ok(PyFileStat::from(&fs_stat))
+    }
+
+    /// Get metadata for the entry with OID `id`.
+    fn stat_by_id(&mut self, id: u64) -> PyResult<PyFileStat> {
+        let vol = self.vol()?;
+        let stat = vol
+            .stat_by_oid(id)
             .map_err(|e| to_pyerr(dpp::DppError::Apfs(e)))?;
         let fs_stat = dpp::FsFileStat::from(&stat);
         Ok(PyFileStat::from(&fs_stat))

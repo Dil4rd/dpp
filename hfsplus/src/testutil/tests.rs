@@ -1206,6 +1206,209 @@ fn undecodable_name_lists_lossily_and_does_not_resolve() {
 }
 
 #[test]
+fn walk_rejects_excessive_cumulative_path_bytes() {
+    let mut records = root_records(1);
+    records.extend([
+        build_catalog_entry(
+            CNID_ROOT_FOLDER,
+            "folder_with_long_name",
+            &build_folder_record(16, 1, 0o040755),
+        ),
+        build_catalog_entry(
+            16,
+            "child_with_long_name",
+            &build_folder_record(17, 0, 0o040755),
+        ),
+    ]);
+    let mut vol = HfsVolume::open(Cursor::new(with_catalog_records(&records))).unwrap();
+    let err = vol.walk_with_max_path_bytes(32).unwrap_err();
+    assert!(
+        matches!(err, crate::HfsPlusError::CorruptedData(_)),
+        "{err:?}"
+    );
+    assert_eq!(vol.walk_with_max_path_bytes(1024).unwrap().len(), 2);
+}
+
+#[test]
+fn oversize_decmpfs_fork_attribute_is_rejected_on_listing_and_stat() {
+    use crate::{HfsPlusError, MAX_DECMPFS_XATTR_BYTES};
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs("f", b"x", 0o644, &[("user.tag", b"v")], b"")
+        .build();
+    block_mut(&mut image, ATTRIBUTES_LEAF_BLOCK).fill(0);
+    write_leaf_node(
+        &mut image,
+        ATTRIBUTES_LEAF_BLOCK * BLOCK_SIZE,
+        &[attribute_fork_record(
+            CNID_FIRST_USER,
+            cmpfs::XATTR_NAME,
+            MAX_DECMPFS_XATTR_BYTES + 1,
+            &[],
+        )],
+    );
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    vol.set_max_in_memory(None);
+    assert!(matches!(
+        vol.list_directory("/"),
+        Err(HfsPlusError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        vol.stat("/f"),
+        Err(HfsPlusError::CorruptedData(_))
+    ));
+    assert!(matches!(vol.walk(), Err(HfsPlusError::CorruptedData(_))));
+    assert!(matches!(
+        vol.read_file("/f"),
+        Err(HfsPlusError::CorruptedData(_))
+    ));
+}
+
+#[test]
+fn valid_decmpfs_fork_attribute_reads_only_header_during_listing() {
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs("f", b"x", 0o644, &[("user.tag", b"v")], b"")
+        .build();
+    let header_block = append_block(&mut image, 0);
+    let hdr = decmpfs_attr(4, 1234, &[]);
+    block_mut(&mut image, header_block as usize)[..hdr.len()].copy_from_slice(&hdr);
+
+    // Second extent points far past EOF; listing and stat must read only the
+    // 16-byte header from the first block and succeed.
+    block_mut(&mut image, ATTRIBUTES_LEAF_BLOCK).fill(0);
+    write_leaf_node(
+        &mut image,
+        ATTRIBUTES_LEAF_BLOCK * BLOCK_SIZE,
+        &[attribute_fork_record(
+            CNID_FIRST_USER,
+            cmpfs::XATTR_NAME,
+            2 * BLOCK_SIZE as u64,
+            &[(header_block, 1), (999_999, 1)],
+        )],
+    );
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let entries = vol.list_directory("/").unwrap();
+    assert_eq!(entries[0].size, 1234);
+    let stat = vol.stat("/f").unwrap();
+    assert_eq!(stat.size, 1234);
+    assert!(stat.compression.is_some());
+}
+
+fn catalog_index_record(parent_id: u32, child_node: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_u16(&mut buf, 6); // keyLength: parentID(4) + nameLen(2)
+    push_u32(&mut buf, parent_id);
+    push_u16(&mut buf, 0);
+    push_u32(&mut buf, child_node);
+    buf
+}
+
+fn install_two_level_catalog(
+    image: &mut Vec<u8>,
+    index_records: &[Vec<u8>],
+    leaves: &[&[Vec<u8>]],
+) {
+    use crate::btree;
+    const VH_CATALOG_FILE: usize = VH_EXTENTS_FILE + 80;
+    let total_nodes = 2 + leaves.len() as u32;
+    let start_block = (image.len() / BLOCK_SIZE) as u32;
+    image.resize(image.len() + total_nodes as usize * BLOCK_SIZE, 0);
+    let base = start_block as usize * BLOCK_SIZE;
+
+    // Header node (node 0)
+    let total_leaf_records: u32 = leaves.iter().map(|l| l.len() as u32).sum();
+    write_btree_header_node(image, base, 1, total_leaf_records, 516, 0);
+    let hdr = &mut image[base..base + BLOCK_SIZE];
+    hdr[14..16].copy_from_slice(&2u16.to_be_bytes()); // tree_depth = 2
+    hdr[16..20].copy_from_slice(&1u32.to_be_bytes()); // root_node = 1
+    hdr[24..28].copy_from_slice(&2u32.to_be_bytes()); // first_leaf_node = 2
+    hdr[28..32].copy_from_slice(&(1 + leaves.len() as u32).to_be_bytes()); // last_leaf_node
+    hdr[36..40].copy_from_slice(&total_nodes.to_be_bytes()); // total_nodes
+
+    // Root index node (node 1)
+    write_leaf_node(image, base + BLOCK_SIZE, index_records);
+    let root = &mut image[base + BLOCK_SIZE..base + 2 * BLOCK_SIZE];
+    root[8] = btree::NODE_KIND_INDEX;
+    root[9] = 2;
+
+    // Leaf nodes (nodes 2..)
+    for (idx, leaf) in leaves.iter().enumerate() {
+        let node_num = 2 + idx;
+        write_leaf_node(image, base + node_num * BLOCK_SIZE, leaf);
+        if idx + 1 < leaves.len() {
+            let link = (node_num + 1) as u32;
+            image[base + node_num * BLOCK_SIZE..base + node_num * BLOCK_SIZE + 4]
+                .copy_from_slice(&link.to_be_bytes());
+        }
+    }
+
+    let mut fork = Vec::new();
+    push_fork_data(
+        &mut fork,
+        total_nodes as u64 * BLOCK_SIZE as u64,
+        total_nodes,
+        start_block,
+        total_nodes,
+    );
+    image[VH_CATALOG_FILE..VH_CATALOG_FILE + fork.len()].copy_from_slice(&fork);
+}
+
+#[test]
+fn catalog_misdirected_index_is_rejected_instead_of_linear_scan() {
+    use crate::{HfsPlusError, btree, catalog, volume::VolumeHeader};
+    let mut image = HfsPlusImageBuilder::new().build();
+    let leaf1 = root_records(1);
+    let leaf2 = vec![build_catalog_entry(
+        16,
+        "mid",
+        &build_folder_record(20, 0, 0o040755),
+    )];
+    let leaf3 = vec![build_catalog_entry(
+        20,
+        "target",
+        &build_folder_record(21, 0, 0o040755),
+    )];
+    // Misdirected index: parent 20 points back to leaf 2 instead of leaf 4.
+    let index = vec![
+        catalog_index_record(CNID_ROOT_PARENT, 2),
+        catalog_index_record(20, 2),
+    ];
+    install_two_level_catalog(&mut image, &index, &[&leaf1, &leaf2, &leaf3]);
+
+    let mut reader = Cursor::new(image);
+    reader.set_position(1024);
+    let header = VolumeHeader::parse(&mut reader).unwrap();
+    let catalog_header =
+        btree::read_btree_header(&mut reader, &header.catalog_file, header.block_size).unwrap();
+    let err =
+        catalog::list_directory_records(&mut reader, &header, &catalog_header, 20).unwrap_err();
+    assert!(matches!(err, HfsPlusError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
+fn catalog_out_of_order_index_keys_are_rejected() {
+    use crate::{HfsPlusError, btree, catalog, volume::VolumeHeader};
+    let mut image = HfsPlusImageBuilder::new().build();
+    let leaf1 = root_records(0);
+    // Descending parent CNIDs in the root index node.
+    let index = vec![
+        catalog_index_record(20, 2),
+        catalog_index_record(CNID_ROOT_FOLDER, 2),
+    ];
+    install_two_level_catalog(&mut image, &index, &[&leaf1]);
+
+    let mut reader = Cursor::new(image);
+    reader.set_position(1024);
+    let header = VolumeHeader::parse(&mut reader).unwrap();
+    let catalog_header =
+        btree::read_btree_header(&mut reader, &header.catalog_file, header.block_size).unwrap();
+    let err =
+        catalog::list_directory_records(&mut reader, &header, &catalog_header, 20).unwrap_err();
+    assert!(matches!(err, HfsPlusError::InvalidBTree(_)), "{err:?}");
+}
+
+#[test]
 fn read_by_id_matches_read_by_path() {
     let mut vol = HfsVolume::open(Cursor::new(slash_colon_image())).unwrap();
     for entry in vol.walk().unwrap() {

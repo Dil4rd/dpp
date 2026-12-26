@@ -490,82 +490,90 @@ pub fn list_directory_records<R: Read + Seek>(
 
     // Find starting position: search for the parent_cnid with empty name
     // This should land us at or before the first record for this parent
-    let start_node = find_leaf_for_parent(reader, btree_header, parent_cnid, &comparator)?;
+    let start_node = find_leaf_for_parent(reader, btree_header, vol.is_hfsx, &comparator)?;
 
     if start_node == 0 {
         return Ok(Vec::new());
     }
 
-    // Scan through leaf nodes collecting all records with matching parent_id
-    let match_fn = |record_data: &[u8]| -> Option<bool> {
-        match parse_catalog_key(record_data) {
-            Ok((key, _)) => {
-                if key.parent_id < parent_cnid {
-                    Some(false) // skip, keep scanning
-                } else if key.parent_id == parent_cnid {
-                    Some(true) // match
-                } else {
-                    None // past our parent, stop
-                }
-            }
-            Err(_) => Some(false),
-        }
-    };
-
-    let parse_fn = |record_data: &[u8]| -> Result<Option<DirRecord>> {
-        let (key, record_offset) = parse_catalog_key(record_data)?;
-        if record_offset >= record_data.len() {
-            return Ok(None);
-        }
-        let record = parse_catalog_record(&record_data[record_offset..])?;
-        let name = unicode::utf16_to_string(&key.node_name);
-
-        match record {
-            CatalogRecord::Folder(_) | CatalogRecord::File(_) => {
-                Ok(Some(DirRecord { name, record }))
-            }
-            // Skip thread records
-            CatalogRecord::FolderThread(_) | CatalogRecord::FileThread(_) => Ok(None),
-        }
-    };
-
-    // Collect entries, filtering out thread records
+    // Collect entries, filtering out thread records. In a valid B-tree,
+    // `find_leaf_for_parent` lands on either the first leaf holding
+    // `parent_cnid` or the leaf immediately before it, so at most one leaf can
+    // contain keys with `parent_id < parent_cnid`.
     let mut entries = Vec::new();
     let mut current_node_num = start_node;
     let mut chain = btree::LeafChain::default();
+    let mut passed_start_leaf = false;
+    let mut seen_target = false;
 
     while current_node_num != 0 {
         chain.visit(current_node_num)?;
         let node = btree::read_node(reader, btree_header, current_node_num)?;
 
         if node.descriptor.kind != btree::NODE_KIND_LEAF {
-            break;
+            return Err(HfsPlusError::InvalidBTree(format!(
+                "expected catalog leaf node, got kind {}",
+                node.descriptor.kind
+            )));
+        }
+        if passed_start_leaf && node.descriptor.num_records == 0 {
+            return Err(HfsPlusError::InvalidBTree(format!(
+                "catalog leaf {current_node_num} is empty"
+            )));
         }
 
         for i in 0..node.descriptor.num_records as usize {
             let record_data = node.record_data(i)?;
-            match match_fn(record_data) {
-                Some(true) => {
-                    if let Some(entry) = parse_fn(record_data)? {
-                        entries.push(entry);
+            let (key, record_offset) = parse_catalog_key(record_data)?;
+            match key.parent_id.cmp(&parent_cnid) {
+                std::cmp::Ordering::Less => {
+                    if passed_start_leaf || seen_target {
+                        return Err(HfsPlusError::InvalidBTree(format!(
+                            "catalog leaf {current_node_num} holds parent {} before target \
+                             {parent_cnid}; index or leaf order is corrupt",
+                            key.parent_id
+                        )));
                     }
                 }
-                Some(false) => continue,
-                None => return Ok(entries),
+                std::cmp::Ordering::Equal => {
+                    seen_target = true;
+                    if record_offset >= record_data.len() {
+                        continue;
+                    }
+                    let record = parse_catalog_record(&record_data[record_offset..])?;
+                    if matches!(record, CatalogRecord::Folder(_) | CatalogRecord::File(_)) {
+                        entries.push(DirRecord {
+                            name: unicode::utf16_to_string(&key.node_name),
+                            record,
+                        });
+                    }
+                }
+                std::cmp::Ordering::Greater => return Ok(entries),
             }
         }
 
+        passed_start_leaf = true;
         current_node_num = node.descriptor.forward_link;
     }
 
     Ok(entries)
 }
 
+fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::cmp::Ordering {
+    a.parent_id.cmp(&b.parent_id).then_with(|| {
+        if is_hfsx {
+            unicode::compare_binary(&a.node_name, &b.node_name)
+        } else {
+            unicode::compare_case_insensitive(&a.node_name, &b.node_name)
+        }
+    })
+}
+
 /// Find the leaf node that should contain (or precede) records for a given parent CNID
 fn find_leaf_for_parent<R: Read + Seek>(
     reader: &mut R,
     btree_header: &BTreeHeaderRecord,
-    _parent_cnid: u32,
+    is_hfsx: bool,
     comparator: &dyn Fn(&[u8]) -> Result<std::cmp::Ordering>,
 ) -> Result<u32> {
     if btree_header.root_node == 0 {
@@ -586,9 +594,19 @@ fn find_leaf_for_parent<R: Read + Seek>(
             btree::NODE_KIND_INDEX => {
                 let mut child_node = 0u32;
                 let mut found = false;
+                let mut prev_key: Option<CatalogKey> = None;
 
                 for i in 0..node.descriptor.num_records as usize {
                     let record_data = node.record_data(i)?;
+                    let (key, _) = parse_catalog_key(record_data)?;
+                    if let Some(prev) = &prev_key
+                        && compare_catalog_keys(prev, &key, is_hfsx) == std::cmp::Ordering::Greater
+                    {
+                        return Err(HfsPlusError::InvalidBTree(format!(
+                            "catalog index node {current_node_num} keys are out of order at record {i}"
+                        )));
+                    }
+                    prev_key = Some(key);
                     match comparator(record_data)? {
                         std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {
                             child_node = btree::extract_index_child_pub(record_data)?;

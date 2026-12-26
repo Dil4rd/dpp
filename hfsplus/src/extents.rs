@@ -108,19 +108,19 @@ impl<R: Read + Seek> Read for ForkReader<'_, R> {
 impl<R: Read + Seek> Seek for ForkReader<'_, R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let new_pos = match pos {
-            SeekFrom::Start(offset) => offset as i64,
-            SeekFrom::Current(offset) => self.position as i64 + offset,
-            SeekFrom::End(offset) => self.logical_size as i64 + offset,
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.logical_size.checked_add_signed(offset),
         };
 
-        if new_pos < 0 {
+        let Some(new_pos) = new_pos else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "seek before start of file",
+                "seek out of range",
             ));
-        }
+        };
 
-        self.position = new_pos as u64;
+        self.position = new_pos;
         Ok(self.position)
     }
 }
@@ -407,4 +407,41 @@ pub(crate) fn lookup_overflow_extents<R: Read + Seek>(
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn fork_reader_seek_handles_overflow_and_large_sizes() {
+        let fork = ForkData {
+            logical_size: u64::MAX,
+            clump_size: 0,
+            total_blocks: 0,
+            extents: [ExtentDescriptor::default(); 8],
+        };
+        let mut backing = Cursor::new(Vec::<u8>::new());
+        let mut reader = ForkReader::new(&mut backing, &fork, 4096);
+
+        assert_eq!(reader.seek(SeekFrom::Start(u64::MAX)).unwrap(), u64::MAX);
+        assert_eq!(
+            reader.seek(SeekFrom::Current(1)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), u64::MAX);
+        assert_eq!(reader.seek(SeekFrom::End(-10)).unwrap(), u64::MAX - 10);
+        assert_eq!(
+            reader.seek(SeekFrom::End(1)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(
+            reader.seek(SeekFrom::Current(-1)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            reader.seek(SeekFrom::Current(i64::MIN)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+}

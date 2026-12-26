@@ -149,8 +149,8 @@ pub fn lookup_extents<R: Read + Seek>(
     name: &str,
     start_block: u32,
 ) -> Result<Vec<ExtentDescriptor>> {
-    let name = unicode::string_to_utf16(name);
-    let comparator = |record: &[u8]| compare_key(record, file_id, &name, start_block);
+    let name_utf16 = unicode::string_to_utf16(name);
+    let comparator = |record: &[u8]| compare_key(record, file_id, &name_utf16, start_block);
 
     let Some((node, index)) = btree::search_btree(reader, attributes_btree, &comparator)? else {
         return Ok(Vec::new());
@@ -169,9 +169,8 @@ pub fn lookup_extents<R: Read + Seek>(
             })
             .collect(),
         other => Err(HfsPlusError::CorruptedData(format!(
-            "attribute {:?} on file {file_id}: expected an extents record at block \
-             {start_block}, found record type {other:#x}",
-            String::from_utf16_lossy(&name)
+            "attribute {name:?} on file {file_id}: expected an extents record at block \
+             {start_block}, found record type {other:#x}"
         ))),
     }
 }

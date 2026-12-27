@@ -78,7 +78,7 @@ let mut vol = HfsVolume::open(BufReader::new(file))?;
 
 // List root directory
 for entry in vol.list_directory("/")? {
-    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name);
+    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name_str()?);
 }
 ```
 
@@ -109,7 +109,7 @@ vol.set_max_in_memory(None);           // or disable it
 ```rust
 for entry in vol.walk()? {
     if entry.entry.kind == hfsplus::EntryKind::File {
-        println!("{}: {} bytes", entry.path, entry.entry.size);
+        println!("{}: {} bytes", entry.path_str()?, entry.entry.size);
     }
 }
 ```

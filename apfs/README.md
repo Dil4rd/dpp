@@ -86,7 +86,7 @@ println!("{}: {} files, {} dirs", info.name, info.num_files, info.num_directorie
 
 // List root directory
 for entry in vol.list_directory("/")? {
-    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name);
+    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name_str()?);
 }
 ```
 
@@ -149,7 +149,7 @@ and `run` commands, usage in its header); build with
 ```rust
 for entry in vol.walk()? {
     if entry.entry.kind == apfs::EntryKind::File {
-        println!("{}: {} bytes", entry.path, entry.entry.size);
+        println!("{}: {} bytes", entry.path_str()?, entry.entry.size);
     }
 }
 ```

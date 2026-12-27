@@ -235,14 +235,16 @@ mod tests {
             let ff = host_relative_components(&[FsName::Bytes(b"x\xff".to_vec())], os).unwrap();
             let fe = host_relative_components(&[FsName::Bytes(b"x\xfe".to_vec())], os).unwrap();
             let lit = host_relative_components(&[FsName::Bytes(br"x\xff".to_vec())], os).unwrap();
-            assert_ne!(ff, fe);
-            assert_ne!(ff, lit);
-            assert_ne!(fe, lit);
+            // Compare raw OsStr: on Windows, PathBuf::eq treats `\` as a
+            // separator and collapses `\\` when asserting on HostOs::Unix output.
+            assert_ne!(ff.as_os_str(), fe.as_os_str());
+            assert_ne!(ff.as_os_str(), lit.as_os_str());
+            assert_ne!(fe.as_os_str(), lit.as_os_str());
 
             let slash = host_relative_components(&[FsName::Bytes(b"a/b".to_vec())], os).unwrap();
             let lit_2f =
                 host_relative_components(&[FsName::Bytes(br"a\x2fb".to_vec())], os).unwrap();
-            assert_ne!(slash, lit_2f);
+            assert_ne!(slash.as_os_str(), lit_2f.as_os_str());
 
             let s1 = host_relative_components(&[FsName::Utf16(vec![0x0061, 0xD800])], os).unwrap();
             let s_lit = host_relative_components(
@@ -250,7 +252,7 @@ mod tests {
                 os,
             )
             .unwrap();
-            assert_ne!(s1, s_lit);
+            assert_ne!(s1.as_os_str(), s_lit.as_os_str());
         }
         assert!(host_relative_components(&[], HostOs::Unix).is_err());
     }

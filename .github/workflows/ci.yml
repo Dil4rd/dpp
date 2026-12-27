@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
     branches: [main, dev]
   # Advisories are published against dependencies we did not touch, so a
@@ -19,10 +19,10 @@ on:
 permissions:
   contents: read
 
-# Keyed on the branch, not the ref, so a push to a branch with an open pull
-# request and that pull request's run share one group: the later run cancels
-# the earlier instead of testing the same commit twice. The head repository is
-# part of the key so a fork's branch cannot cancel ours by sharing its name.
+# Keyed on the branch, not the ref, so superseded runs on the same branch or
+# pull request share one group and the newer run cancels the earlier one. The
+# head repository is part of the key so a fork's branch cannot cancel ours by
+# sharing its name.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true

@@ -96,7 +96,7 @@ println!("Filesystem: {:?}", fs.fs_type());
 
 // List root directory (unified FsDirEntry)
 for entry in fs.list_directory("/")? {
-    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name);
+    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name_str()?);
 }
 
 // Get unified volume info
@@ -132,7 +132,7 @@ let mut hfs = pipeline.open_hfs()?;
 
 // List root directory
 for entry in hfs.list_directory("/")? {
-    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name);
+    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name_str()?);
 }
 
 // Read a file
@@ -154,7 +154,7 @@ println!("Volume: {} ({} files)", vi.name, vi.num_files);
 
 // List root directory
 for entry in apfs.list_directory("/")? {
-    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name);
+    println!("{:?} {:>12} {}", entry.kind, entry.size, entry.name_str()?);
 }
 ```
 

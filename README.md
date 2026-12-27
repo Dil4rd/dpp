@@ -106,7 +106,7 @@ let mut pipeline = dpp::DmgPipeline::open("image.dmg")?;
 let mut fs = pipeline.open_filesystem()?;
 
 for entry in fs.list_directory("/")? {
-    println!("{}", entry.name);
+    println!("{}", entry.name_str()?);
 }
 ```
 

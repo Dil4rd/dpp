@@ -273,6 +273,7 @@ fn test_decmpfs_inline_is_decompressed() {
             )],
             b"",
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -312,6 +313,7 @@ fn test_decmpfs_resource_fork_is_decompressed() {
             )],
             &decmpfs_resource_fork(&blocks),
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -336,6 +338,7 @@ fn test_stat_reports_the_decompressed_size() {
             )],
             b"",
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .add_file("plain.txt", b"plain", 0o644)
         .build();
 
@@ -373,6 +376,7 @@ fn test_list_directory_and_walk_agree_with_stat() {
             )],
             b"",
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .add_file("plain.txt", b"plain", 0o644)
         .build();
 
@@ -413,6 +417,7 @@ fn test_compression_attributes_are_classified_apart() {
             ],
             b"",
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -447,6 +452,7 @@ fn test_open_file_rejects_a_compressed_file() {
             )],
             b"",
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -941,6 +947,7 @@ fn limit_counts_the_resource_fork_not_just_the_declared_size() {
             &[("com.apple.decmpfs", &decmpfs_attr(4, 16, &[]))],
             &[0u8; 32 * 1024],
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -978,6 +985,7 @@ fn read_file_to_honours_the_limit_on_compressed_files() {
             )],
             b"",
         )
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
 
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -1310,6 +1318,7 @@ fn oversize_decmpfs_fork_attribute_is_rejected_on_listing_and_stat() {
     use crate::{HfsPlusError, MAX_DECMPFS_XATTR_BYTES};
     let mut image = HfsPlusImageBuilder::new()
         .add_file_with_xattrs("f", b"x", 0o644, &[("user.tag", b"v")], b"")
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
     block_mut(&mut image, ATTRIBUTES_LEAF_BLOCK).fill(0);
     write_leaf_node(
@@ -1345,6 +1354,7 @@ fn oversize_decmpfs_fork_attribute_is_rejected_on_listing_and_stat() {
 fn valid_decmpfs_fork_attribute_reads_only_header_during_listing() {
     let mut image = HfsPlusImageBuilder::new()
         .add_file_with_xattrs("f", b"x", 0o644, &[("user.tag", b"v")], b"")
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .build();
     let header_block = append_block(&mut image, 0);
     let hdr = decmpfs_attr(4, 1234, &[]);
@@ -1825,6 +1835,7 @@ fn test_empty_and_inconsistent_attributes_fork() {
     }
 
     // Cases C, D: total_blocks > 0 with logical_size == 0 or 256 -> InvalidBTree.
+    // An unflagged file never touches the attributes B-tree during walk().
     for logical_size in [0u64, 256u64] {
         let mut image = build();
         image[ATTRS_FORK..ATTRS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
@@ -1833,11 +1844,7 @@ fn test_empty_and_inconsistent_attributes_fork() {
             vol.get_xattr("/f.txt", "user.test"),
             Err(crate::HfsPlusError::InvalidBTree(_))
         ));
-        #[cfg(feature = "decmpfs")]
-        assert!(matches!(
-            vol.walk(),
-            Err(crate::HfsPlusError::InvalidBTree(_))
-        ));
+        assert_eq!(vol.walk().unwrap().len(), 1);
     }
 
     // Case F: total_blocks > 0 with zeroed extents -> InvalidBTree.
@@ -1848,9 +1855,125 @@ fn test_empty_and_inconsistent_attributes_fork() {
         vol.get_xattr("/f.txt", "user.test"),
         Err(crate::HfsPlusError::InvalidBTree(_))
     ));
+    assert_eq!(vol.walk().unwrap().len(), 1);
+
+    // When a file carries UF_COMPRESSED, walk() opens the attributes B-tree
+    // and fails with InvalidBTree on Cases C, D, and F.
     #[cfg(feature = "decmpfs")]
+    {
+        let build_flagged = || {
+            let mut builder = HfsPlusImageBuilder::new();
+            builder
+                .add_file("f.txt", b"data", 0o644)
+                .set_last_file_owner_flags(catalog::UF_COMPRESSED);
+            builder.build()
+        };
+        for logical_size in [0u64, 256u64] {
+            let mut image = build_flagged();
+            image[ATTRS_FORK..ATTRS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
+            let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+            assert!(matches!(
+                vol.walk(),
+                Err(crate::HfsPlusError::InvalidBTree(_))
+            ));
+        }
+        let mut image = build_flagged();
+        image[ATTRS_FORK + 16..ATTRS_FORK + 80].fill(0);
+        let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+        assert!(matches!(
+            vol.walk(),
+            Err(crate::HfsPlusError::InvalidBTree(_))
+        ));
+    }
+}
+
+#[cfg(feature = "decmpfs")]
+#[test]
+fn decmpfs_xattr_without_uf_compressed_reads_data_fork() {
+    use std::io::Read;
+    let data = b"DATAFORK-CONTENT\n";
+    let mut payload = vec![0xff];
+    payload.extend_from_slice(b"FROM-XATTR!\n");
+    let image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs(
+            "plain.txt",
+            data,
+            0o644,
+            &[("com.apple.decmpfs", &decmpfs_attr(3, 12, &payload))],
+            b"",
+        )
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let stat = vol.stat("/plain.txt").unwrap();
+    assert_eq!(stat.size, data.len() as u64);
+    assert!(stat.compression.is_none());
+    assert_eq!(vol.list_directory("/").unwrap()[0].size, data.len() as u64);
+    assert_eq!(vol.walk().unwrap()[0].entry.size, data.len() as u64);
+    assert_eq!(vol.read_file("/plain.txt").unwrap(), data);
+    let mut streamed = Vec::new();
+    assert_eq!(
+        vol.read_file_to("/plain.txt", &mut streamed).unwrap(),
+        data.len() as u64
+    );
+    assert_eq!(streamed, data);
+    let mut opened = Vec::new();
+    vol.open_file("/plain.txt")
+        .unwrap()
+        .read_to_end(&mut opened)
+        .unwrap();
+    assert_eq!(opened, data);
+    assert_eq!(
+        vol.list_xattrs("/plain.txt").unwrap(),
+        vec![XattrEntry {
+            name: "com.apple.decmpfs".to_string(),
+            kind: XattrKind::User,
+        }]
+    );
+}
+
+#[cfg(feature = "decmpfs")]
+#[test]
+fn uf_compressed_without_decmpfs_xattr_reads_data_fork() {
+    let image = HfsPlusImageBuilder::new()
+        .add_file("plain.txt", b"plain", 0o644)
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let stat = vol.stat("/plain.txt").unwrap();
+    assert!(stat.compression.is_none());
+    assert_eq!(stat.size, 5);
+    assert_eq!(vol.read_file("/plain.txt").unwrap(), b"plain");
+}
+
+#[cfg(feature = "decmpfs")]
+#[test]
+fn corrupt_decmpfs_header_does_not_abort_sibling_listing() {
+    use crate::HfsPlusError;
+    let mut bad_attr = b"XXXX".to_vec();
+    bad_attr.resize(16, 0);
+    let image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs("bad.txt", b"", 0o644, &[("com.apple.decmpfs", &bad_attr)], b"")
+        .set_last_file_owner_flags(catalog::UF_COMPRESSED)
+        .add_file("good.txt", b"hello", 0o644)
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let listed = vol.list_directory("/").unwrap();
+    assert_eq!(listed.len(), 2);
+    let bad = listed.iter().find(|e| e.name_str().unwrap() == "bad.txt").unwrap();
+    let good = listed.iter().find(|e| e.name_str().unwrap() == "good.txt").unwrap();
+    assert_eq!(bad.size, 0);
+    assert_eq!(good.size, 5);
+    assert_eq!(vol.walk().unwrap().len(), 2);
+    assert_eq!(vol.read_file("/good.txt").unwrap(), b"hello");
+
+    assert!(matches!(vol.stat("/bad.txt"), Err(HfsPlusError::Compression(_))));
+    assert!(matches!(vol.read_file("/bad.txt"), Err(HfsPlusError::Compression(_))));
     assert!(matches!(
-        vol.walk(),
-        Err(crate::HfsPlusError::InvalidBTree(_))
+        vol.read_file_to("/bad.txt", std::io::sink()),
+        Err(HfsPlusError::Compression(_))
     ));
+    assert!(matches!(vol.open_file("/bad.txt"), Err(HfsPlusError::Compression(_))));
 }

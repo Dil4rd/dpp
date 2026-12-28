@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `catalog::FileInfo` (`FndrFileInfo`), `catalog::FolderInfo` (`FndrDirInfo`),
-  `catalog::SYMLINK_FILE_TYPE`, and `catalog::SYMLINK_CREATOR`; parsed into
+  `catalog::SYMLINK_FILE_TYPE`, `catalog::SYMLINK_CREATOR`,
+  `catalog::UF_COMPRESSED`, and `CatalogFile::has_compressed_flag`; parsed into
   `CatalogFile` and `CatalogFolder` as `user_info` and `finder_info: [u8; 16]`.
 - `HfsVolume::read_resource_fork` and `HfsVolume::read_resource_fork_by_id`
   read a file's raw resource fork with `max_in_memory` and short-read checks.
@@ -21,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HfsVolume::list_xattrs*`).
 - `testutil::HfsPlusImageBuilder`: `add_file_with_resource_fork`,
   `add_file_with_finder_info`, `set_last_file_finder_info`,
-  `set_last_file_dates`, `add_folder`, `set_last_folder_finder_info`, and
-  `without_extents_file`.
+  `set_last_file_dates`, `set_last_file_owner_flags`, `add_folder`,
+  `set_last_folder_finder_info`, and `without_extents_file`.
 - "Migrating from 0.2" section in `README.md`.
 
 ### Changed
@@ -38,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it eagerly in `open`.
 - `btree::read_btree_header` rejects B-tree forks with `total_blocks == 0` (for
   mandatory/direct reads) or `logical_size < 512` with `InvalidBTree`.
+
+### Fixed
+
+- Transparent compression (`decmpfs`) is now gated on `catalog::UF_COMPRESSED`
+  (`owner_flags & 0x20`, matching xnu `core/hfs_vnops.c` and
+  `bsd/kern/decmpfs.c`); unflagged files with a `com.apple.decmpfs` xattr read
+  their data fork and classify the xattr as `XattrKind::User`. Directory
+  listings and `walk()` also avoid probing the attributes B-tree for unflagged
+  files and degrade a malformed `decmpfs` header (`HfsPlusError::Compression`)
+  to the raw fork size so healthy siblings still list (`stat`, `read_file`,
+  `read_file_to`, and `open_file` remain strict).
 
 ## [0.7.0] - 2026-12-27
 

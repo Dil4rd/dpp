@@ -77,6 +77,8 @@ struct FileEntry {
     create_date: u32,
     /// HFS+ `contentModDate`.
     content_mod_date: u32,
+    /// BSD `owner_flags` (e.g., [`catalog::UF_COMPRESSED`]).
+    owner_flags: u8,
 }
 
 struct FolderEntry {
@@ -182,6 +184,7 @@ impl HfsPlusImageBuilder {
             finder_info: [0u8; 16],
             create_date: 0,
             content_mod_date: 0,
+            owner_flags: 0,
         });
         self
     }
@@ -234,6 +237,14 @@ impl HfsPlusImageBuilder {
         let entry = self.files.last_mut().expect("no file added yet");
         entry.create_date = create_date;
         entry.content_mod_date = content_mod_date;
+        self
+    }
+
+    /// Set BSD `owner_flags` (e.g. [`catalog::UF_COMPRESSED`]) on the most
+    /// recently added file.
+    pub fn set_last_file_owner_flags(&mut self, owner_flags: u8) -> &mut Self {
+        let entry = self.files.last_mut().expect("no file added yet");
+        entry.owner_flags = owner_flags;
         self
     }
 
@@ -491,6 +502,7 @@ impl HfsPlusImageBuilder {
                             &file.finder_info,
                             file.create_date,
                             file.content_mod_date,
+                            file.owner_flags,
                         ),
                     ));
                 }
@@ -732,7 +744,7 @@ fn build_folder_record_with_meta(
     for _ in 0..5 {
         push_u32(&mut buf, 0); // dates
     }
-    push_bsd_info(&mut buf, mode);
+    push_bsd_info(&mut buf, mode, 0);
     push_folder_info(&mut buf, user_info);
     buf.extend_from_slice(finder_info);
     push_u32(&mut buf, 0); // text_encoding
@@ -753,6 +765,7 @@ fn build_file_record_with_meta(
     finder_info: &[u8; 16],
     create_date: u32,
     content_mod_date: u32,
+    owner_flags: u8,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u16(&mut buf, RECORD_TYPE_FILE);
@@ -764,7 +777,7 @@ fn build_file_record_with_meta(
     for _ in 0..3 {
         push_u32(&mut buf, 0); // attribute_mod, access, backup dates
     }
-    push_bsd_info(&mut buf, mode);
+    push_bsd_info(&mut buf, mode, owner_flags);
     push_file_info(&mut buf, user_info);
     buf.extend_from_slice(finder_info);
     push_u32(&mut buf, 0); // text_encoding
@@ -860,11 +873,11 @@ fn build_thread_record_utf16(record_type: u16, parent_id: u32, name: &[u16]) -> 
 // Primitive helpers
 // ---------------------------------------------------------------------------
 
-fn push_bsd_info(buf: &mut Vec<u8>, mode: u16) {
+fn push_bsd_info(buf: &mut Vec<u8>, mode: u16, owner_flags: u8) {
     push_u32(buf, 0); // owner_id
     push_u32(buf, 0); // group_id
     buf.push(0); // admin_flags
-    buf.push(0); // owner_flags
+    buf.push(owner_flags);
     push_u16(buf, mode);
     push_u32(buf, 0); // special
 }

@@ -58,6 +58,13 @@ pub struct FolderInfo {
     pub reserved: i16,
 }
 
+/// BSD user flag indicating transparent compression (`UF_COMPRESSED`,
+/// stored in [`HfsPlusBsdInfo::owner_flags`]). Without this flag set,
+/// macOS ignores any `com.apple.decmpfs` extended attribute and reads the
+/// file's data fork as usual (`core/hfs_vnops.c:343`,
+/// `bsd/kern/decmpfs.c:838`).
+pub const UF_COMPRESSED: u8 = 0x20;
+
 /// BSD permissions
 #[derive(Debug, Clone)]
 pub struct HfsPlusBsdInfo {
@@ -86,6 +93,14 @@ pub struct CatalogFile {
     pub data_fork: ForkData,
     pub resource_fork: ForkData,
     pub text_encoding: u32,
+}
+
+impl CatalogFile {
+    /// Whether the catalog record's BSD `owner_flags` carry
+    /// [`UF_COMPRESSED`].
+    pub fn has_compressed_flag(&self) -> bool {
+        self.permissions.owner_flags & UF_COMPRESSED != 0
+    }
 }
 
 /// Catalog folder record

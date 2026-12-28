@@ -161,19 +161,30 @@ impl WalkEntry {
     }
 }
 
+fn is_symlink_mode(mode: u16) -> bool {
+    mode & 0o170000 == 0o120000
+}
+
 /// Pair each attribute name with its kind.
 ///
-/// The file counts as compressed when the header attribute is present, which is
-/// the same condition `read_file` decompresses on. Deriving it from the listing
-/// keeps the two in step: if `read_file` treated the resource fork as a
-/// payload, this reports it as machinery.
+/// Matches Apple's `hfs_hides_xattr` (`core/hfs_vnops.c:447`) and
+/// `decmpfs_hides_xattr` (`bsd/kern/decmpfs.c:1071`): the file counts as
+/// compressed only when both `UF_COMPRESSED` and `com.apple.decmpfs` are
+/// present, which is the same condition `read_file` decompresses on. When
+/// `UF_COMPRESSED` is clear, macOS exposes a leftover `com.apple.decmpfs`
+/// attribute as an ordinary user attribute rather than hiding it (whereas
+/// `cmpfs::classify_xattr` treats the header name as machinery on its own).
 #[cfg(feature = "decmpfs")]
-fn classify(names: Vec<String>) -> Vec<XattrEntry> {
-    let compressed = names.iter().any(|name| name == cmpfs::XATTR_NAME);
+fn classify(names: Vec<String>, has_compressed_flag: bool) -> Vec<XattrEntry> {
+    let compressed = has_compressed_flag && names.iter().any(|name| name == cmpfs::XATTR_NAME);
     names
         .into_iter()
         .map(|name| XattrEntry {
-            kind: cmpfs::classify_xattr(&name, compressed),
+            kind: if compressed {
+                cmpfs::classify_xattr(&name, true)
+            } else {
+                XattrKind::User
+            },
             name,
         })
         .collect()
@@ -327,13 +338,25 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Make listed sizes agree with `stat`: a compressed file's data fork is
     /// empty, so its listed size is the decmpfs header's uncompressed size,
     /// exactly as `stat` reports it.
+    ///
+    /// PROVISIONAL(anomaly-channel): a malformed `com.apple.decmpfs` header
+    /// (`HfsPlusError::Compression`) on one `UF_COMPRESSED` file degrades to
+    /// its raw fork size here so healthy siblings still list and `walk()`
+    /// completes; `stat`, `read_file`, `read_file_to`, and `open_file` on that
+    /// file remain strict. Structural and DoS errors (`CorruptedData` for an
+    /// oversize fork attribute, `OutputTooLarge`, `InvalidBTree`, `Io`) still
+    /// fail loudly. Once an anomaly channel exists, report the corrupt header
+    /// there instead of degrading silently.
     #[cfg(feature = "decmpfs")]
-    fn resolve_entry_sizes(&mut self, entries: &mut [DirEntry]) -> Result<()> {
-        for entry in entries.iter_mut() {
-            if entry.kind == EntryKind::File
-                && let Some(header) = self.compression(entry.cnid)?
-            {
-                entry.size = header.uncompressed_size;
+    fn resolve_entry_sizes(&mut self, entries: &mut [DirEntry], owner_flags: &[u8]) -> Result<()> {
+        for (entry, &flags) in entries.iter_mut().zip(owner_flags) {
+            if entry.kind != EntryKind::File || flags & catalog::UF_COMPRESSED == 0 {
+                continue;
+            }
+            match self.compression(entry.cnid, flags) {
+                Ok(Some(header)) => entry.size = header.uncompressed_size,
+                Ok(None) | Err(HfsPlusError::Compression(_)) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -406,19 +429,61 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// `com.apple.ResourceFork`; see [`FileStat::resource_fork_size`].
     #[cfg(feature = "decmpfs")]
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<XattrEntry>> {
-        let file_id = self.resolve_path_to_cnid(path)?;
-        self.list_xattrs_by_id(file_id)
+        let (record, _) = self.resolve_path_to_record(path)?;
+        let (cnid, has_compressed_flag) = match record {
+            catalog::CatalogRecord::Folder(f) => (f.folder_id, false),
+            catalog::CatalogRecord::File(f) => (
+                f.file_id,
+                !is_symlink_mode(f.permissions.file_mode) && f.has_compressed_flag(),
+            ),
+            _ => {
+                return Err(HfsPlusError::CorruptedData(
+                    "unexpected thread record".into(),
+                ));
+            }
+        };
+        self.list_xattrs_resolved(cnid, has_compressed_flag)
     }
 
     /// [`Self::list_xattrs`] for the entry with catalog node ID `cnid`, as
     /// [`DirEntry::cnid`] reports it.
     #[cfg(feature = "decmpfs")]
     pub fn list_xattrs_by_id(&mut self, cnid: u32) -> Result<Vec<XattrEntry>> {
+        let has_compressed_flag = if cnid == catalog::CNID_ROOT_FOLDER {
+            false
+        } else {
+            let record = catalog::lookup_by_id(
+                &mut self.reader,
+                &self.header,
+                &self.catalog_btree_header,
+                cnid,
+            )?;
+            match record {
+                catalog::CatalogRecord::Folder(_) => false,
+                catalog::CatalogRecord::File(f) => {
+                    !is_symlink_mode(f.permissions.file_mode) && f.has_compressed_flag()
+                }
+                _ => {
+                    return Err(HfsPlusError::CorruptedData(
+                        "unexpected thread record".into(),
+                    ));
+                }
+            }
+        };
+        self.list_xattrs_resolved(cnid, has_compressed_flag)
+    }
+
+    #[cfg(feature = "decmpfs")]
+    fn list_xattrs_resolved(
+        &mut self,
+        cnid: u32,
+        has_compressed_flag: bool,
+    ) -> Result<Vec<XattrEntry>> {
         let Some(attributes) = self.attributes_btree()? else {
             return Ok(Vec::new());
         };
         let names = attributes::list_names(&mut self.reader, &attributes, cnid)?;
-        Ok(classify(names))
+        Ok(classify(names, has_compressed_flag))
     }
 
     /// Read `com.apple.decmpfs`, rejecting fork-type values over
@@ -476,13 +541,29 @@ impl<R: Read + Seek> HfsVolume<R> {
     }
 
     /// The `com.apple.decmpfs` header of a transparently compressed file, or
-    /// `None` when the file stores its bytes in the data fork as usual.
+    /// `None` when `UF_COMPRESSED` is clear or the attribute is absent.
     #[cfg(feature = "decmpfs")]
-    fn compression(&mut self, file_id: u32) -> Result<Option<CompressionHeader>> {
+    fn compression(&mut self, file_id: u32, owner_flags: u8) -> Result<Option<CompressionHeader>> {
+        if owner_flags & catalog::UF_COMPRESSED == 0 {
+            return Ok(None);
+        }
         let Some(attr) = self.read_decmpfs_xattr(file_id, true)? else {
             return Ok(None);
         };
         Ok(Some(CompressionHeader::parse(&attr)?))
+    }
+
+    /// [`Self::compression`] for a catalog file record, returning `None` for
+    /// symlinks as well as files without `UF_COMPRESSED`.
+    #[cfg(feature = "decmpfs")]
+    fn compression_for_file(
+        &mut self,
+        file: &catalog::CatalogFile,
+    ) -> Result<Option<CompressionHeader>> {
+        if is_symlink_mode(file.permissions.file_mode) {
+            return Ok(None);
+        }
+        self.compression(file.file_id, file.permissions.owner_flags)
     }
 
     /// Decompress a transparently compressed file.
@@ -669,7 +750,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     fn read_record(&mut self, file_record: &catalog::CatalogFile, label: &str) -> Result<Vec<u8>> {
         #[cfg(feature = "decmpfs")]
         {
-            let compression = self.compression(file_record.file_id)?;
+            let compression = self.compression_for_file(file_record)?;
             if let Some(limit) = self.max_in_memory {
                 let size =
                     compression.map_or(file_record.data_fork.logical_size, |h| h.uncompressed_size);
@@ -719,7 +800,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     pub fn open_file(&mut self, path: &str) -> Result<extents::ForkReader<'_, R>> {
         let file_record = self.resolve_path_to_file(path)?;
         #[cfg(feature = "decmpfs")]
-        if let Some(header) = self.compression(file_record.file_id)? {
+        if let Some(header) = self.compression_for_file(&file_record)? {
             return Err(HfsPlusError::CorruptedData(format!(
                 "{path} is decmpfs-compressed (type {}); read_file decompresses it, \
                  streaming does not",
@@ -765,7 +846,7 @@ impl<R: Read + Seek> HfsVolume<R> {
         mut writer: W,
     ) -> Result<u64> {
         #[cfg(feature = "decmpfs")]
-        if let Some(header) = self.compression(file_record.file_id)? {
+        if let Some(header) = self.compression_for_file(file_record)? {
             let data = self.read_compressed(file_record, &header)?;
             writer.write_all(&data)?;
             return Ok(data.len() as u64);
@@ -823,7 +904,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                 // A compressed file's data fork is empty; the real length is
                 // in the decmpfs header.
                 #[cfg(feature = "decmpfs")]
-                let compression = self.compression(f.file_id)?;
+                let compression = self.compression_for_file(&f)?;
                 #[cfg(feature = "decmpfs")]
                 let size = compression.map_or(f.data_fork.logical_size, |h| h.uncompressed_size);
                 #[cfg(not(feature = "decmpfs"))]
@@ -832,7 +913,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                     cnid: f.file_id,
                     // Same mode test as list_directory: a symlink is a file
                     // record whose mode says S_IFLNK.
-                    kind: if f.permissions.file_mode & 0o170000 == 0o120000 {
+                    kind: if is_symlink_mode(f.permissions.file_mode) {
                         EntryKind::Symlink
                     } else {
                         EntryKind::File
@@ -1000,20 +1081,58 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// A folder's entries by CNID, with sizes resolved as `list_directory`
     /// reports them.
     fn list_folder(&mut self, cnid: u32) -> Result<Vec<DirEntry>> {
-        let entries = catalog::list_directory(
+        let records = catalog::list_directory_records(
             &mut self.reader,
             &self.header,
             &self.catalog_btree_header,
             cnid,
         )?;
+        let mut entries = Vec::with_capacity(records.len());
+        #[cfg(feature = "decmpfs")]
+        let mut owner_flags = Vec::with_capacity(records.len());
+        for catalog::DirRecord { name, record } in records {
+            match record {
+                catalog::CatalogRecord::Folder(f) => {
+                    entries.push(DirEntry {
+                        name,
+                        cnid: f.folder_id,
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        create_date: f.create_date,
+                        modify_date: f.content_mod_date,
+                    });
+                    #[cfg(feature = "decmpfs")]
+                    owner_flags.push(0);
+                }
+                catalog::CatalogRecord::File(f) => {
+                    let is_symlink = is_symlink_mode(f.permissions.file_mode);
+                    let kind = if is_symlink {
+                        EntryKind::Symlink
+                    } else {
+                        EntryKind::File
+                    };
+                    #[cfg(feature = "decmpfs")]
+                    owner_flags.push(if is_symlink {
+                        0
+                    } else {
+                        f.permissions.owner_flags
+                    });
+                    entries.push(DirEntry {
+                        name,
+                        cnid: f.file_id,
+                        kind,
+                        size: f.data_fork.logical_size,
+                        create_date: f.create_date,
+                        modify_date: f.content_mod_date,
+                    });
+                }
+                catalog::CatalogRecord::FolderThread(_) | catalog::CatalogRecord::FileThread(_) => {
+                }
+            }
+        }
         self.check_unique_paths(cnid, &entries)?;
         #[cfg(feature = "decmpfs")]
-        {
-            let mut entries = entries;
-            self.resolve_entry_sizes(&mut entries)?;
-            Ok(entries)
-        }
-        #[cfg(not(feature = "decmpfs"))]
+        self.resolve_entry_sizes(&mut entries, &owner_flags)?;
         Ok(entries)
     }
 

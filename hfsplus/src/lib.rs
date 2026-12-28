@@ -179,6 +179,24 @@ fn classify(names: Vec<String>) -> Vec<XattrEntry> {
         .collect()
 }
 
+/// Whether an optional system B-tree fork (`extents_file` or
+/// `attributes_file`) is absent.
+///
+/// In Apple's xnu (`core/hfs_vfsutils.c:376-411`) and Linux
+/// (`fs/hfsplus/super.c:764`), `extentsFile` is mandatory; for optional
+/// B-trees (`attributesFile`, `startupFile`), xnu
+/// (`hfs_vfsutils.c:494,546`), `fsck_hfs` (`SVerify1.c:730`), and Linux
+/// (`super.c:775`) all gate presence on `totalBlocks != 0`. Once opened,
+/// `BTOpenPath` (`core/BTree.c:203`) fails if `logicalSize < 512`.
+///
+/// Matching `total_blocks == 0` here accepts volumes macOS mounts normally
+/// (including a stale non-zero `logical_size` when `total_blocks == 0`),
+/// while `total_blocks > 0` with `logical_size < 512` still fails in
+/// `read_btree_header` with `InvalidBTree`.
+fn is_empty_btree_fork(fork: &volume::ForkData) -> bool {
+    fork.total_blocks == 0
+}
+
 fn load_extents_btree<'a, R: Read + Seek>(
     reader: &mut R,
     extents_file: &volume::ForkData,
@@ -186,7 +204,7 @@ fn load_extents_btree<'a, R: Read + Seek>(
     slot: &'a mut Option<Option<btree::BTreeHeaderRecord>>,
 ) -> Result<Option<&'a btree::BTreeHeaderRecord>> {
     if slot.is_none() {
-        let header = if extents_file.total_blocks == 0 || extents_file.logical_size == 0 {
+        let header = if is_empty_btree_fork(extents_file) {
             None
         } else {
             Some(btree::read_btree_header(reader, extents_file, block_size)?)
@@ -325,7 +343,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// file. Read once and cached.
     fn attributes_btree(&mut self) -> Result<Option<btree::BTreeHeaderRecord>> {
         if self.attributes_btree_header.is_none() {
-            let header = if self.header.attributes_file.logical_size == 0 {
+            let header = if is_empty_btree_fork(&self.header.attributes_file) {
                 None
             } else {
                 Some(btree::read_btree_header(

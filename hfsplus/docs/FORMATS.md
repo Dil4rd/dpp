@@ -115,6 +115,33 @@ HFS+ uses B-trees for the catalog, extents, and attributes files. Each B-tree ha
 | 1 | Header | B-tree header |
 | 2 | Map | Node allocation bitmap |
 
+### Empty and Optional System B-trees
+
+- **Apple xnu** (`apple-oss-distributions/hfs`): `core/hfs_vfsutils.c` mounts
+  `extentsFile` unconditionally via `BTOpenPath`. Optional system files
+  (`attributesFile`, `startupFile`) are gated on `totalBlocks != 0`
+  (`hfs_vfsutils.c:494,546`). Once opened, `core/hfs_cnode.c`
+  (`hfs_getnewvnode`) rejects `howmany(logicalSize, blockSize) > totalBlocks`
+  (`EINVAL`), and `core/BTree.c` (`BTOpenPath`) rejects `logicalSize < 512`
+  (`kMinNodeSize`). Verified on macOS 26.7.4: an `attributesFile` with
+  `totalBlocks == 0` and non-zero `logicalSize` mounts normally with
+  attributes absent, whereas `totalBlocks > 0` with `logicalSize < 512` or
+  `logicalSize > totalBlocks * blockSize` is refused at mount even though
+  `fsck_hfs` reports the volume OK.
+- **Apple `fsck_hfs`** (`lib_fsck_hfs/dfalib/SVerify1.c`): gates
+  `attributesFile` on `totalBlocks == 0` (`:730`) and checks `totalBlocks`
+  against the sum of extent block counts, without validating `logicalSize`.
+- **Linux** (`fs/hfsplus`): opens `ext_tree` unconditionally (`super.c:764`,
+  `btree.c` rejects `first_blocks == 0`), gates `attr_tree` on
+  `attr_file.total_blocks != 0` (`super.c:775`), and rejects
+  `logical_size > total_blocks * block_size` (`hfsplus_system_read_fork`).
+- **This crate:** `HfsVolume` loads both `extents_file` and `attributes_file`
+  lazily and treats either as absent when `total_blocks == 0` (matching xnu,
+  `fsck_hfs`, and Linux). When `total_blocks > 0`, `btree::read_btree_header`
+  rejects `logical_size < 512` (matching `BTOpenPath`) and missing extents with
+  `InvalidBTree`. Note: `logical_size > total_blocks * block_size` is currently
+  not rejected at header read (unlike xnu/Linux).
+
 ## Catalog Records
 
 The catalog B-tree maps (parent CNID, name) → record.

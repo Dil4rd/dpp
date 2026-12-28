@@ -33,9 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Option<&BTreeHeaderRecord>` for `extents_btree`; `None` reads inline extents
   only.
 - `HfsVolume::open` loads the extents overflow B-tree lazily on first overflow
-  lookup (tolerating an empty `extents_file` fork with zero blocks or logical
-  size, matching the attributes B-tree) instead of reading it eagerly in
-  `open`.
+  lookup and treats `extents_file` and `attributes_file` as absent when
+  `total_blocks == 0` (matching xnu, `fsck_hfs`, and Linux) instead of reading
+  it eagerly in `open`.
+- `btree::read_btree_header` rejects B-tree forks with `total_blocks == 0` (for
+  mandatory/direct reads) or `logical_size < 512` with `InvalidBTree`.
 
 ## [0.7.0] - 2026-12-27
 

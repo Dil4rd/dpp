@@ -1722,3 +1722,135 @@ fn test_damaged_extents_tree_is_loaded_lazily() {
         Err(crate::HfsPlusError::InvalidBTree(_))
     ));
 }
+
+#[test]
+fn test_inconsistent_extents_fork_is_rejected() {
+    // VolumeHeader sits at offset 1024; extents_file is at +192
+    // (logical_size at +0..+8, total_blocks at +12..+16).
+    const EXTENTS_FORK: usize = 1024 + 192;
+
+    let build = || {
+        let mut builder = HfsPlusImageBuilder::new();
+        builder
+            .add_file("inline.txt", b"hello", 0o644)
+            .add_file_with_declared_size("overflow.bin", b"part", 0o644, 16 * 1024);
+        builder.build()
+    };
+
+    // Cases A, B, E: total_blocks == 0 is treated as absent by HfsVolume
+    // (matching xnu/fsck_hfs/Linux), so inline reads work and overflow stops
+    // short with CorruptedData rather than InvalidBTree; direct
+    // read_btree_header still rejects total_blocks == 0.
+    for (logical_size, clear_extents) in [
+        (0u64, true),
+        (4096u64, true),
+        (0u64, false),
+        (4096u64, false),
+    ] {
+        let mut image = build();
+        image[EXTENTS_FORK..EXTENTS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
+        image[EXTENTS_FORK + 12..EXTENTS_FORK + 16].copy_from_slice(&0u32.to_be_bytes());
+        if clear_extents {
+            image[EXTENTS_FORK + 16..EXTENTS_FORK + 80].fill(0);
+        }
+
+        let mut vol = HfsVolume::open(Cursor::new(image.clone())).unwrap();
+        assert_eq!(vol.read_file("/inline.txt").unwrap(), b"hello");
+        assert!(matches!(
+            vol.read_file("/overflow.bin"),
+            Err(crate::HfsPlusError::CorruptedData(_))
+        ));
+
+        let mut reader = Cursor::new(image);
+        let header = crate::volume::VolumeHeader::parse(&mut reader).unwrap();
+        assert!(matches!(
+            crate::btree::read_btree_header(&mut reader, &header.extents_file, header.block_size),
+            Err(crate::HfsPlusError::InvalidBTree(_))
+        ));
+    }
+
+    // Cases C, D: total_blocks > 0 with logical_size == 0 or < 512.
+    for logical_size in [0u64, 256u64] {
+        let mut image = build();
+        image[EXTENTS_FORK..EXTENTS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
+        let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+        assert_eq!(vol.read_file("/inline.txt").unwrap(), b"hello");
+        assert!(matches!(
+            vol.read_file("/overflow.bin"),
+            Err(crate::HfsPlusError::InvalidBTree(_))
+        ));
+    }
+
+    // Case F: total_blocks > 0 with zeroed extents.
+    let mut image = build();
+    image[EXTENTS_FORK + 16..EXTENTS_FORK + 80].fill(0);
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    assert_eq!(vol.read_file("/inline.txt").unwrap(), b"hello");
+    assert!(matches!(
+        vol.read_file("/overflow.bin"),
+        Err(crate::HfsPlusError::InvalidBTree(_))
+    ));
+}
+
+#[test]
+fn test_empty_and_inconsistent_attributes_fork() {
+    // VolumeHeader sits at offset 1024; attributes_file is at +352
+    // (logical_size at +0..+8, total_blocks at +12..+16).
+    const ATTRS_FORK: usize = 1024 + 352;
+
+    let build = || {
+        let mut builder = HfsPlusImageBuilder::new();
+        builder.add_file("f.txt", b"data", 0o644);
+        builder.build()
+    };
+
+    // Cases A (both zero), B (total_blocks == 0, logical_size == 4096),
+    // and E (total_blocks == 0, dangling extent): treated as absent so open,
+    // walk, and get_xattr all succeed.
+    for (logical_size, clear_extents) in [
+        (0u64, true),
+        (4096u64, true),
+        (0u64, false),
+        (4096u64, false),
+    ] {
+        let mut image = build();
+        image[ATTRS_FORK..ATTRS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
+        image[ATTRS_FORK + 12..ATTRS_FORK + 16].copy_from_slice(&0u32.to_be_bytes());
+        if clear_extents {
+            image[ATTRS_FORK + 16..ATTRS_FORK + 80].fill(0);
+        }
+        let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+        assert_eq!(vol.walk().unwrap().len(), 1);
+        assert_eq!(vol.get_xattr("/f.txt", "user.test").unwrap(), None);
+    }
+
+    // Cases C, D: total_blocks > 0 with logical_size == 0 or 256 -> InvalidBTree.
+    for logical_size in [0u64, 256u64] {
+        let mut image = build();
+        image[ATTRS_FORK..ATTRS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
+        let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+        assert!(matches!(
+            vol.get_xattr("/f.txt", "user.test"),
+            Err(crate::HfsPlusError::InvalidBTree(_))
+        ));
+        #[cfg(feature = "decmpfs")]
+        assert!(matches!(
+            vol.walk(),
+            Err(crate::HfsPlusError::InvalidBTree(_))
+        ));
+    }
+
+    // Case F: total_blocks > 0 with zeroed extents -> InvalidBTree.
+    let mut image = build();
+    image[ATTRS_FORK + 16..ATTRS_FORK + 80].fill(0);
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    assert!(matches!(
+        vol.get_xattr("/f.txt", "user.test"),
+        Err(crate::HfsPlusError::InvalidBTree(_))
+    ));
+    #[cfg(feature = "decmpfs")]
+    assert!(matches!(
+        vol.walk(),
+        Err(crate::HfsPlusError::InvalidBTree(_))
+    ));
+}

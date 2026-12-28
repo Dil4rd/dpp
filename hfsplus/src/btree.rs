@@ -105,12 +105,30 @@ pub struct BTreeNode {
     pub record_offsets: Vec<u16>,
 }
 
+/// Minimum HFS+ B-tree node size (`kMinNodeSize` in Apple's `core/BTree.c`).
+const MIN_NODE_SIZE: u64 = 512;
+
 /// Read the B-tree header record from the first node of a fork
 pub fn read_btree_header<R: Read + Seek>(
     reader: &mut R,
     fork: &ForkData,
     block_size: u32,
 ) -> Result<BTreeHeaderRecord> {
+    // Matches Apple's `BTOpenPath` (`core/BTree.c:203`:
+    // `if (filePtr->fcbEOF < kMinNodeSize) return fsBTInvalidFileErr`) and
+    // rejects zero-block forks even if dangling extents remain in the descriptor.
+    if fork.total_blocks == 0 {
+        return Err(HfsPlusError::InvalidBTree(
+            "B-tree fork declares zero total blocks".into(),
+        ));
+    }
+    if fork.logical_size < MIN_NODE_SIZE {
+        return Err(HfsPlusError::InvalidBTree(format!(
+            "B-tree fork logical size {} is smaller than minimum node size {}",
+            fork.logical_size, MIN_NODE_SIZE
+        )));
+    }
+
     // The header node is always node 0
     let node_data = read_raw_node(reader, fork, block_size, 0, 512)?;
 

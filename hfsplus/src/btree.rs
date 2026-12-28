@@ -135,6 +135,15 @@ pub fn read_btree_header<R: Read + Seek>(
             fork.logical_size, MIN_NODE_SIZE
         )));
     }
+    let physical_size = u64::from(fork.total_blocks)
+        .checked_mul(u64::from(block_size))
+        .ok_or_else(|| HfsPlusError::InvalidBTree("B-tree fork physical size overflow".into()))?;
+    if fork.logical_size > physical_size {
+        return Err(HfsPlusError::InvalidBTree(format!(
+            "B-tree fork logical size {} exceeds physical allocation {}",
+            fork.logical_size, physical_size
+        )));
+    }
 
     // The header node is always node 0
     let node_data = read_raw_node(reader, fork, block_size, 0, 512)?;

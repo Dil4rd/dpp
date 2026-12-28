@@ -61,10 +61,15 @@ The volume header is **512 bytes** at **offset 1024** from the start of the volu
 
 ### Signatures
 
-| Value | Name | Description |
-|-------|------|-------------|
-| `0x482B` | HFS+ | Standard Mac OS Extended |
-| `0x4858` | HFSX | Case-sensitive Mac OS Extended |
+| Value | Version | Name | Description |
+|-------|---------|------|-------------|
+| `0x482B` | `4` | HFS+ | Standard Mac OS Extended |
+| `0x4858` | `5` | HFSX | Case-sensitive Mac OS Extended |
+
+`VolumeHeader::parse` requires exact `(signature, version)` pairs (`(H+, 4)`
+or `(HX, 5)`), matching Apple's `hfs_ValidateHFSPlusVolumeHeader`
+(`core/hfs_vfsutils.c:120-137`). Cross-pairs (`H+/5`, `HX/4`) return
+`UnsupportedVersion`.
 
 ### Dates
 
@@ -138,9 +143,10 @@ HFS+ uses B-trees for the catalog, extents, and attributes files. Each B-tree ha
 - **This crate:** `HfsVolume` loads both `extents_file` and `attributes_file`
   lazily and treats either as absent when `total_blocks == 0` (matching xnu,
   `fsck_hfs`, and Linux). When `total_blocks > 0`, `btree::read_btree_header`
-  rejects `logical_size < 512` (matching `BTOpenPath`) and missing extents with
-  `InvalidBTree`. Note: `logical_size > total_blocks * block_size` is currently
-  not rejected at header read (unlike xnu/Linux).
+  rejects `logical_size < 512` (matching `BTOpenPath`),
+  `logical_size > total_blocks * block_size` (matching xnu `hfs_getnewvnode` and
+  Linux `hfsplus_system_read_fork`), and missing extents with `InvalidBTree`.
+  `HfsVolume::open` also rejects `catalog_btree_header.root_node == 0`.
 
 ## Catalog Records
 
@@ -255,6 +261,28 @@ for the resource-fork compression types — through the file's **resource fork**
 from its catalog record. HFS+ has a real resource fork, so unlike APFS it does
 not need a `com.apple.ResourceFork` attribute.
 
+Following Apple's `hfs_file_is_compressed` (`core/hfs_vnops.c:343`) and
+`decmpfs_file_is_compressed` (`bsd/kern/decmpfs.c:838`), `HfsVolume` only
+treats a regular file as compressed when `UF_COMPRESSED` (`0x20` in
+`HfsPlusBsdInfo::owner_flags`) is set. When `UF_COMPRESSED` is clear, any
+`com.apple.decmpfs` attribute is left inert, the data fork is read directly,
+and `list_xattrs` classifies attributes as `XattrKind::User` (matching
+`hfs_hides_xattr` in `core/hfs_vnops.c:447` and `decmpfs_hides_xattr` in
+`bsd/kern/decmpfs.c:1071`).
+
+In directory listings and `walk()`, a malformed `com.apple.decmpfs` header
+(`HfsPlusError::Compression`) on one `UF_COMPRESSED` file degrades to the raw
+data-fork size so healthy siblings remain listable; `stat`, `read_file`,
+`read_file_to`, and `open_file` on that file still fail strictly.
+
+`HfsVolume::get_xattr` and `get_xattr_by_id` route `"com.apple.ResourceFork"`
+(`RESOURCE_FORK_XATTR_NAME`) to the file's catalog resource fork (returning
+`None` when empty or for directories), matching `hfs_vnop_getxattr`
+(`core/hfs_xattr.c:403`) and ignoring any ghost Attributes B-tree record with
+that name. `attributes::lookup` remains raw for forensic inspection, and
+`list_xattrs` lists Attributes B-tree entries only (without synthesizing
+`"com.apple.ResourceFork"`).
+
 The attribute layout and the compression types are documented in
 [`cmpfs/docs/FORMATS.md`](../../cmpfs/docs/FORMATS.md).
 
@@ -262,6 +290,38 @@ The attribute layout and the compression types are documented in
 
 HFS+ file names use a decomposed Unicode variant (similar to NFD but with Apple-specific rules). The catalog B-tree key contains the name length (u16) followed by UTF-16BE characters.
 
-HFSX volumes use binary comparison; HFS+ volumes use case-insensitive comparison with Unicode folding tables.
+Binary (case-sensitive) catalog comparison is selected only when the volume
+signature is `'HX'` (HFSX) **and** the catalog B-tree header sets
+`key_compare_type` to `kHFSBinaryCompare` (`0xBC`), matching Apple's
+`hfs_MountHFSPlusVolume` (`core/hfs_vfsutils.c:450-457`) and Linux
+(`fs/hfsplus/btree.c`). All other volumes (including `'HX'` with
+`kHFSCaseFolding` `0xCF` and `'H+'` with `0xBC`) use case-insensitive
+comparison.
 
 The case-insensitive order is `FastUnicodeCompare` (`core/UnicodeWrappers.c` in apple-oss-distributions/hfs). Each UTF-16 unit is folded through `gLatinCaseFold` below U+0100 and `gLowerCaseTable` above (`core/UCStringCompareData.h`). Units that fold to 0 are ignorable and skipped. The folded names then compare unit by unit, and a name that ends first sorts first. U+0000 folds to 0xFFFF, so a name with NUL sorts after the others. Letters with a canonical decomposition are not folded: names are stored decomposed. Linux's `hfsplus_case_fold_table` folds every unit the same way.
+
+Before invoking `FastUnicodeCompare`, catalog key comparison compares empty
+names (thread keys) by length (`CompareExtendedCatalogKeys`,
+`core/hfs_catalog.c:3499-3505`), so a folder's thread record `(folderID, "")`
+always sorts before valid ignorable-only filenames such as `"\u{200C}"`.
+
+## Known Limitations and Deliberate Differences
+
+- **No HFS+J journal replay:** this read-only parser reads home blocks
+  directly without replaying the journal, so a dirty journaled volume yields
+  the pre-replay view (same as a Linux read-only mount).
+- **Strict decmpfs type 3 size checks:** macOS silently truncates or zero-pads
+  mismatched decmpfs type 3 outputs while rejecting type 1 with `EINVAL`.
+  `cmpfs` rejects size mismatches strictly for all types.
+- **No pure-H+ wrapper polyglot trick:** xnu skips checking `drSigWord` for
+  an embedded wrapper; `fsck_hfs`, `hfs.util`, `fstyp`, Linux, and this crate
+  all reject or ignore it in agreement.
+- **Raw UTF-16 names:** listings and `walk()` return raw UTF-16 code units
+  (including `.`, `..`, `:`, NUL, and unpaired surrogates) for forensic
+  accuracy; extraction callers such as `dpp` guard host paths.
+- **Catalog header `attributes` / `maxKeyLength`:** not strictly validated,
+  matching xnu (Linux rejects non-canonical values).
+- **Not yet implemented:** file (`hlnk`/`hfs+`) and directory (`fdrp`/`MACS`)
+  hard-link resolution (currently exposed as empty files), and Apple's frozen
+  Unicode 3.2 NFD decomposition table for path lookups (precomposed lookups
+  like `"\u{00E9}"` miss decomposed on-disk names).

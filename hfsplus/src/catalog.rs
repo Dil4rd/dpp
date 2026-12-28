@@ -181,6 +181,15 @@ fn parse_catalog_key(data: &[u8]) -> Result<(CatalogKey, usize)> {
         .checked_mul(2)
         .and_then(|n| name_start.checked_add(n))
         .ok_or_else(|| HfsPlusError::InvalidBTree("catalog key name length overflow".into()))?;
+    let min_key_length = name_length
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(6))
+        .ok_or_else(|| HfsPlusError::InvalidBTree("catalog key name length overflow".into()))?;
+    if key_length < min_key_length {
+        return Err(HfsPlusError::InvalidBTree(format!(
+            "catalog key length {key_length} is shorter than minimum {min_key_length} for {name_length}-unit name"
+        )));
+    }
 
     let name_data = data.get(name_start..name_end).ok_or_else(|| {
         HfsPlusError::InvalidBTree(format!(
@@ -998,5 +1007,21 @@ mod tests {
         let name = unicode::string_to_utf16("file");
         let comparator = make_catalog_comparator(2, &name, false);
         assert!(comparator(&[0u8; 3]).is_err());
+    }
+
+    #[test]
+    fn truncated_key_length_overlapping_name_is_rejected() {
+        // key_length = 6, parent_id = 2, name_length = 3, "abc" (6 bytes).
+        let mut key = Vec::new();
+        key.extend_from_slice(&6u16.to_be_bytes());
+        key.extend_from_slice(&2u32.to_be_bytes());
+        key.extend_from_slice(&3u16.to_be_bytes());
+        for ch in "abc".encode_utf16() {
+            key.extend_from_slice(&ch.to_be_bytes());
+        }
+        assert!(matches!(
+            parse_catalog_key(&key),
+            Err(HfsPlusError::InvalidBTree(_))
+        ));
     }
 }

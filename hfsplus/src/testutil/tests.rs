@@ -1786,8 +1786,9 @@ fn test_inconsistent_extents_fork_is_rejected() {
         ));
     }
 
-    // Cases C, D: total_blocks > 0 with logical_size == 0 or < 512.
-    for logical_size in [0u64, 256u64] {
+    // Cases C, D, G: total_blocks > 0 with logical_size == 0, < 512, or
+    // exceeding total_blocks * block_size (1 * 4096 = 4096).
+    for logical_size in [0u64, 256u64, 8192u64] {
         let mut image = build();
         image[EXTENTS_FORK..EXTENTS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
         let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -1841,9 +1842,10 @@ fn test_empty_and_inconsistent_attributes_fork() {
         assert_eq!(vol.get_xattr("/f.txt", "user.test").unwrap(), None);
     }
 
-    // Cases C, D: total_blocks > 0 with logical_size == 0 or 256 -> InvalidBTree.
+    // Cases C, D, G: total_blocks > 0 with logical_size == 0, 256, or exceeding
+    // total_blocks * block_size (2 * 4096 = 8192) -> InvalidBTree.
     // An unflagged file never touches the attributes B-tree during walk().
-    for logical_size in [0u64, 256u64] {
+    for logical_size in [0u64, 256u64, 131_072u64] {
         let mut image = build();
         image[ATTRS_FORK..ATTRS_FORK + 8].copy_from_slice(&logical_size.to_be_bytes());
         let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
@@ -1961,7 +1963,13 @@ fn corrupt_decmpfs_header_does_not_abort_sibling_listing() {
     let mut bad_attr = b"XXXX".to_vec();
     bad_attr.resize(16, 0);
     let image = HfsPlusImageBuilder::new()
-        .add_file_with_xattrs("bad.txt", b"", 0o644, &[("com.apple.decmpfs", &bad_attr)], b"")
+        .add_file_with_xattrs(
+            "bad.txt",
+            b"",
+            0o644,
+            &[("com.apple.decmpfs", &bad_attr)],
+            b"",
+        )
         .set_last_file_owner_flags(catalog::UF_COMPRESSED)
         .add_file("good.txt", b"hello", 0o644)
         .build();
@@ -1969,20 +1977,35 @@ fn corrupt_decmpfs_header_does_not_abort_sibling_listing() {
     let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
     let listed = vol.list_directory("/").unwrap();
     assert_eq!(listed.len(), 2);
-    let bad = listed.iter().find(|e| e.name_str().unwrap() == "bad.txt").unwrap();
-    let good = listed.iter().find(|e| e.name_str().unwrap() == "good.txt").unwrap();
+    let bad = listed
+        .iter()
+        .find(|e| e.name_str().unwrap() == "bad.txt")
+        .unwrap();
+    let good = listed
+        .iter()
+        .find(|e| e.name_str().unwrap() == "good.txt")
+        .unwrap();
     assert_eq!(bad.size, 0);
     assert_eq!(good.size, 5);
     assert_eq!(vol.walk().unwrap().len(), 2);
     assert_eq!(vol.read_file("/good.txt").unwrap(), b"hello");
 
-    assert!(matches!(vol.stat("/bad.txt"), Err(HfsPlusError::Compression(_))));
-    assert!(matches!(vol.read_file("/bad.txt"), Err(HfsPlusError::Compression(_))));
+    assert!(matches!(
+        vol.stat("/bad.txt"),
+        Err(HfsPlusError::Compression(_))
+    ));
+    assert!(matches!(
+        vol.read_file("/bad.txt"),
+        Err(HfsPlusError::Compression(_))
+    ));
     assert!(matches!(
         vol.read_file_to("/bad.txt", std::io::sink()),
         Err(HfsPlusError::Compression(_))
     ));
-    assert!(matches!(vol.open_file("/bad.txt"), Err(HfsPlusError::Compression(_))));
+    assert!(matches!(
+        vol.open_file("/bad.txt"),
+        Err(HfsPlusError::Compression(_))
+    ));
 }
 
 #[test]
@@ -2112,4 +2135,110 @@ fn ignorable_only_filename_is_found_on_hfs_plus() {
     assert_eq!(vol.read_file("/\u{200C}").unwrap(), b"zwj");
     assert_eq!(vol.read_file("/\u{FEFF}").unwrap(), b"zwj");
     assert_eq!(vol.stat("/\u{200C}").unwrap().cnid, 16);
+}
+
+#[test]
+fn catalog_root_node_zero_is_rejected_on_open() {
+    let mut image = make_test_image();
+    // Catalog header node sits in block 2; root_node is at bytes 16..20.
+    image[2 * BLOCK_SIZE + 16..2 * BLOCK_SIZE + 20].copy_from_slice(&0u32.to_be_bytes());
+    assert!(matches!(
+        HfsVolume::open(Cursor::new(image)),
+        Err(crate::HfsPlusError::InvalidBTree(_))
+    ));
+}
+
+#[test]
+fn get_xattr_resource_fork_reads_catalog_fork_and_ignores_ghost_attr() {
+    use crate::RESOURCE_FORK_XATTR_NAME;
+
+    #[cfg(feature = "decmpfs")]
+    assert_eq!(RESOURCE_FORK_XATTR_NAME, cmpfs::RESOURCE_FORK_XATTR_NAME);
+
+    let image = HfsPlusImageBuilder::new()
+        .add_file_with_xattrs(
+            "both",
+            b"x",
+            0o644,
+            &[(RESOURCE_FORK_XATTR_NAME, b"GHOST-RSRC")],
+            b"REALRSRC",
+        )
+        .add_file_with_xattrs(
+            "ghost_only",
+            b"x",
+            0o644,
+            &[(RESOURCE_FORK_XATTR_NAME, b"GHOST-ONLY")],
+            b"",
+        )
+        .add_folder("dir", 0o755)
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image.clone())).unwrap();
+    let entries = vol.list_directory("/").unwrap();
+    let cnid = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.name_str().unwrap() == name)
+            .unwrap()
+            .cnid
+    };
+
+    assert_eq!(
+        vol.get_xattr("/both", RESOURCE_FORK_XATTR_NAME).unwrap(),
+        Some(b"REALRSRC".to_vec())
+    );
+    assert_eq!(
+        vol.get_xattr_by_id(cnid("both"), RESOURCE_FORK_XATTR_NAME)
+            .unwrap(),
+        Some(b"REALRSRC".to_vec())
+    );
+    assert_eq!(vol.read_resource_fork("/both").unwrap(), b"REALRSRC");
+
+    assert_eq!(
+        vol.get_xattr("/ghost_only", RESOURCE_FORK_XATTR_NAME)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        vol.get_xattr_by_id(cnid("ghost_only"), RESOURCE_FORK_XATTR_NAME)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        vol.get_xattr("/dir", RESOURCE_FORK_XATTR_NAME).unwrap(),
+        None
+    );
+    assert_eq!(
+        vol.get_xattr_by_id(CNID_ROOT_FOLDER, RESOURCE_FORK_XATTR_NAME)
+            .unwrap(),
+        None
+    );
+
+    // Low-level attributes::lookup still exposes the raw ghost B-tree record.
+    let attrs_hdr = crate::btree::read_btree_header(
+        &mut vol.reader,
+        &vol.header.attributes_file,
+        vol.header.block_size,
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::attributes::lookup(
+            &mut vol.reader,
+            &attrs_hdr,
+            cnid("both"),
+            RESOURCE_FORK_XATTR_NAME
+        )
+        .unwrap(),
+        Some(crate::attributes::AttrValue::Inline(ref data)) if data == b"GHOST-RSRC"
+    ));
+
+    // Even when attributes_file is absent (total_blocks == 0), routing works.
+    let mut no_attrs = image;
+    const ATTRS_FORK: usize = 1024 + 352;
+    no_attrs[ATTRS_FORK..ATTRS_FORK + 80].fill(0);
+    let mut vol = HfsVolume::open(Cursor::new(no_attrs)).unwrap();
+    assert_eq!(
+        vol.get_xattr("/both", RESOURCE_FORK_XATTR_NAME).unwrap(),
+        Some(b"REALRSRC".to_vec())
+    );
 }

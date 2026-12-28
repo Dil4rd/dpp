@@ -96,17 +96,15 @@ impl VolumeHeader {
         reader.seek(SeekFrom::Start(VOLUME_HEADER_OFFSET))?;
 
         let signature = reader.read_u16::<BigEndian>()?;
-        let is_hfsx = match signature {
-            HFS_PLUS_SIGNATURE => false,
-            HFSX_SIGNATURE => true,
-            _ => return Err(HfsPlusError::InvalidSignature(signature)),
-        };
-
         let version = reader.read_u16::<BigEndian>()?;
-        match version {
-            HFS_PLUS_VERSION | HFSX_VERSION => {}
-            _ => return Err(HfsPlusError::UnsupportedVersion(version)),
-        }
+        let is_hfsx = match (signature, version) {
+            (HFS_PLUS_SIGNATURE, HFS_PLUS_VERSION) => false,
+            (HFSX_SIGNATURE, HFSX_VERSION) => true,
+            (HFS_PLUS_SIGNATURE | HFSX_SIGNATURE, v) => {
+                return Err(HfsPlusError::UnsupportedVersion(v));
+            }
+            (s, _) => return Err(HfsPlusError::InvalidSignature(s)),
+        };
 
         let attributes = reader.read_u32::<BigEndian>()?;
         let last_mounted_version = reader.read_u32::<BigEndian>()?;
@@ -221,5 +219,43 @@ mod tests {
                 .expect("a power-of-two block size of at least 512 is valid");
             assert_eq!(header.block_size, block_size);
         }
+    }
+
+    #[test]
+    fn parse_rejects_mismatched_signature_and_version_pairs() {
+        let with_sig_ver = |sig: u16, ver: u16| {
+            let mut img = image_with_block_size(4096);
+            let vh = VOLUME_HEADER_OFFSET as usize;
+            img[vh..vh + 2].copy_from_slice(&sig.to_be_bytes());
+            img[vh + 2..vh + 4].copy_from_slice(&ver.to_be_bytes());
+            img
+        };
+
+        let hplus = VolumeHeader::parse(&mut Cursor::new(with_sig_ver(
+            HFS_PLUS_SIGNATURE,
+            HFS_PLUS_VERSION,
+        )))
+        .unwrap();
+        assert!(!hplus.is_hfsx);
+
+        let hfsx =
+            VolumeHeader::parse(&mut Cursor::new(with_sig_ver(HFSX_SIGNATURE, HFSX_VERSION)))
+                .unwrap();
+        assert!(hfsx.is_hfsx);
+
+        assert!(matches!(
+            VolumeHeader::parse(&mut Cursor::new(with_sig_ver(
+                HFS_PLUS_SIGNATURE,
+                HFSX_VERSION
+            ))),
+            Err(HfsPlusError::UnsupportedVersion(HFSX_VERSION))
+        ));
+        assert!(matches!(
+            VolumeHeader::parse(&mut Cursor::new(with_sig_ver(
+                HFSX_SIGNATURE,
+                HFS_PLUS_VERSION
+            ))),
+            Err(HfsPlusError::UnsupportedVersion(HFS_PLUS_VERSION))
+        ));
     }
 }

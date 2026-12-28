@@ -48,6 +48,10 @@ pub const MAX_WALK_PATH_BYTES: usize = 128 << 20; // 128 MiB
 #[cfg(feature = "decmpfs")]
 pub const MAX_DECMPFS_XATTR_BYTES: u64 = 64 << 10;
 
+/// Extended attribute name macOS maps to a file's resource fork
+/// (`XATTR_RESOURCEFORK_NAME` in `core/hfs_xattr.c:403`).
+pub const RESOURCE_FORK_XATTR_NAME: &str = "com.apple.ResourceFork";
+
 /// Fixed `com.apple.decmpfs` header length (`magic`, `compression_type`,
 /// `uncompressed_size`).
 #[cfg(feature = "decmpfs")]
@@ -258,6 +262,11 @@ impl<R: Read + Seek> HfsVolume<R> {
         // Read catalog B-tree header
         let catalog_btree_header =
             btree::read_btree_header(&mut reader, &header.catalog_file, header.block_size)?;
+        if catalog_btree_header.root_node == 0 {
+            return Err(HfsPlusError::InvalidBTree(
+                "catalog B-tree header has root_node 0".into(),
+            ));
+        }
 
         Ok(HfsVolume {
             reader,
@@ -380,16 +389,70 @@ impl<R: Read + Seek> HfsVolume<R> {
         Ok(self.attributes_btree_header.clone().flatten())
     }
 
-    /// Read an extended attribute, or `None` when the file has no attribute of
-    /// that name.
+    /// Read an extended attribute, or `None` when the entry has no attribute
+    /// of that name.
+    ///
+    /// Asking for [`RESOURCE_FORK_XATTR_NAME`] (`"com.apple.ResourceFork"`)
+    /// delegates to the file's catalog resource fork (returning `None` when
+    /// empty or for a directory), matching macOS `hfs_vnop_getxattr`
+    /// (`core/hfs_xattr.c:403`) and [`Self::read_resource_fork`], and ignoring
+    /// any ghost record with that name in the Attributes B-tree. Use
+    /// [`attributes::lookup`] to inspect raw Attributes B-tree entries.
     pub fn get_xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
-        let file_id = self.resolve_path_to_cnid(path)?;
-        self.get_xattr_by_id(file_id, name)
+        let (record, _) = self.resolve_path_to_record(path)?;
+        if name == RESOURCE_FORK_XATTR_NAME {
+            return self.get_resource_fork_xattr(&record, path);
+        }
+        let cnid = match record {
+            catalog::CatalogRecord::Folder(f) => f.folder_id,
+            catalog::CatalogRecord::File(f) => f.file_id,
+            _ => {
+                return Err(HfsPlusError::CorruptedData(
+                    "unexpected thread record".into(),
+                ));
+            }
+        };
+        self.read_raw_xattr_by_id(cnid, name)
     }
 
     /// [`Self::get_xattr`] for the entry with catalog node ID `cnid`, as
     /// [`DirEntry::cnid`] reports it.
+    ///
+    /// Asking for [`RESOURCE_FORK_XATTR_NAME`] reads the file's catalog
+    /// resource fork rather than the Attributes B-tree.
     pub fn get_xattr_by_id(&mut self, cnid: u32, name: &str) -> Result<Option<Vec<u8>>> {
+        if name == RESOURCE_FORK_XATTR_NAME {
+            if cnid == catalog::CNID_ROOT_FOLDER {
+                return Ok(None);
+            }
+            let record = catalog::lookup_by_id(
+                &mut self.reader,
+                &self.header,
+                &self.catalog_btree_header,
+                cnid,
+            )?;
+            return self.get_resource_fork_xattr(&record, &format!("CNID {cnid}"));
+        }
+        self.read_raw_xattr_by_id(cnid, name)
+    }
+
+    fn get_resource_fork_xattr(
+        &mut self,
+        record: &catalog::CatalogRecord,
+        label: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        match record {
+            catalog::CatalogRecord::File(f) if f.resource_fork.logical_size > 0 => {
+                Ok(Some(self.read_resource_fork_record(f, label)?))
+            }
+            catalog::CatalogRecord::File(_) | catalog::CatalogRecord::Folder(_) => Ok(None),
+            _ => Err(HfsPlusError::CorruptedData(
+                "unexpected thread record".into(),
+            )),
+        }
+    }
+
+    fn read_raw_xattr_by_id(&mut self, cnid: u32, name: &str) -> Result<Option<Vec<u8>>> {
         let Some(attributes) = self.attributes_btree()? else {
             return Ok(None);
         };
@@ -424,9 +487,11 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Scans the Attributes B-tree, so it costs more than a single
     /// [`Self::get_xattr`]; prefer that when the name is known.
     ///
-    /// HFS+ keeps the resource fork in the catalog record rather than as an
-    /// attribute, so unlike APFS this never reports
-    /// `com.apple.ResourceFork`; see [`FileStat::resource_fork_size`].
+    /// This lists Attributes B-tree entries only and does not synthesize
+    /// [`RESOURCE_FORK_XATTR_NAME`] for a catalog resource fork (unlike APFS
+    /// or macOS `listxattr`); see [`FileStat::resource_fork_size`] and
+    /// [`Self::read_resource_fork`]. [`Self::get_xattr`] still routes
+    /// [`RESOURCE_FORK_XATTR_NAME`] to the catalog resource fork.
     #[cfg(feature = "decmpfs")]
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<XattrEntry>> {
         let (record, _) = self.resolve_path_to_record(path)?;

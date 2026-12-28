@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `RESOURCE_FORK_XATTR_NAME` (`"com.apple.ResourceFork"`).
 - `btree::KEY_COMPARE_CASE_FOLDING` (`0xCF`), `btree::KEY_COMPARE_BINARY`
   (`0xBC`), and `catalog::is_case_sensitive`.
 - `catalog::FileInfo` (`FndrFileInfo`), `catalog::FolderInfo` (`FndrDirInfo`),
@@ -40,7 +41,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `total_blocks == 0` (matching xnu, `fsck_hfs`, and Linux) instead of reading
   it eagerly in `open`.
 - `btree::read_btree_header` rejects B-tree forks with `total_blocks == 0` (for
-  mandatory/direct reads) or `logical_size < 512` with `InvalidBTree`.
+  mandatory/direct reads), `logical_size < 512`, or
+  `logical_size > total_blocks * block_size` (matching xnu and Linux) with
+  `InvalidBTree`.
+- `HfsVolume::open` rejects `catalog_btree_header.root_node == 0` with
+  `InvalidBTree`.
+- `VolumeHeader::parse` requires exact `(H+, 4)` or `(HX, 5)` signature/version
+  pairs (matching xnu and `fsck_hfs`).
+- `parse_catalog_key` rejects `key_length < 6 + 2 * name_length` so truncated
+  key lengths cannot overlap the record payload with the UTF-16 name.
+- `HfsVolume::get_xattr` and `get_xattr_by_id` route
+  `RESOURCE_FORK_XATTR_NAME` (`"com.apple.ResourceFork"`) to the catalog
+  resource fork (ignoring any ghost Attributes B-tree record, matching macOS
+  `hfs_vnop_getxattr`); `attributes::lookup` remains raw.
 
 ### Fixed
 

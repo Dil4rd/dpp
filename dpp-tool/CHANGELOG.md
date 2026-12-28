@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Internal `dpp` and `hfsplus` pins follow their 0.11.0-dev and 0.8.0-dev
-  bumps.
+- Internal `dpp`, `hfsplus`, and `apfs` pins follow their 0.11.0-dev,
+  0.8.0-dev, and 0.6.1-dev bumps.
 
 ## [0.9.1] - 2026-12-27
 

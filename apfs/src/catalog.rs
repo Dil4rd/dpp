@@ -35,6 +35,12 @@ pub const INODE_SYMLINK_TYPE: u16 = 0o120000; // S_IFLNK
 /// Name of the extended attribute that stores symlink targets on APFS.
 pub const SYMLINK_XATTR_NAME: &str = "com.apple.fs.symlink";
 
+/// BSD user flag indicating transparent compression (`UF_COMPRESSED`,
+/// stored in [`InodeVal::bsd_flags`]). Without this flag set, macOS
+/// ignores any `com.apple.decmpfs` extended attribute and reads the file's
+/// data fork as usual (`bsd/kern/decmpfs.c:838`).
+pub const UF_COMPRESSED: u32 = 0x0000_0020;
+
 /// Offset of the attribute name within an xattr catalog key: the 8-byte
 /// `obj_id_and_type` followed by the 2-byte `name_len`.
 const XATTR_KEY_NAME_OFFSET: usize = 10;
@@ -176,6 +182,11 @@ impl InodeVal {
     /// Prefers dstream size from xfields; falls back to uncompressed_size.
     pub fn size(&self) -> u64 {
         self.dstream_size.unwrap_or(self.uncompressed_size)
+    }
+
+    /// Whether the inode carries [`UF_COMPRESSED`] in [`Self::bsd_flags`].
+    pub fn has_compressed_flag(&self) -> bool {
+        self.bsd_flags & UF_COMPRESSED != 0
     }
 
     pub fn nlink(&self) -> u32 {
@@ -503,7 +514,7 @@ pub(crate) fn list_directory_in<R: Read + Seek>(
 }
 
 /// [`list_directory_in`], plus for each entry the xattr `xattr_for` names for
-/// its kind, if the entry has one.
+/// its inode, if the entry has one.
 ///
 /// An entry's inode and xattr records sort next to each other — `(oid,
 /// J_TYPE_INODE)` then `(oid, J_TYPE_XATTR, name)` — so both come from one
@@ -512,7 +523,7 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
     reader: &mut R,
     tree: &mut CatalogTree<'_>,
     parent_oid: u64,
-    xattr_for: impl Fn(EntryKind) -> Option<&'static str>,
+    xattr_for: impl Fn(&InodeVal) -> Option<&'static str>,
 ) -> Result<Vec<(DirEntry, Option<XattrValue>)>> {
     let compare_fn = catalog_key(parent_oid, J_TYPE_DIR_REC);
     let entries = tree.scan(reader, &compare_fn)?;
@@ -535,23 +546,23 @@ pub(crate) fn list_directory_with_xattr_in<R: Read + Seek>(
             _ => EntryKind::File,
         };
 
-        let xattr_name = xattr_for(kind);
         // The inode, for size and timestamps, and the xattr together. If that
         // fails, fall back to the separate lookups, which keep their own
         // error handling: a missing or damaged inode lists as zeros, while a
         // failed xattr lookup fails the listing.
-        let (inode, xattr) =
-            match lookup_inode_and_xattr_in(reader, tree, drec.file_id, |_| xattr_name) {
-                Ok((inode, xattr)) => (Some(inode), xattr),
-                Err(_) => {
-                    let inode = lookup_inode_in(reader, tree, drec.file_id).ok();
-                    let xattr = match xattr_name {
-                        Some(name) => lookup_xattr_value_in(reader, tree, drec.file_id, name)?,
-                        None => None,
-                    };
-                    (inode, xattr)
-                }
-            };
+        let (inode, xattr) = match lookup_inode_and_xattr_in(reader, tree, drec.file_id, &xattr_for)
+        {
+            Ok((inode, xattr)) => (Some(inode), xattr),
+            Err(_) => {
+                let inode = lookup_inode_in(reader, tree, drec.file_id).ok();
+                let xattr_name = inode.as_ref().and_then(&xattr_for);
+                let xattr = match xattr_name {
+                    Some(name) => lookup_xattr_value_in(reader, tree, drec.file_id, name)?,
+                    None => None,
+                };
+                (inode, xattr)
+            }
+        };
         let (size, create_time, modify_time) = inode.map_or((0, 0, 0), |inode| {
             (inode.size(), inode.create_time, inode.modify_time)
         });

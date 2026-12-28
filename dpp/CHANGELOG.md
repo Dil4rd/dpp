@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Internal `hfsplus` pin follows its 0.8.0-dev bump (Finder info on catalog
   records, optional extents B-tree, `decmpfs` feature, and
   `read_resource_fork*`).
+- Internal `apfs` pin follows `0.6.1-dev`, which gates `decmpfs` on
+  `UF_COMPRESSED`, isolates corrupt headers during listings, and caps
+  data-stream `com.apple.decmpfs` attributes at 64 KiB.
 
 ## [0.10.0] - 2026-12-27
 

@@ -404,8 +404,8 @@ mod inode_and_xattr {
         let tree =
             &mut CatalogTree::unsealed(cat.root, cat.omap_root, testtree::BLOCK_SIZE, &mut cache);
         let mut reader = cat.disk.reader();
-        let listed = list_directory_with_xattr_in(&mut reader, tree, ROOT_DIR_RECORD, |kind| {
-            (kind == EntryKind::Symlink).then_some(SYMLINK_XATTR_NAME)
+        let listed = list_directory_with_xattr_in(&mut reader, tree, ROOT_DIR_RECORD, |inode| {
+            (inode.kind() == INODE_SYMLINK_TYPE).then_some(SYMLINK_XATTR_NAME)
         })
         .unwrap();
         assert_eq!(listed.len(), LINKS as usize);

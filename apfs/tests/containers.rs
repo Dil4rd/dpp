@@ -15,7 +15,7 @@ use apfs::superblock::{
     APFS_FS_UNENCRYPTED, APFS_INCOMPAT_SEALED_VOLUME, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM,
     APSB_MAGIC, NX_MAGIC,
 };
-use apfs::{ApfsError, ApfsVolume};
+use apfs::{ApfsError, ApfsVolume, EntryKind, MAX_DECMPFS_XATTR_BYTES, XattrKind};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 const BS: usize = 4096;
@@ -438,22 +438,28 @@ fn cat_key(oid: u64, j_type: u64) -> Vec<u8> {
     (oid | (j_type << 60)).to_le_bytes().to_vec()
 }
 
-fn drec(parent: u64, name: &str, file_id: u64) -> (Vec<u8>, Vec<u8>) {
+fn drec_typed(parent: u64, name: &str, file_id: u64, file_type: u16) -> (Vec<u8>, Vec<u8>) {
     let mut key = cat_key(parent, 9);
     key.extend(((name.len() + 1) as u32).to_le_bytes());
     key.extend(name.as_bytes());
     key.push(0);
     let mut val = words(&[file_id, 0]);
-    val.extend(8u16.to_le_bytes()); // DT_REG
+    val.extend(file_type.to_le_bytes());
     (key, val)
 }
 
-/// A regular-file inode whose data stream is `private_id`, `size` bytes.
-fn inode(oid: u64, private_id: u64, size: u64) -> (Vec<u8>, Vec<u8>) {
+fn drec(parent: u64, name: &str, file_id: u64) -> (Vec<u8>, Vec<u8>) {
+    drec_typed(parent, name, file_id, 8) // DT_REG
+}
+
+/// A regular-file inode whose data stream is `private_id`, `size` bytes, with
+/// `bsd_flags` at offset 68 (`j_inode_val_t::bsd_flags`).
+fn inode_with_flags(oid: u64, private_id: u64, size: u64, bsd_flags: u32) -> (Vec<u8>, Vec<u8>) {
     let mut val = vec![0u8; 92];
     put(&mut val, 0, &2u64.to_le_bytes());
     put(&mut val, 8, &private_id.to_le_bytes());
     put(&mut val, 56, &1u32.to_le_bytes()); // nlink
+    put(&mut val, 68, &bsd_flags.to_le_bytes());
     put(&mut val, 80, &0o100644u16.to_le_bytes());
     // xf_blob: one INO_EXT_TYPE_DSTREAM field of 40 bytes.
     val.extend(1u16.to_le_bytes());
@@ -461,6 +467,22 @@ fn inode(oid: u64, private_id: u64, size: u64) -> (Vec<u8>, Vec<u8>) {
     val.extend([8u8, 0]);
     val.extend(40u16.to_le_bytes());
     val.extend(words(&[size, size, 0, 0, 0]));
+    (cat_key(oid, 3), val)
+}
+
+/// A regular-file inode whose data stream is `private_id`, `size` bytes.
+fn inode(oid: u64, private_id: u64, size: u64) -> (Vec<u8>, Vec<u8>) {
+    inode_with_flags(oid, private_id, size, 0)
+}
+
+/// A directory inode with `bsd_flags` at offset 68.
+fn dir_inode_with_flags(oid: u64, bsd_flags: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut val = vec![0u8; 92];
+    put(&mut val, 0, &2u64.to_le_bytes());
+    put(&mut val, 8, &oid.to_le_bytes());
+    put(&mut val, 56, &2u32.to_le_bytes()); // nlink
+    put(&mut val, 68, &bsd_flags.to_le_bytes());
+    put(&mut val, 80, &0o040755u16.to_le_bytes());
     (cat_key(oid, 3), val)
 }
 
@@ -535,7 +557,7 @@ fn sealed_catalog_records() -> Vec<(Vec<u8>, Vec<u8>)> {
         // Two 1-block chunks; the extents hold only the first.
         file_info(17, 0, 1, &[b'A'; BS]),
         file_info(17, 4096, 1, &[b'A'; BS]),
-        inode(19, 19, 0),
+        inode_with_flags(19, 19, 0, apfs::catalog::UF_COMPRESSED),
         xattr_stream(19, RSRC, 20, z_fork().len() as u64),
         xattr_embedded(19, "com.apple.decmpfs", &decmpfs),
         // The decompressed file, zero-padded to two blocks.
@@ -1014,4 +1036,301 @@ fn a_physical_catalog_tree_is_unsupported() {
     seal(&mut blocks[3]);
     let err = ApfsVolume::open(disk(&blocks)).err();
     assert!(matches!(err, Some(ApfsError::Unsupported(_))), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// UF_COMPRESSED gating, corrupt-header isolation, and decmpfs stream limits.
+// ---------------------------------------------------------------------------
+
+/// Build an unsealed single-volume container holding `records` in its catalog
+/// root leaf followed by `data_blocks` starting at block 7.
+fn unsealed_container(records: &[(Vec<u8>, Vec<u8>)], data_blocks: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut blocks = vec![
+        Vec::new(),
+        omap(2),
+        omap_tree(&[(vol_oid(0), 3)]),
+        apsb(vol_oid(0), &system(), 4),
+        omap(5),
+        omap_tree(&[(CATALOG_OID, 6)]),
+        root_leaf(records),
+    ];
+    blocks.extend(data_blocks);
+
+    let mut nxsb = object(1, TYPE_NX_SUPERBLOCK);
+    put(&mut nxsb, 0x20, &NX_MAGIC.to_le_bytes());
+    put(&mut nxsb, 0x24, &(BS as u32).to_le_bytes());
+    put(&mut nxsb, 0x28, &(blocks.len() as u64).to_le_bytes());
+    put(&mut nxsb, 0xA0, &1u64.to_le_bytes());
+    put(&mut nxsb, 0xB4, &1u32.to_le_bytes());
+    put(&mut nxsb, 0xB8, &vol_oid(0).to_le_bytes());
+    seal(&mut nxsb);
+    blocks[0] = nxsb;
+    blocks
+}
+
+fn decmpfs_type10_header(uncompressed_size: u64) -> Vec<u8> {
+    let mut hdr = 0x636D_7066u32.to_le_bytes().to_vec(); // "fpmc"
+    hdr.extend(10u32.to_le_bytes());
+    hdr.extend(uncompressed_size.to_le_bytes());
+    hdr
+}
+
+fn padded_block(data: &[u8]) -> Vec<u8> {
+    let mut block = vec![0u8; BS];
+    block[..data.len()].copy_from_slice(data);
+    block
+}
+
+/// Without `UF_COMPRESSED`, macOS ignores `com.apple.decmpfs` and reads the
+/// data fork as usual; both `com.apple.decmpfs` and `com.apple.ResourceFork`
+/// are ordinary user attributes.
+#[test]
+fn unflagged_file_with_decmpfs_reads_data_fork_and_classifies_as_user() {
+    let real_data = b"REAL DATA FORK";
+    let decmpfs = decmpfs_type10_header(Z_SIZE);
+    let fork = z_fork();
+    let records = vec![
+        drec(2, "plain", 16),
+        inode(16, 16, real_data.len() as u64),
+        xattr_stream(16, RSRC, 17, fork.len() as u64),
+        xattr_embedded(16, "com.apple.decmpfs", &decmpfs),
+        cat_extent(16, 0, BS as u64, 7),
+        cat_extent(17, 0, (2 * BS) as u64, 8),
+    ];
+    let mut fork_blocks = fork;
+    fork_blocks.resize(2 * BS, 0);
+    let blocks = unsealed_container(
+        &records,
+        vec![
+            padded_block(real_data),
+            fork_blocks[..BS].to_vec(),
+            fork_blocks[BS..].to_vec(),
+        ],
+    );
+    let mut vol = ApfsVolume::open(disk(&blocks)).unwrap();
+
+    let stat = vol.stat("/plain").unwrap();
+    assert!(stat.compression.is_none());
+    assert_eq!(stat.size, real_data.len() as u64);
+
+    let listed = vol.list_directory("/").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].size, real_data.len() as u64);
+
+    let walked = vol.walk().unwrap();
+    assert_eq!(walked.len(), 1);
+    assert_eq!(walked[0].entry.size, real_data.len() as u64);
+
+    assert_eq!(vol.read_file("/plain").unwrap(), real_data);
+    let mut out = Vec::new();
+    assert_eq!(
+        vol.read_file_to("/plain", &mut out).unwrap(),
+        real_data.len() as u64
+    );
+    assert_eq!(out, real_data);
+    let mut streamed = Vec::new();
+    vol.open_file("/plain")
+        .unwrap()
+        .read_to_end(&mut streamed)
+        .unwrap();
+    assert_eq!(streamed, real_data);
+
+    let expected_xattrs = vec![
+        apfs::XattrEntry {
+            name: RSRC.to_string(),
+            kind: XattrKind::User,
+        },
+        apfs::XattrEntry {
+            name: "com.apple.decmpfs".to_string(),
+            kind: XattrKind::User,
+        },
+    ];
+    assert_eq!(vol.list_xattrs("/plain").unwrap(), expected_xattrs);
+    assert_eq!(vol.list_xattrs_by_oid(16).unwrap(), expected_xattrs);
+}
+
+/// A corrupt `com.apple.decmpfs` header on a `UF_COMPRESSED` file degrades to
+/// `inode.size()` during `list_directory` and `walk` so healthy siblings stay
+/// accessible, while `stat`, `read_file*`, and `open_file` stay strict.
+#[test]
+fn flagged_file_with_corrupt_decmpfs_is_isolated_in_listings() {
+    let mut corrupt = b"XXXX".to_vec();
+    corrupt.extend([0u8; 12]);
+    let records = vec![
+        drec(2, "bad", 16),
+        drec(2, "good", 17),
+        inode_with_flags(16, 16, 5, apfs::catalog::UF_COMPRESSED),
+        xattr_embedded(16, "com.apple.decmpfs", &corrupt),
+        cat_extent(16, 0, BS as u64, 7),
+        inode(17, 17, 4),
+        cat_extent(17, 0, BS as u64, 8),
+    ];
+    let blocks = unsealed_container(
+        &records,
+        vec![padded_block(b"HELLO"), padded_block(b"GOOD")],
+    );
+    let mut vol = ApfsVolume::open(disk(&blocks)).unwrap();
+
+    let listed = vol.list_directory("/").unwrap();
+    let summary: Vec<_> = listed
+        .iter()
+        .map(|e| (e.name_str().unwrap(), e.size))
+        .collect();
+    assert_eq!(summary, [("bad", 5), ("good", 4)]);
+
+    let walked = vol.walk().unwrap();
+    let walk_summary: Vec<_> = walked
+        .iter()
+        .map(|w| (w.entry.name_str().unwrap(), w.entry.size))
+        .collect();
+    assert_eq!(walk_summary, [("bad", 5), ("good", 4)]);
+
+    assert_eq!(vol.read_file("/good").unwrap(), b"GOOD");
+
+    assert!(matches!(vol.stat("/bad"), Err(ApfsError::Compression(_))));
+    assert!(matches!(
+        vol.read_file("/bad"),
+        Err(ApfsError::Compression(_))
+    ));
+    assert!(matches!(
+        vol.read_file_to("/bad", &mut Vec::new()),
+        Err(ApfsError::Compression(_))
+    ));
+    assert!(matches!(
+        vol.open_file("/bad"),
+        Err(ApfsError::Compression(_))
+    ));
+}
+
+/// A `UF_COMPRESSED` file without a `com.apple.decmpfs` xattr reads its data
+/// fork normally.
+#[test]
+fn flagged_file_without_decmpfs_reads_data_fork() {
+    let data = b"PLAIN!";
+    let records = vec![
+        drec(2, "nodcmp", 16),
+        inode_with_flags(16, 16, data.len() as u64, apfs::catalog::UF_COMPRESSED),
+        cat_extent(16, 0, BS as u64, 7),
+    ];
+    let blocks = unsealed_container(&records, vec![padded_block(data)]);
+    let mut vol = ApfsVolume::open(disk(&blocks)).unwrap();
+
+    let stat = vol.stat("/nodcmp").unwrap();
+    assert!(stat.compression.is_none());
+    assert_eq!(stat.size, data.len() as u64);
+    assert_eq!(vol.read_file("/nodcmp").unwrap(), data);
+    let mut out = Vec::new();
+    assert_eq!(
+        vol.read_file_to("/nodcmp", &mut out).unwrap(),
+        data.len() as u64
+    );
+    assert_eq!(out, data);
+    let mut streamed = Vec::new();
+    vol.open_file("/nodcmp")
+        .unwrap()
+        .read_to_end(&mut streamed)
+        .unwrap();
+    assert_eq!(streamed, data);
+}
+
+/// Directories are never transparently compressed, whether or not
+/// `UF_COMPRESSED` is set, and their `com.apple.decmpfs` attribute is `User`.
+#[test]
+fn directory_with_decmpfs_is_not_treated_as_compressed() {
+    let decmpfs = decmpfs_type10_header(Z_SIZE);
+    let records = vec![
+        drec_typed(2, "d_flag", 16, 4), // DT_DIR
+        drec_typed(2, "d_plain", 17, 4),
+        dir_inode_with_flags(16, apfs::catalog::UF_COMPRESSED),
+        xattr_embedded(16, "com.apple.decmpfs", &decmpfs),
+        dir_inode_with_flags(17, 0),
+        xattr_embedded(17, "com.apple.decmpfs", &decmpfs),
+    ];
+    let blocks = unsealed_container(&records, vec![]);
+    let mut vol = ApfsVolume::open(disk(&blocks)).unwrap();
+
+    for (path, oid) in [("/d_flag", 16), ("/d_plain", 17)] {
+        let stat = vol.stat(path).unwrap();
+        assert_eq!(stat.kind, EntryKind::Directory);
+        assert!(stat.compression.is_none());
+        let expected = vec![apfs::XattrEntry {
+            name: "com.apple.decmpfs".to_string(),
+            kind: XattrKind::User,
+        }];
+        assert_eq!(vol.list_xattrs(path).unwrap(), expected);
+        assert_eq!(vol.list_xattrs_by_oid(oid).unwrap(), expected);
+    }
+    assert_eq!(vol.list_directory("/").unwrap().len(), 2);
+}
+
+/// An oversize data-stream `com.apple.decmpfs` attribute is rejected before
+/// reading on every path; a valid data-stream attribute reads only its 16-byte
+/// header during `list_directory`, `stat`, and `open_file`.
+#[test]
+fn data_stream_decmpfs_respects_cap_and_reads_header_only_when_sizing() {
+    let oversize_records = vec![
+        drec(2, "big", 16),
+        inode_with_flags(16, 16, 0, apfs::catalog::UF_COMPRESSED),
+        xattr_stream(16, "com.apple.decmpfs", 17, MAX_DECMPFS_XATTR_BYTES + 1),
+    ];
+    let oversize_blocks = unsealed_container(&oversize_records, vec![]);
+    let mut vol = ApfsVolume::open(disk(&oversize_blocks)).unwrap();
+
+    assert!(matches!(
+        vol.list_directory("/"),
+        Err(ApfsError::CorruptedData(_))
+    ));
+    assert!(matches!(vol.walk(), Err(ApfsError::CorruptedData(_))));
+    assert!(matches!(vol.stat("/big"), Err(ApfsError::CorruptedData(_))));
+    assert!(matches!(
+        vol.read_file("/big"),
+        Err(ApfsError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        vol.read_file_to("/big", &mut Vec::new()),
+        Err(ApfsError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        vol.open_file("/big"),
+        Err(ApfsError::CorruptedData(_))
+    ));
+
+    // Stream declares 32 bytes while its extent holds only the 16-byte header.
+    // Header-only callers (`list_directory`, `walk`, `stat`, `open_file`)
+    // succeed (or report `Unsupported` for `open_file`), while full reads fail
+    // because the stream's full 32 bytes are not backed.
+    let header = decmpfs_type10_header(Z_SIZE);
+    let stream_records = vec![
+        drec(2, "stream", 16),
+        inode_with_flags(16, 16, 0, apfs::catalog::UF_COMPRESSED),
+        xattr_stream(16, "com.apple.decmpfs", 17, 32),
+        cat_extent(17, 0, 16, 7),
+    ];
+    let stream_blocks = unsealed_container(&stream_records, vec![padded_block(&header)]);
+    let mut vol = ApfsVolume::open(disk(&stream_blocks)).unwrap();
+
+    let listed = vol.list_directory("/").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].size, Z_SIZE);
+    assert_eq!(vol.walk().unwrap()[0].entry.size, Z_SIZE);
+
+    let stat = vol.stat("/stream").unwrap();
+    assert_eq!(stat.size, Z_SIZE);
+    assert_eq!(
+        stat.compression
+            .map(|h| (h.compression_type, h.uncompressed_size)),
+        Some((10, Z_SIZE))
+    );
+    assert!(matches!(
+        vol.open_file("/stream"),
+        Err(ApfsError::Unsupported(_))
+    ));
+    assert!(matches!(
+        vol.read_file("/stream"),
+        Err(ApfsError::CorruptedData(_))
+    ));
+    assert!(matches!(
+        vol.read_file_to("/stream", &mut Vec::new()),
+        Err(ApfsError::CorruptedData(_))
+    ));
 }

@@ -251,16 +251,20 @@ impl Container {
 
 /// Pair each attribute name with its kind.
 ///
-/// The file counts as compressed when the header attribute is present, which is
-/// the same condition `read_file` decompresses on. Deriving it from the listing
-/// keeps the two in step: if `read_file` treated the resource fork as a
-/// payload, this reports it as machinery.
-fn classify(names: Vec<String>) -> Vec<XattrEntry> {
-    let compressed = names.iter().any(|name| name == cmpfs::XATTR_NAME);
+/// Only a regular file carrying `UF_COMPRESSED` alongside `com.apple.decmpfs`
+/// counts as compressed — matching macOS (`bsd/kern/decmpfs.c:1071`) and
+/// `read_file`. On unflagged files, directories, and special files those
+/// attributes are ordinary user data.
+fn classify(names: Vec<String>, has_compressed_flag: bool) -> Vec<XattrEntry> {
+    let compressed = has_compressed_flag && names.iter().any(|name| name == cmpfs::XATTR_NAME);
     names
         .into_iter()
         .map(|name| XattrEntry {
-            kind: cmpfs::classify_xattr(&name, compressed),
+            kind: if compressed {
+                cmpfs::classify_xattr(&name, true)
+            } else {
+                XattrKind::User
+            },
             name,
         })
         .collect()
@@ -329,24 +333,27 @@ pub const DEFAULT_NODE_CACHE_LIMIT: u64 = 64 << 20; // 64 MiB
 /// recursing deep enough to overflow the stack.
 pub const MAX_WALK_DEPTH: usize = 1024;
 
-/// The attribute that holds an entry's real size, for a listing to fetch
-/// with its inode: the decmpfs header of a file that may be compressed, the
-/// target of a symlink.
-fn size_xattr(kind: EntryKind) -> Option<&'static str> {
-    match kind {
-        EntryKind::File => Some(cmpfs::XATTR_NAME),
-        EntryKind::Symlink => Some(catalog::SYMLINK_XATTR_NAME),
-        EntryKind::Directory => None,
-    }
-}
+/// Largest `com.apple.decmpfs` extended attribute value this reader will
+/// buffer. macOS caps inline `decmpfs` attributes at 3802 bytes
+/// (`MAX_DECMPFS_XATTR_SIZE`); 64 KiB leaves wide headroom while stopping
+/// a crafted data-stream `com.apple.decmpfs` attribute from buffering
+/// gigabytes during listings or decompression.
+pub const MAX_DECMPFS_XATTR_BYTES: u64 = 64 << 10;
 
-/// The attribute a read or `stat` of `inode` needs with it: a symlink's
-/// target, or the decmpfs header of anything else.
+/// Fixed `com.apple.decmpfs` header length (`magic`, `compression_type`,
+/// `uncompressed_size`).
+const DECMPFS_HEADER_BYTES: u64 = 16;
+
+/// The attribute that carries an inode's effective contents or size, for a
+/// lookup or listing to fetch with it: a symlink's target, or the
+/// `com.apple.decmpfs` header of a regular file flagged `UF_COMPRESSED`.
+/// Without `UF_COMPRESSED` macOS ignores `com.apple.decmpfs`, and directories
+/// and special files are never transparently compressed.
 fn inode_xattr(inode: &catalog::InodeVal) -> Option<&'static str> {
-    if inode.kind() == catalog::INODE_SYMLINK_TYPE {
-        Some(catalog::SYMLINK_XATTR_NAME)
-    } else {
-        Some(cmpfs::XATTR_NAME)
+    match inode.kind() {
+        catalog::INODE_SYMLINK_TYPE => Some(catalog::SYMLINK_XATTR_NAME),
+        catalog::INODE_FILE_TYPE if inode.has_compressed_flag() => Some(cmpfs::XATTR_NAME),
+        _ => None,
     }
 }
 
@@ -794,7 +801,7 @@ impl<R: Read + Seek> ApfsVolume<R> {
             &mut self.reader,
             catalog_tree!(self),
             oid,
-            size_xattr,
+            inode_xattr,
         )?;
         self.resolve_entry_sizes(records)
     }
@@ -802,8 +809,14 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// Make listed sizes agree with `stat`. A compressed file's inode records
     /// no size of its own — the real length is in the decmpfs header — and a
     /// symlink inode reports 0 where `stat` reports the target length. Each
-    /// entry comes with the attribute [`size_xattr`] names for its kind,
-    /// already looked up with its inode.
+    /// entry comes with the attribute [`inode_xattr`] names for its inode,
+    /// already looked up with it.
+    ///
+    /// PROVISIONAL(anomaly-channel): a corrupt `com.apple.decmpfs` header
+    /// degrades to `inode.size()` here so siblings remain listable, while
+    /// `stat`, `read_file*`, `open_file`, and structural or DoS errors stay
+    /// strict. Report the corrupt header once there is somewhere to report to.
+    /// Blast radius: this entry's reported size.
     fn resolve_entry_sizes(
         &mut self,
         records: Vec<(DirEntry, Option<catalog::XattrValue>)>,
@@ -811,11 +824,11 @@ impl<R: Read + Seek> ApfsVolume<R> {
         let mut entries = Vec::with_capacity(records.len());
         for (mut entry, value) in records {
             match (entry.kind, value) {
-                (EntryKind::File, value @ Some(_)) => {
-                    if let Some((_, header)) = self.compression_of(value)? {
-                        entry.size = header.uncompressed_size;
-                    }
-                }
+                (EntryKind::File, value @ Some(_)) => match self.compression_of(value, true) {
+                    Ok(Some((_, header))) => entry.size = header.uncompressed_size,
+                    Ok(None) | Err(ApfsError::Compression(_)) => {}
+                    Err(e) => return Err(e),
+                },
                 (EntryKind::Symlink, value @ Some(_)) => {
                     if let Some(target) = symlink_target_of(value)? {
                         entry.size = target.len() as u64;
@@ -911,15 +924,28 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// hides, which [`Self::read_file`] has already resolved and which must
     /// not be copied onto an extracted file.
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<XattrEntry>> {
-        let (oid, _inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
-        self.list_xattrs_by_oid(oid)
+        let (oid, inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
+        let has_compressed_flag =
+            inode.kind() == catalog::INODE_FILE_TYPE && inode.has_compressed_flag();
+        self.list_xattrs_resolved(oid, has_compressed_flag)
     }
 
     /// [`Self::list_xattrs`] for the entry with OID `oid`, as [`DirEntry::oid`]
     /// reports it.
     pub fn list_xattrs_by_oid(&mut self, oid: u64) -> Result<Vec<XattrEntry>> {
+        let inode = catalog::lookup_inode_in(&mut self.reader, catalog_tree!(self), oid)?;
+        let has_compressed_flag =
+            inode.kind() == catalog::INODE_FILE_TYPE && inode.has_compressed_flag();
+        self.list_xattrs_resolved(oid, has_compressed_flag)
+    }
+
+    fn list_xattrs_resolved(
+        &mut self,
+        oid: u64,
+        has_compressed_flag: bool,
+    ) -> Result<Vec<XattrEntry>> {
         let names = catalog::list_xattr_names_in(&mut self.reader, catalog_tree!(self), oid)?;
-        Ok(classify(names))
+        Ok(classify(names, has_compressed_flag))
     }
 
     /// An attribute's value and where it came from. Not verified against any
@@ -981,34 +1007,55 @@ impl<R: Read + Seek> ApfsVolume<R> {
         filehash::DataHashes::parse(&records, hash, self.info.block_size, size, stream)
     }
 
-    /// The `com.apple.decmpfs` header of a transparently compressed inode, or
-    /// `None` when the file stores its bytes in the data fork as usual.
-    fn compression(&mut self, oid: u64) -> Result<Option<CompressionHeader>> {
-        Ok(self.compression_attr(oid)?.map(|(_, header)| header))
-    }
-
-    /// The raw `com.apple.decmpfs` attribute and its parsed header, so a read
-    /// can size the file and decompress it from one attribute read.
-    fn compression_attr(&mut self, oid: u64) -> Result<Option<(Xattr, CompressionHeader)>> {
-        let value = catalog::lookup_xattr_value_in(
-            &mut self.reader,
-            catalog_tree!(self),
-            oid,
-            cmpfs::XATTR_NAME,
-        )?;
-        self.compression_of(value)
-    }
-
-    /// [`Self::compression_attr`] from a `com.apple.decmpfs` value already
-    /// looked up.
+    /// The raw `com.apple.decmpfs` attribute (or just its 16-byte header when
+    /// `header_only` is set) and its parsed header, from a value already looked
+    /// up. Rejects data-stream attributes larger than
+    /// [`MAX_DECMPFS_XATTR_BYTES`] or the volume's in-memory limit before
+    /// reading them.
     fn compression_of(
         &mut self,
         value: Option<catalog::XattrValue>,
+        header_only: bool,
     ) -> Result<Option<(Xattr, CompressionHeader)>> {
         let Some(value) = value else {
             return Ok(None);
         };
-        let attr = self.load_xattr(value)?;
+        let attr = match value {
+            catalog::XattrValue::Embedded(data) => Xattr {
+                data,
+                source: XattrData::Record,
+            },
+            catalog::XattrValue::DataStream { obj_id, size } => {
+                if size > MAX_DECMPFS_XATTR_BYTES {
+                    return Err(ApfsError::CorruptedData(format!(
+                        "com.apple.decmpfs attribute stream {obj_id} declares {size} bytes, \
+                         exceeding the {MAX_DECMPFS_XATTR_BYTES}-byte limit"
+                    )));
+                }
+                if let Some(limit) = self.max_in_memory
+                    && size > limit
+                {
+                    return Err(ApfsError::OutputTooLarge { size, limit });
+                }
+                let read_size = if header_only {
+                    size.min(DECMPFS_HEADER_BYTES)
+                } else {
+                    size
+                };
+                let extents = self.file_extents(obj_id)?;
+                let data = read_xattr_stream(
+                    &mut self.reader,
+                    self.info.block_size,
+                    &extents,
+                    read_size,
+                    self.max_in_memory,
+                )?;
+                Xattr {
+                    data,
+                    source: XattrData::Stream(obj_id),
+                }
+            }
+        };
         let header = CompressionHeader::parse(&attr.data)?;
         Ok(Some((attr, header)))
     }
@@ -1121,8 +1168,10 @@ impl<R: Read + Seek> ApfsVolume<R> {
             // Images that store it as file data fall through to the extent
             // read.
             (None, symlink_target_of(xattr)?)
+        } else if inode.kind() == catalog::INODE_FILE_TYPE && inode.has_compressed_flag() {
+            (self.compression_of(xattr, false)?, None)
         } else {
-            (self.compression_of(xattr)?, None)
+            (None, None)
         };
 
         let size = match (&compressed, &target) {
@@ -1212,16 +1261,23 @@ impl<R: Read + Seek> ApfsVolume<R> {
     /// opened, and each read verifies the hashed chunk it touches before
     /// returning any of it; see [`extents::ApfsForkReader`].
     pub fn open_file(&mut self, path: &str) -> Result<extents::ApfsForkReader<'_, R>> {
-        let (oid, _) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
-        if let Some(header) = self.compression(oid)? {
+        let oid = catalog::resolve_oid_in(&mut self.reader, catalog_tree!(self), path)?;
+        let (_oid, inode, xattr) = catalog::resolve_oid_with_xattr_in(
+            &mut self.reader,
+            catalog_tree!(self),
+            oid,
+            inode_xattr,
+        )?;
+        if inode.kind() == catalog::INODE_FILE_TYPE
+            && inode.has_compressed_flag()
+            && let Some((_, header)) = self.compression_of(xattr, true)?
+        {
             return Err(ApfsError::Unsupported(format!(
                 "{path} is decmpfs-compressed (type {}); read_file decompresses it, \
                  streaming does not",
                 header.compression_type
             )));
         }
-
-        let (_oid, inode) = catalog::resolve_path_in(&mut self.reader, catalog_tree!(self), path)?;
 
         // File extents are keyed by private_id, not the inode OID
         let file_extents = self.file_extents(inode.private_id)?;
@@ -1265,11 +1321,13 @@ impl<R: Read + Seek> ApfsVolume<R> {
         let mut compression = None;
         let size = if inode.kind() == catalog::INODE_SYMLINK_TYPE {
             symlink_target_of(xattr)?.map_or(inode.size(), |t| t.len() as u64)
-        } else {
+        } else if inode.kind() == catalog::INODE_FILE_TYPE && inode.has_compressed_flag() {
             // A compressed inode records no size of its own — the data fork is
             // empty and the real length is in the decmpfs header.
-            compression = self.compression_of(xattr)?.map(|(_, header)| header);
+            compression = self.compression_of(xattr, true)?.map(|(_, header)| header);
             compression.map_or_else(|| inode.size(), |h| h.uncompressed_size)
+        } else {
+            inode.size()
         };
 
         Ok(FileStat {

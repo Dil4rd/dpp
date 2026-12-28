@@ -378,7 +378,7 @@ impl HfsPlusImageBuilder {
             1,
             num_catalog_records as u32,
             516,
-            1,
+            crate::btree::KEY_COMPARE_BINARY as u8,
         );
         self.write_catalog_leaf(&mut image, &layout, &file_blocks, &rsrc_blocks);
 

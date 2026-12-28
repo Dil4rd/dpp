@@ -65,6 +65,13 @@ pub const NODE_KIND_INDEX: u8 = 0x00;
 pub const NODE_KIND_HEADER: u8 = 0x01;
 pub const NODE_KIND_MAP: u8 = 0x02;
 
+/// Catalog B-tree `keyCompareType` for case-folding comparison
+/// (`kHFSCaseFolding`, `core/hfs_format.h`).
+pub const KEY_COMPARE_CASE_FOLDING: u32 = 0xCF;
+/// Catalog B-tree `keyCompareType` for binary UTF-16 comparison on HFSX
+/// (`kHFSBinaryCompare`, `core/hfs_format.h`).
+pub const KEY_COMPARE_BINARY: u32 = 0xBC;
+
 /// B-tree header record (from the header node, record 0)
 #[derive(Debug, Clone)]
 pub struct BTreeHeaderRecord {

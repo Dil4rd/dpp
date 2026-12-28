@@ -61,7 +61,9 @@ pub struct VolumeHeader {
     pub catalog_file: ForkData,
     pub attributes_file: ForkData,
     pub startup_file: ForkData,
-    /// true if this is HFSX (case-sensitive)
+    /// `true` when the volume signature is `'HX'` (HFSX). Case sensitivity
+    /// also requires `key_compare_type == btree::KEY_COMPARE_BINARY` (`0xBC`)
+    /// in the catalog B-tree header; see [`crate::catalog::is_case_sensitive`].
     pub is_hfsx: bool,
 }
 

@@ -1146,13 +1146,14 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// radius is this folder's entries; `catalog::list_directory_records`
     /// and `catalog::lookup_catalog` still reach each by its stored name.
     fn check_unique_paths(&self, cnid: u32, entries: &[DirEntry]) -> Result<()> {
+        let case_sensitive = catalog::is_case_sensitive(&self.header, &self.catalog_btree_header);
         let mut seen = HashSet::new();
         for entry in entries {
             let units = match String::from_utf16(&entry.name) {
                 Ok(s) => unicode::string_to_utf16(&catalog::name_to_path_component(&s)),
                 Err(_) => entry.name.clone(),
             };
-            let key = if self.header.is_hfsx {
+            let key = if case_sensitive {
                 units
             } else {
                 unicode::fold_key(&units)

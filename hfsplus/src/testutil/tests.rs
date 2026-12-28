@@ -1405,7 +1405,14 @@ fn install_two_level_catalog(
 
     // Header node (node 0)
     let total_leaf_records: u32 = leaves.iter().map(|l| l.len() as u32).sum();
-    write_btree_header_node(image, base, 1, total_leaf_records, 516, 0);
+    write_btree_header_node(
+        image,
+        base,
+        1,
+        total_leaf_records,
+        516,
+        crate::btree::KEY_COMPARE_BINARY as u8,
+    );
     let hdr = &mut image[base..base + BLOCK_SIZE];
     hdr[14..16].copy_from_slice(&2u16.to_be_bytes()); // tree_depth = 2
     hdr[16..20].copy_from_slice(&1u32.to_be_bytes()); // root_node = 1
@@ -1976,4 +1983,133 @@ fn corrupt_decmpfs_header_does_not_abort_sibling_listing() {
         Err(HfsPlusError::Compression(_))
     ));
     assert!(matches!(vol.open_file("/bad.txt"), Err(HfsPlusError::Compression(_))));
+}
+
+#[test]
+fn hfsx_with_case_folding_is_case_insensitive() {
+    // Catalog header sits in block 2; keyCompareType is at byte 51
+    // (14-byte node descriptor + 37 bytes of header record).
+    const CATALOG_KCT_OFFSET: usize = 2 * BLOCK_SIZE + 51;
+
+    let build = || {
+        HfsPlusImageBuilder::new()
+            .add_file("alpha.txt", b"hello", 0o644)
+            .add_file("beta.txt", b"world", 0o644)
+            .build()
+    };
+
+    // HX/5 with kHFSCaseFolding (0xCF) is case-insensitive.
+    let mut image = build();
+    assert_eq!(
+        image[CATALOG_KCT_OFFSET],
+        crate::btree::KEY_COMPARE_BINARY as u8
+    );
+    image[CATALOG_KCT_OFFSET] = crate::btree::KEY_COMPARE_CASE_FOLDING as u8;
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    assert!(!catalog::is_case_sensitive(
+        &vol.header,
+        &vol.catalog_btree_header
+    ));
+    assert_eq!(vol.read_file("/ALPHA.TXT").unwrap(), b"hello");
+
+    // Clash detection follows key_compare_type too: "a/b" and "A:b" both map
+    // to "a:b" once folded.
+    let mut clash = HfsPlusImageBuilder::new()
+        .add_file("A:b", b"upper", 0o644)
+        .add_file("a/b", b"lower", 0o644)
+        .build();
+    clash[CATALOG_KCT_OFFSET] = crate::btree::KEY_COMPARE_CASE_FOLDING as u8;
+    let mut vol = HfsVolume::open(Cursor::new(clash)).unwrap();
+    assert!(matches!(
+        vol.list_directory("/"),
+        Err(crate::HfsPlusError::CorruptedData(_))
+    ));
+
+    // H+/4 with kHFSBinaryCompare (0xBC) stays case-insensitive, matching xnu.
+    let mut hplus = build();
+    hplus[1024..1028].copy_from_slice(&[b'H', b'+', 0, 4]);
+    let mut vol = HfsVolume::open(Cursor::new(hplus)).unwrap();
+    assert!(!catalog::is_case_sensitive(
+        &vol.header,
+        &vol.catalog_btree_header
+    ));
+    assert_eq!(vol.read_file("/ALPHA.TXT").unwrap(), b"hello");
+}
+
+#[test]
+fn ignorable_only_filename_is_found_on_hfs_plus() {
+    const CATALOG_KCT_OFFSET: usize = 2 * BLOCK_SIZE + 51;
+
+    // Build a catalog leaf in HFS+ case-insensitive order: root folder,
+    // root thread (2, ""), ignorable-only file (2, "\u{200C}"), then
+    // "hello.txt", plus file threads.
+    let mut image = HfsPlusImageBuilder::new()
+        .add_file("zwj", b"zwj", 0o644)
+        .add_file("hello.txt", b"hello", 0o644)
+        .build();
+    let zwj_start = 6u32;
+    let hello_start = 7u32;
+    let mut records = root_records(2);
+    records.push(build_catalog_entry(
+        CNID_ROOT_FOLDER,
+        "\u{200C}",
+        &build_file_record_with_meta(
+            16,
+            3,
+            zwj_start,
+            1,
+            0o100644,
+            0,
+            0,
+            0,
+            &catalog::FileInfo::default(),
+            &[0u8; 16],
+            0,
+            0,
+            0,
+        ),
+    ));
+    records.push(build_catalog_entry(
+        CNID_ROOT_FOLDER,
+        "hello.txt",
+        &build_file_record_with_meta(
+            17,
+            5,
+            hello_start,
+            1,
+            0o100644,
+            0,
+            0,
+            0,
+            &catalog::FileInfo::default(),
+            &[0u8; 16],
+            0,
+            0,
+            0,
+        ),
+    ));
+    records.push(build_catalog_entry(
+        16,
+        "",
+        &build_thread_record(RECORD_TYPE_FILE_THREAD, CNID_ROOT_FOLDER, "\u{200C}"),
+    ));
+    records.push(build_catalog_entry(
+        17,
+        "",
+        &build_thread_record(RECORD_TYPE_FILE_THREAD, CNID_ROOT_FOLDER, "hello.txt"),
+    ));
+    block_mut(&mut image, CATALOG_LEAF_BLOCK).fill(0);
+    write_leaf_node(&mut image, CATALOG_LEAF_BLOCK * BLOCK_SIZE, &records);
+    image[1024..1028].copy_from_slice(&[b'H', b'+', 0, 4]);
+    image[CATALOG_KCT_OFFSET] = crate::btree::KEY_COMPARE_CASE_FOLDING as u8;
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let listed = vol.list_directory("/").unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(vol.walk().unwrap().len(), 2);
+    assert!(vol.exists("/\u{200C}").unwrap());
+    assert!(vol.exists("/\u{FEFF}").unwrap());
+    assert_eq!(vol.read_file("/\u{200C}").unwrap(), b"zwj");
+    assert_eq!(vol.read_file("/\u{FEFF}").unwrap(), b"zwj");
+    assert_eq!(vol.stat("/\u{200C}").unwrap().cnid, 16);
 }

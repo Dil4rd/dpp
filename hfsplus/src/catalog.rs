@@ -388,18 +388,48 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
     }
 }
 
-fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::cmp::Ordering {
-    a.parent_id.cmp(&b.parent_id).then_with(|| {
-        if is_hfsx {
-            unicode::compare_binary(&a.node_name, &b.node_name)
-        } else {
-            unicode::compare_case_insensitive(&a.node_name, &b.node_name)
-        }
-    })
+/// Whether catalog names use binary (case-sensitive) comparison.
+///
+/// Matches Apple's `hfs_MountHFSPlusVolume` (`core/hfs_vfsutils.c:450-457`)
+/// and Linux (`fs/hfsplus/btree.c`): binary comparison is used only when
+/// the volume is HFSX (`'HX'`) **and** the catalog B-tree header sets
+/// `key_compare_type` to [`btree::KEY_COMPARE_BINARY`] (`0xBC`).
+pub fn is_case_sensitive(vol: &VolumeHeader, btree_header: &BTreeHeaderRecord) -> bool {
+    vol.is_hfsx && btree_header.key_compare_type == btree::KEY_COMPARE_BINARY
+}
+
+/// Compare two catalog UTF-16 names.
+///
+/// On case-insensitive volumes, empty names (thread keys) compare by length
+/// before `FastUnicodeCompare` — matching Apple's
+/// `CompareExtendedCatalogKeys` (`core/hfs_catalog.c:3499-3505`):
+/// `if (searchKey->nodeName.length == 0 || trialKey->nodeName.length == 0)`
+/// `result = searchKey->nodeName.length - trialKey->nodeName.length;`.
+/// That keeps a folder's thread record `(folderID, "")` strictly ordered
+/// before a valid ignorable-only filename such as `"\u{200C}"`.
+fn compare_catalog_names(a: &[u16], b: &[u16], case_sensitive: bool) -> std::cmp::Ordering {
+    if case_sensitive {
+        unicode::compare_binary(a, b)
+    } else if a.is_empty() || b.is_empty() {
+        a.len().cmp(&b.len())
+    } else {
+        unicode::compare_case_insensitive(a, b)
+    }
+}
+
+fn compare_catalog_keys(
+    a: &CatalogKey,
+    b: &CatalogKey,
+    case_sensitive: bool,
+) -> std::cmp::Ordering {
+    a.parent_id
+        .cmp(&b.parent_id)
+        .then_with(|| compare_catalog_names(&a.node_name, &b.node_name, case_sensitive))
 }
 
 /// Compare a catalog key in a B-tree record against a target (parent_id, name).
-/// For HFSX: binary name comparison. For HFS+: case-insensitive.
+/// Uses binary name comparison when `case_sensitive` is true (`HFSX` with
+/// `kHFSBinaryCompare`), and case-insensitive comparison otherwise.
 ///
 /// An undecodable key fails the whole operation. Any ordering guessed for it
 /// would steer the descent past the damage and report a record that exists as
@@ -408,7 +438,7 @@ fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::c
 fn make_catalog_comparator(
     target_parent_id: u32,
     target_name: &[u16],
-    is_hfsx: bool,
+    case_sensitive: bool,
 ) -> impl Fn(&[u8]) -> Result<std::cmp::Ordering> + '_ {
     move |record_data: &[u8]| {
         let (key, _) = parse_catalog_key(record_data)?;
@@ -418,11 +448,11 @@ fn make_catalog_comparator(
             ord => return Ok(ord),
         }
 
-        Ok(if is_hfsx {
-            unicode::compare_binary(&key.node_name, target_name)
-        } else {
-            unicode::compare_case_insensitive(&key.node_name, target_name)
-        })
+        Ok(compare_catalog_names(
+            &key.node_name,
+            target_name,
+            case_sensitive,
+        ))
     }
 }
 
@@ -458,7 +488,8 @@ pub fn lookup_catalog_utf16<R: Read + Seek>(
     parent_id: u32,
     name_u16: &[u16],
 ) -> Result<Option<CatalogRecord>> {
-    let comparator = make_catalog_comparator(parent_id, name_u16, vol.is_hfsx);
+    let case_sensitive = is_case_sensitive(vol, btree_header);
+    let comparator = make_catalog_comparator(parent_id, name_u16, case_sensitive);
 
     match btree::search_btree(reader, btree_header, &comparator)? {
         Some((node, record_idx)) => {
@@ -470,8 +501,9 @@ pub fn lookup_catalog_utf16<R: Read + Seek>(
                 ));
             }
             let record = parse_catalog_record(&record_data[record_offset..])?;
-            // On HFS+ a name of only ignorable characters compares equal to
-            // the empty name of the parent's thread record.
+            // Defense in depth in case a corrupt tree stores a thread record
+            // under a non-empty key; valid empty thread keys already sort
+            // before non-empty names in `compare_catalog_names`.
             if !name_u16.is_empty()
                 && matches!(
                     record,
@@ -494,7 +526,8 @@ fn read_thread<R: Read + Seek>(
     btree_header: &BTreeHeaderRecord,
     cnid: u32,
 ) -> Result<Option<(u16, u32, Vec<u16>)>> {
-    let comparator = make_catalog_comparator(cnid, &[], vol.is_hfsx);
+    let case_sensitive = is_case_sensitive(vol, btree_header);
+    let comparator = make_catalog_comparator(cnid, &[], case_sensitive);
     let Some((node, record_idx)) = btree::search_btree(reader, btree_header, &comparator)? else {
         return Ok(None);
     };
@@ -606,11 +639,12 @@ pub fn list_directory_records<R: Read + Seek>(
     // Strategy: search for (parent_cnid, "") which will land at the first record
     // for this parent, then scan forward collecting all records with this parent.
     let empty_name: Vec<u16> = vec![];
-    let comparator = make_catalog_comparator(parent_cnid, &empty_name, vol.is_hfsx);
+    let case_sensitive = is_case_sensitive(vol, btree_header);
+    let comparator = make_catalog_comparator(parent_cnid, &empty_name, case_sensitive);
 
     // Find starting position: search for the parent_cnid with empty name
     // This should land us at or before the first record for this parent
-    let start_node = find_leaf_for_parent(reader, btree_header, vol.is_hfsx, &comparator)?;
+    let start_node = find_leaf_for_parent(reader, btree_header, case_sensitive, &comparator)?;
 
     if start_node == 0 {
         return Ok(Vec::new());
@@ -683,7 +717,7 @@ pub fn list_directory_records<R: Read + Seek>(
 fn find_leaf_for_parent<R: Read + Seek>(
     reader: &mut R,
     btree_header: &BTreeHeaderRecord,
-    is_hfsx: bool,
+    case_sensitive: bool,
     comparator: &dyn Fn(&[u8]) -> Result<std::cmp::Ordering>,
 ) -> Result<u32> {
     if btree_header.root_node == 0 {
@@ -710,7 +744,8 @@ fn find_leaf_for_parent<R: Read + Seek>(
                     let record_data = node.record_data(i)?;
                     let (key, _) = parse_catalog_key(record_data)?;
                     if let Some(prev) = &prev_key
-                        && compare_catalog_keys(prev, &key, is_hfsx) == std::cmp::Ordering::Greater
+                        && compare_catalog_keys(prev, &key, case_sensitive)
+                            == std::cmp::Ordering::Greater
                     {
                         return Err(HfsPlusError::InvalidBTree(format!(
                             "catalog index node {current_node_num} keys are out of order at record {i}"

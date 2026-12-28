@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `btree::KEY_COMPARE_CASE_FOLDING` (`0xCF`), `btree::KEY_COMPARE_BINARY`
+  (`0xBC`), and `catalog::is_case_sensitive`.
 - `catalog::FileInfo` (`FndrFileInfo`), `catalog::FolderInfo` (`FndrDirInfo`),
   `catalog::SYMLINK_FILE_TYPE`, `catalog::SYMLINK_CREATOR`,
   `catalog::UF_COMPRESSED`, and `CatalogFile::has_compressed_flag`; parsed into
@@ -50,6 +52,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   files and degrade a malformed `decmpfs` header (`HfsPlusError::Compression`)
   to the raw fork size so healthy siblings still list (`stat`, `read_file`,
   `read_file_to`, and `open_file` remain strict).
+
+- `catalog::is_case_sensitive` now requires both `is_hfsx` (`'HX'`) and
+  `catalog_btree_header.key_compare_type == btree::KEY_COMPARE_BINARY` (`0xBC`),
+  matching xnu (`core/hfs_vfsutils.c`) and Linux (`fs/hfsplus/btree.c`), instead
+  of checking `vol.is_hfsx` alone; `testutil::HfsPlusImageBuilder` now writes
+  `0xBC` for the catalog `key_compare_type`.
+- On case-insensitive volumes, catalog key comparison orders empty names
+  (thread keys) by length before `FastUnicodeCompare`, matching Apple's
+  `CompareExtendedCatalogKeys` (`core/hfs_catalog.c`), so valid ignorable-only
+  filenames such as `"\u{200C}"` resolve instead of colliding with the parent
+  folder's thread record.
 
 ## [0.7.0] - 2026-12-27
 

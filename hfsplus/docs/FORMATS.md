@@ -153,6 +153,22 @@ and copies the resulting name into `vcbVN` (`core/hfs_vfsutils.c`).
 `cat_idlookup` reads the thread record, then looks up the folder record it
 names (`core/hfs_catalog.c`).
 
+### Finder information
+
+Both `HFSPlusCatalogFile` and `HFSPlusCatalogFolder` store 32 bytes of Finder
+metadata immediately after `HFSPlusBSDInfo` (record offset 48..80): 16 bytes
+of `userInfo` followed by 16 bytes of opaque extended `finderInfo`
+(`FndrOpaqueInfo`), defined in `core/hfs_format.h` (`apple-oss-distributions/hfs`):
+
+| Record | `userInfo` struct | Fields (big-endian) |
+|--------|-------------------|---------------------|
+| File | `FndrFileInfo` | `fdType` (`[u8; 4]`), `fdCreator` (`[u8; 4]`), `fdFlags` (`u16`), `fdLocation.{v, h}` (`i16`, `i16`), `opaque` (`i16`) |
+| Folder | `FndrDirInfo` | `frRect.{top, left, bottom, right}` (`i16` × 4), `frFlags` (`u16`), `frLocation.{v, h}` (`u16`, `u16`), `opaque` (`i16`) |
+
+Symbolic links on HFS+ are regular file records whose POSIX `fileMode` sets
+`S_IFLNK` (`0o120000`) and whose `userInfo` carries `kSymLinkFileType`
+(`'slnk'`) and `kSymLinkCreator` (`'rhap'`).
+
 ### Names containing `/`
 
 A catalog name may contain `/`; classic Mac OS used `:` as its separator. On

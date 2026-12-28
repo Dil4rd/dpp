@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Internal `hfsplus` pin follows its 0.8.0-dev bump (Finder info on catalog
+  records, optional extents B-tree, `decmpfs` feature, and
+  `read_resource_fork*`).
+
 ## [0.10.0] - 2026-12-27
 
 ### Added

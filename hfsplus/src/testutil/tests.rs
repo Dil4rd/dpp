@@ -1,7 +1,9 @@
 //! Unit tests for the parent module, split out of `testutil.rs` for size.
 
 use super::*;
-use crate::{EntryKind, HfsVolume, XattrEntry, XattrKind};
+use crate::{EntryKind, HfsVolume};
+#[cfg(feature = "decmpfs")]
+use crate::{XattrEntry, XattrKind};
 use std::io::Cursor;
 
 fn make_test_image() -> Vec<u8> {
@@ -223,6 +225,7 @@ fn test_synthetic_large_file() {
 // -----------------------------------------------------------------
 
 /// A `com.apple.decmpfs` attribute: magic, type, uncompressed size.
+#[cfg(feature = "decmpfs")]
 fn decmpfs_attr(compression_type: u32, size: u64, payload: &[u8]) -> Vec<u8> {
     let mut attr = 0x636d_7066u32.to_le_bytes().to_vec();
     attr.extend_from_slice(&compression_type.to_le_bytes());
@@ -233,6 +236,7 @@ fn decmpfs_attr(compression_type: u32, size: u64, payload: &[u8]) -> Vec<u8> {
 
 /// A type 4 resource fork: 256-byte header holding the offset to the
 /// resource data, its big-endian length, then the block table.
+#[cfg(feature = "decmpfs")]
 fn decmpfs_resource_fork(blocks: &[Vec<u8>]) -> Vec<u8> {
     let table_len = 4 + blocks.len() * 8;
     let mut table = (blocks.len() as u32).to_le_bytes().to_vec();
@@ -251,6 +255,7 @@ fn decmpfs_resource_fork(blocks: &[Vec<u8>]) -> Vec<u8> {
     fork
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_decmpfs_inline_is_decompressed() {
     let content = b"contents of a compressed file";
@@ -281,6 +286,7 @@ fn test_decmpfs_inline_is_decompressed() {
     assert_eq!(streamed, content);
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_decmpfs_resource_fork_is_decompressed() {
     // Two blocks, so the block table is actually walked.
@@ -312,6 +318,7 @@ fn test_decmpfs_resource_fork_is_decompressed() {
     assert_eq!(vol.read_file("/big.bin").unwrap(), content);
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_stat_reports_the_decompressed_size() {
     let content = b"nineteen characters";
@@ -346,6 +353,7 @@ fn test_stat_reports_the_decompressed_size() {
     assert!(stat.compression.is_none());
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_list_directory_and_walk_agree_with_stat() {
     // A compressed file's data fork is empty, so a listing that reports the
@@ -384,6 +392,7 @@ fn test_list_directory_and_walk_agree_with_stat() {
     }
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_compression_attributes_are_classified_apart() {
     let content = b"compressed body";
@@ -424,6 +433,7 @@ fn test_compression_attributes_are_classified_apart() {
     assert_eq!(kind("com.apple.quarantine"), XattrKind::User);
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_open_file_rejects_a_compressed_file() {
     let image = HfsPlusImageBuilder::new()
@@ -444,6 +454,7 @@ fn test_open_file_rejects_a_compressed_file() {
     assert!(vol.open_file("/c.txt").is_err());
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn test_read_and_list_extended_attributes() {
     let image = HfsPlusImageBuilder::new()
@@ -687,6 +698,7 @@ fn nested_folder_with_slash_round_trips() {
     assert_eq!(names, ["in"]);
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn leaf_scan_rejects_a_self_linked_attributes_leaf() {
     use crate::HfsPlusError;
@@ -807,7 +819,7 @@ fn resource_fork_reads_its_own_overflow_extents() {
     extents::read_fork_data(
         &mut reader,
         &header,
-        &extents_header,
+        Some(&extents_header),
         &fork,
         CNID_FIRST_USER,
         FORK_TYPE_RESOURCE,
@@ -915,6 +927,7 @@ fn limit_applies_to_attribute_forks() {
     );
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn limit_counts_the_resource_fork_not_just_the_declared_size() {
     use crate::HfsPlusError;
@@ -945,6 +958,7 @@ fn limit_counts_the_resource_fork_not_just_the_declared_size() {
     );
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn read_file_to_honours_the_limit_on_compressed_files() {
     use crate::HfsPlusError;
@@ -1290,6 +1304,7 @@ fn walk_rejects_excessive_cumulative_path_bytes() {
     assert_eq!(vol.walk_with_max_path_bytes(1024).unwrap().len(), 2);
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn oversize_decmpfs_fork_attribute_is_rejected_on_listing_and_stat() {
     use crate::{HfsPlusError, MAX_DECMPFS_XATTR_BYTES};
@@ -1325,6 +1340,7 @@ fn oversize_decmpfs_fork_attribute_is_rejected_on_listing_and_stat() {
     ));
 }
 
+#[cfg(feature = "decmpfs")]
 #[test]
 fn valid_decmpfs_fork_attribute_reads_only_header_during_listing() {
     let mut image = HfsPlusImageBuilder::new()
@@ -1516,5 +1532,193 @@ fn volume_name_without_a_root_thread_is_an_error() {
     assert!(matches!(
         vol.volume_name(),
         Err(crate::HfsPlusError::CorruptedData(_))
+    ));
+}
+
+#[test]
+fn test_file_finder_info_and_dates_round_trip() {
+    let user_info = catalog::FileInfo {
+        file_type: *b"APPL",
+        file_creator: *b"MPLY",
+        finder_flags: 0x0400,
+        location: (-12, 340),
+        reserved: -7,
+    };
+    let finder_info = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file_with_finder_info("App", b"bin", 0o755, user_info, finder_info)
+        .set_last_file_dates(1_234_567_890, 1_234_567_999);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+
+    let records = catalog::list_directory_records(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        CNID_ROOT_FOLDER,
+    )
+    .unwrap();
+    assert_eq!(records.len(), 1);
+    let catalog::CatalogRecord::File(file) = &records[0].record else {
+        panic!("expected file record");
+    };
+    assert_eq!(file.user_info, user_info);
+    assert_eq!(file.finder_info, finder_info);
+    assert_eq!(file.create_date, 1_234_567_890);
+    assert_eq!(file.content_mod_date, 1_234_567_999);
+}
+
+#[test]
+fn test_folder_finder_info_round_trip() {
+    let folder_info = catalog::FolderInfo {
+        window_bounds: (-10, -20, 400, 640),
+        finder_flags: 0x4000,
+        location: (50, 60000),
+        reserved: -3,
+    };
+    let finder_info = [0xAA; 16];
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_folder("Docs", 0o755)
+        .set_last_folder_finder_info(folder_info, finder_info)
+        .add_file("alpha.txt", b"a", 0o644);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+
+    let entries = vol.list_directory("/").unwrap();
+    let names: Vec<String> = entries.iter().map(|e| e.name_str().unwrap()).collect();
+    assert_eq!(names, vec!["Docs", "alpha.txt"]);
+
+    let records = catalog::list_directory_records(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        CNID_ROOT_FOLDER,
+    )
+    .unwrap();
+    let catalog::CatalogRecord::Folder(folder) = &records[0].record else {
+        panic!("expected folder record");
+    };
+    assert_eq!(folder.user_info, folder_info);
+    assert_eq!(folder.finder_info, finder_info);
+    assert_eq!(vol.volume_header().folder_count, 2);
+}
+
+#[test]
+fn test_volume_without_extents_file() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .without_extents_file()
+        .add_file("inline.txt", b"hello", 0o644)
+        .add_file_with_declared_size("short.bin", b"part", 0o644, 16 * 1024);
+    let image = builder.build();
+    let mut vol = HfsVolume::open(Cursor::new(image.clone())).unwrap();
+
+    assert_eq!(vol.volume_header().extents_file.total_blocks, 0);
+    assert_eq!(vol.volume_header().extents_file.logical_size, 0);
+    assert_eq!(vol.read_file("/inline.txt").unwrap(), b"hello");
+
+    let mut out = Vec::new();
+    let written = vol.read_file_to("/short.bin", &mut out).unwrap();
+    assert_eq!(written, 4096);
+    assert_eq!(&out[..4], b"part");
+
+    // Direct extents::read_fork_data with None reads inline extents only.
+    let mut reader = Cursor::new(image);
+    let header = crate::volume::VolumeHeader::parse(&mut reader).unwrap();
+    let catalog_hdr =
+        crate::btree::read_btree_header(&mut reader, &header.catalog_file, header.block_size)
+            .unwrap();
+    let Some(catalog::CatalogRecord::File(file)) = catalog::lookup_catalog(
+        &mut reader,
+        &header,
+        &catalog_hdr,
+        CNID_ROOT_FOLDER,
+        "short.bin",
+    )
+    .unwrap() else {
+        panic!("expected short.bin");
+    };
+    let mut buf = Vec::new();
+    let n = crate::extents::read_fork_data(
+        &mut reader,
+        &header,
+        None,
+        &file.data_fork,
+        file.file_id,
+        crate::extents::FORK_TYPE_DATA,
+        &mut buf,
+    )
+    .unwrap();
+    assert_eq!(n, 4096);
+    assert_eq!(buf.len(), 4096);
+}
+
+#[test]
+fn test_read_resource_fork_and_by_id() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file_with_resource_fork("app", b"data", b"rsrc-bytes", 0o644)
+        .add_file("plain", b"only-data", 0o644)
+        .add_folder("dir", 0o755);
+    let mut vol = HfsVolume::open(Cursor::new(builder.build())).unwrap();
+
+    let entries = vol.list_directory("/").unwrap();
+    let cnid = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.name_str().unwrap() == name)
+            .unwrap()
+            .cnid
+    };
+
+    assert_eq!(vol.read_resource_fork("/app").unwrap(), b"rsrc-bytes");
+    assert_eq!(
+        vol.read_resource_fork_by_id(cnid("app")).unwrap(),
+        b"rsrc-bytes"
+    );
+    assert!(vol.read_resource_fork("/plain").unwrap().is_empty());
+    assert!(
+        vol.read_resource_fork_by_id(cnid("plain"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        vol.read_resource_fork_by_id(cnid("dir")),
+        Err(crate::HfsPlusError::NotADirectory(_))
+    ));
+
+    vol.set_max_in_memory(Some(4));
+    assert!(matches!(
+        vol.read_resource_fork("/app"),
+        Err(crate::HfsPlusError::OutputTooLarge { size: 10, limit: 4 })
+    ));
+}
+
+#[test]
+fn test_damaged_extents_tree_is_loaded_lazily() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file("inline.txt", b"hello", 0o644)
+        .add_file_with_declared_size("overflow.bin", b"part", 0o644, 16 * 1024);
+    let mut image = builder.build();
+    // Corrupt block 1 (the Extents Overflow B-tree header node).
+    block_mut(&mut image, 1).fill(0);
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+    let entries = vol.list_directory("/").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(vol.read_file("/inline.txt").unwrap(), b"hello");
+
+    let mut out = Vec::new();
+    assert_eq!(vol.read_file_to("/inline.txt", &mut out).unwrap(), 5);
+    assert_eq!(out, b"hello");
+
+    assert!(matches!(
+        vol.read_file("/overflow.bin"),
+        Err(crate::HfsPlusError::InvalidBTree(_))
+    ));
+    assert!(matches!(
+        vol.read_file_to("/overflow.bin", &mut Vec::new()),
+        Err(crate::HfsPlusError::InvalidBTree(_))
     ));
 }

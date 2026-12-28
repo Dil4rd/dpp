@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `catalog::FileInfo` (`FndrFileInfo`), `catalog::FolderInfo` (`FndrDirInfo`),
+  `catalog::SYMLINK_FILE_TYPE`, and `catalog::SYMLINK_CREATOR`; parsed into
+  `CatalogFile` and `CatalogFolder` as `user_info` and `finder_info: [u8; 16]`.
+- `HfsVolume::read_resource_fork` and `HfsVolume::read_resource_fork_by_id`
+  read a file's raw resource fork with `max_in_memory` and short-read checks.
+- Default-on `decmpfs` Cargo feature gating `cmpfs` (`default-features = false`
+  drops `cmpfs` and its codec crates for raw-fork readers, gating
+  `Compression*`, `XattrKind`, `XattrEntry`, `MAX_DECMPFS_XATTR_BYTES`,
+  `FileStat::compression`, `HfsPlusError::Compression`, and
+  `HfsVolume::list_xattrs*`).
+- `testutil::HfsPlusImageBuilder`: `add_file_with_resource_fork`,
+  `add_file_with_finder_info`, `set_last_file_finder_info`,
+  `set_last_file_dates`, `add_folder`, `set_last_folder_finder_info`, and
+  `without_extents_file`.
+- "Migrating from 0.2" section in `README.md`.
+
+### Changed
+
+- **Breaking:** `CatalogFile` and `CatalogFolder` gain `user_info` and
+  `finder_info` fields.
+- **Breaking:** `extents::read_fork_data` now accepts
+  `Option<&BTreeHeaderRecord>` for `extents_btree`; `None` reads inline extents
+  only.
+- `HfsVolume::open` loads the extents overflow B-tree lazily on first overflow
+  lookup (tolerating an empty `extents_file` fork with zero blocks or logical
+  size, matching the attributes B-tree) instead of reading it eagerly in
+  `open`.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

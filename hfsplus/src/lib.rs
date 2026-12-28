@@ -15,12 +15,16 @@ pub use error::{HfsPlusError, Result};
 pub use volume::VolumeHeader;
 
 /// Failure while decoding a transparently compressed file.
+#[cfg(feature = "decmpfs")]
 pub use cmpfs::CmpfsError as CompressionError;
 /// `com.apple.decmpfs` header of a transparently compressed file.
+#[cfg(feature = "decmpfs")]
 pub use cmpfs::Header as CompressionHeader;
 /// Where a compressed file's payload lives.
+#[cfg(feature = "decmpfs")]
 pub use cmpfs::Storage as CompressionStorage;
 /// Whether an extended attribute is user data or compression machinery.
+#[cfg(feature = "decmpfs")]
 pub use cmpfs::XattrKind;
 
 use std::collections::HashSet;
@@ -41,10 +45,12 @@ pub const MAX_WALK_PATH_BYTES: usize = 128 << 20; // 128 MiB
 /// (`MAX_DECMPFS_XATTR_SIZE`); 64 KiB leaves wide headroom while stopping a
 /// crafted fork-type `com.apple.decmpfs` attribute from buffering gigabytes
 /// during listings or decompression.
+#[cfg(feature = "decmpfs")]
 pub const MAX_DECMPFS_XATTR_BYTES: u64 = 64 << 10;
 
 /// Fixed `com.apple.decmpfs` header length (`magic`, `compression_type`,
 /// `uncompressed_size`).
+#[cfg(feature = "decmpfs")]
 const DECMPFS_HEADER_BYTES: u64 = 16;
 
 /// Entry kind in the filesystem
@@ -110,13 +116,15 @@ pub struct FileStat {
     /// the decompressed size; the data fork is empty.
     ///
     /// Also the signal that the file's compression is already resolved: the
-    /// attributes listed as [`XattrKind::Compression`] must not be replicated
+    /// attributes listed as `XattrKind::Compression` must not be replicated
     /// onto an extracted copy.
+    #[cfg(feature = "decmpfs")]
     pub compression: Option<CompressionHeader>,
 }
 
 /// An extended attribute name, classified so a caller replicating metadata can
 /// skip compression machinery.
+#[cfg(feature = "decmpfs")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XattrEntry {
     /// Attribute name.
@@ -159,6 +167,7 @@ impl WalkEntry {
 /// the same condition `read_file` decompresses on. Deriving it from the listing
 /// keeps the two in step: if `read_file` treated the resource fork as a
 /// payload, this reports it as machinery.
+#[cfg(feature = "decmpfs")]
 fn classify(names: Vec<String>) -> Vec<XattrEntry> {
     let compressed = names.iter().any(|name| name == cmpfs::XATTR_NAME);
     names
@@ -170,12 +179,33 @@ fn classify(names: Vec<String>) -> Vec<XattrEntry> {
         .collect()
 }
 
+fn load_extents_btree<'a, R: Read + Seek>(
+    reader: &mut R,
+    extents_file: &volume::ForkData,
+    block_size: u32,
+    slot: &'a mut Option<Option<btree::BTreeHeaderRecord>>,
+) -> Result<Option<&'a btree::BTreeHeaderRecord>> {
+    if slot.is_none() {
+        let header = if extents_file.total_blocks == 0 || extents_file.logical_size == 0 {
+            None
+        } else {
+            Some(btree::read_btree_header(reader, extents_file, block_size)?)
+        };
+        *slot = Some(header);
+    }
+    Ok(slot.as_ref().and_then(|opt| opt.as_ref()))
+}
+
 /// High-level HFS+/HFSX volume reader
 pub struct HfsVolume<R: Read + Seek> {
     reader: R,
     pub(crate) header: VolumeHeader,
     pub(crate) catalog_btree_header: btree::BTreeHeaderRecord,
-    pub(crate) extents_btree_header: btree::BTreeHeaderRecord,
+    /// Extents Overflow B-tree header, read on first overflow lookup.
+    /// `Some(None)` records a volume with no extents file. Loading it lazily
+    /// matches `attributes_btree_header` and keeps a missing or damaged extents
+    /// tree from failing `open` or inline-extent reads.
+    extents_btree_header: Option<Option<btree::BTreeHeaderRecord>>,
     /// Attributes B-tree header, read on first use. `Some(None)` records a
     /// volume with no attributes file. Loading it lazily keeps a damaged
     /// attributes tree from failing `open` for callers that never ask for an
@@ -200,15 +230,11 @@ impl<R: Read + Seek> HfsVolume<R> {
         let catalog_btree_header =
             btree::read_btree_header(&mut reader, &header.catalog_file, header.block_size)?;
 
-        // Read extents overflow B-tree header
-        let extents_btree_header =
-            btree::read_btree_header(&mut reader, &header.extents_file, header.block_size)?;
-
         Ok(HfsVolume {
             reader,
             header,
             catalog_btree_header,
-            extents_btree_header,
+            extents_btree_header: None,
             attributes_btree_header: None,
             max_in_memory: Some(DEFAULT_MAX_IN_MEMORY),
         })
@@ -283,6 +309,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Make listed sizes agree with `stat`: a compressed file's data fork is
     /// empty, so its listed size is the decmpfs header's uncompressed size,
     /// exactly as `stat` reports it.
+    #[cfg(feature = "decmpfs")]
     fn resolve_entry_sizes(&mut self, entries: &mut [DirEntry]) -> Result<()> {
         for entry in entries.iter_mut() {
             if entry.kind == EntryKind::File
@@ -359,6 +386,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// HFS+ keeps the resource fork in the catalog record rather than as an
     /// attribute, so unlike APFS this never reports
     /// `com.apple.ResourceFork`; see [`FileStat::resource_fork_size`].
+    #[cfg(feature = "decmpfs")]
     pub fn list_xattrs(&mut self, path: &str) -> Result<Vec<XattrEntry>> {
         let file_id = self.resolve_path_to_cnid(path)?;
         self.list_xattrs_by_id(file_id)
@@ -366,6 +394,7 @@ impl<R: Read + Seek> HfsVolume<R> {
 
     /// [`Self::list_xattrs`] for the entry with catalog node ID `cnid`, as
     /// [`DirEntry::cnid`] reports it.
+    #[cfg(feature = "decmpfs")]
     pub fn list_xattrs_by_id(&mut self, cnid: u32) -> Result<Vec<XattrEntry>> {
         let Some(attributes) = self.attributes_btree()? else {
             return Ok(Vec::new());
@@ -378,6 +407,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// [`MAX_DECMPFS_XATTR_BYTES`]. When `header_only` is set, a fork-type
     /// attribute is capped to its 16-byte header so listings and `stat` avoid
     /// reading the full payload.
+    #[cfg(feature = "decmpfs")]
     fn read_decmpfs_xattr(&mut self, file_id: u32, header_only: bool) -> Result<Option<Vec<u8>>> {
         let Some(attributes) = self.attributes_btree()? else {
             return Ok(None);
@@ -429,6 +459,7 @@ impl<R: Read + Seek> HfsVolume<R> {
 
     /// The `com.apple.decmpfs` header of a transparently compressed file, or
     /// `None` when the file stores its bytes in the data fork as usual.
+    #[cfg(feature = "decmpfs")]
     fn compression(&mut self, file_id: u32) -> Result<Option<CompressionHeader>> {
         let Some(attr) = self.read_decmpfs_xattr(file_id, true)? else {
             return Ok(None);
@@ -445,6 +476,7 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// The resource fork here is the file's real fork from the catalog record,
     /// not an extended attribute — HFS+ has one, so it does not need the
     /// `com.apple.ResourceFork` attribute APFS uses.
+    #[cfg(feature = "decmpfs")]
     fn read_compressed(
         &mut self,
         file_record: &catalog::CatalogFile,
@@ -499,16 +531,26 @@ impl<R: Read + Seek> HfsVolume<R> {
         fork_type: u8,
     ) -> Result<(Vec<u8>, u64)> {
         let mut data = Vec::new();
-        let extents_btree = &self.extents_btree_header;
+        let block_size = self.header.block_size;
+        let extents_file = &self.header.extents_file;
+        let extents_btree_slot = &mut self.extents_btree_header;
         let read = extents::read_fork_with(
             &mut self.reader,
-            self.header.block_size,
+            block_size,
             fork,
             file_id,
             self.max_in_memory,
             &mut data,
-            |reader, start| {
-                extents::lookup_overflow_extents(reader, extents_btree, file_id, fork_type, start)
+            |reader, start| match load_extents_btree(
+                reader,
+                extents_file,
+                block_size,
+                extents_btree_slot,
+            )? {
+                Some(btree) => {
+                    extents::lookup_overflow_extents(reader, btree, file_id, fork_type, start)
+                }
+                None => Ok(Vec::new()),
             },
         )?;
         Ok((data, read))
@@ -549,17 +591,86 @@ impl<R: Read + Seek> HfsVolume<R> {
         self.read_record(&file_record, &format!("CNID {cnid}"))
     }
 
+    /// Read a file's raw resource fork into memory.
+    ///
+    /// Returns an empty `Vec` when the file has no resource fork. Fails with
+    /// [`HfsPlusError::OutputTooLarge`] if the fork exceeds
+    /// [`Self::max_in_memory`], and with [`HfsPlusError::CorruptedData`] if
+    /// the extents end before the declared `logical_size`.
+    pub fn read_resource_fork(&mut self, path: &str) -> Result<Vec<u8>> {
+        let file_record = self.resolve_path_to_file(path)?;
+        self.read_resource_fork_record(&file_record, path)
+    }
+
+    /// [`Self::read_resource_fork`] for the file with catalog node ID `cnid`,
+    /// as [`DirEntry::cnid`] reports it.
+    pub fn read_resource_fork_by_id(&mut self, cnid: u32) -> Result<Vec<u8>> {
+        let record = catalog::lookup_by_id(
+            &mut self.reader,
+            &self.header,
+            &self.catalog_btree_header,
+            cnid,
+        )?;
+        let catalog::CatalogRecord::File(file_record) = record else {
+            return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
+        };
+        self.read_resource_fork_record(&file_record, &format!("CNID {cnid}"))
+    }
+
+    fn read_resource_fork_record(
+        &mut self,
+        file_record: &catalog::CatalogFile,
+        label: &str,
+    ) -> Result<Vec<u8>> {
+        let declared_size = file_record.resource_fork.logical_size;
+        if let Some(limit) = self.max_in_memory
+            && declared_size > limit
+        {
+            return Err(HfsPlusError::OutputTooLarge {
+                size: declared_size,
+                limit,
+            });
+        }
+        if declared_size == 0 {
+            return Ok(Vec::new());
+        }
+        let (buf, bytes_read) = self.read_fork_in_memory(
+            &file_record.resource_fork,
+            file_record.file_id,
+            extents::FORK_TYPE_RESOURCE,
+        )?;
+        if bytes_read != declared_size {
+            return Err(HfsPlusError::CorruptedData(format!(
+                "resource fork of file {label:?} declares {declared_size} bytes but only \
+                 {bytes_read} could be read; its extent chain ends early"
+            )));
+        }
+        Ok(buf)
+    }
+
     fn read_record(&mut self, file_record: &catalog::CatalogFile, label: &str) -> Result<Vec<u8>> {
-        let compression = self.compression(file_record.file_id)?;
-        if let Some(limit) = self.max_in_memory {
-            let size =
-                compression.map_or(file_record.data_fork.logical_size, |h| h.uncompressed_size);
-            if size > limit {
-                return Err(HfsPlusError::OutputTooLarge { size, limit });
+        #[cfg(feature = "decmpfs")]
+        {
+            let compression = self.compression(file_record.file_id)?;
+            if let Some(limit) = self.max_in_memory {
+                let size =
+                    compression.map_or(file_record.data_fork.logical_size, |h| h.uncompressed_size);
+                if size > limit {
+                    return Err(HfsPlusError::OutputTooLarge { size, limit });
+                }
+            }
+            if let Some(header) = compression {
+                return self.read_compressed(file_record, &header);
             }
         }
-        if let Some(header) = compression {
-            return self.read_compressed(file_record, &header);
+        #[cfg(not(feature = "decmpfs"))]
+        if let Some(limit) = self.max_in_memory
+            && file_record.data_fork.logical_size > limit
+        {
+            return Err(HfsPlusError::OutputTooLarge {
+                size: file_record.data_fork.logical_size,
+                limit,
+            });
         }
 
         let declared_size = file_record.data_fork.logical_size;
@@ -583,11 +694,13 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Open a file for streaming Read+Seek access without loading it into memory.
     /// Returns a ForkReader that translates logical file offsets to physical disk offsets.
     ///
-    /// Fails on a transparently compressed file: its data fork is empty, so a
-    /// reader over the extents would report a successful read of nothing. Use
-    /// [`Self::read_file`] for those.
+    /// When the `decmpfs` feature is enabled, fails on a transparently
+    /// compressed file: its data fork is empty, so a reader over the extents
+    /// would report a successful read of nothing. Use [`Self::read_file`] for
+    /// those.
     pub fn open_file(&mut self, path: &str) -> Result<extents::ForkReader<'_, R>> {
         let file_record = self.resolve_path_to_file(path)?;
+        #[cfg(feature = "decmpfs")]
         if let Some(header) = self.compression(file_record.file_id)? {
             return Err(HfsPlusError::CorruptedData(format!(
                 "{path} is decmpfs-compressed (type {}); read_file decompresses it, \
@@ -633,20 +746,38 @@ impl<R: Read + Seek> HfsVolume<R> {
         file_record: &catalog::CatalogFile,
         mut writer: W,
     ) -> Result<u64> {
+        #[cfg(feature = "decmpfs")]
         if let Some(header) = self.compression(file_record.file_id)? {
             let data = self.read_compressed(file_record, &header)?;
             writer.write_all(&data)?;
             return Ok(data.len() as u64);
         }
 
-        extents::read_fork_data(
+        let block_size = self.header.block_size;
+        let extents_file = &self.header.extents_file;
+        let extents_btree_slot = &mut self.extents_btree_header;
+        extents::read_fork_with(
             &mut self.reader,
-            &self.header,
-            &self.extents_btree_header,
+            block_size,
             &file_record.data_fork,
             file_record.file_id,
-            extents::FORK_TYPE_DATA,
+            None,
             &mut writer,
+            |reader, start| match load_extents_btree(
+                reader,
+                extents_file,
+                block_size,
+                extents_btree_slot,
+            )? {
+                Some(btree) => extents::lookup_overflow_extents(
+                    reader,
+                    btree,
+                    file_record.file_id,
+                    extents::FORK_TYPE_DATA,
+                    start,
+                ),
+                None => Ok(Vec::new()),
+            },
         )
     }
 
@@ -673,7 +804,12 @@ impl<R: Read + Seek> HfsVolume<R> {
             catalog::CatalogRecord::File(f) => {
                 // A compressed file's data fork is empty; the real length is
                 // in the decmpfs header.
+                #[cfg(feature = "decmpfs")]
                 let compression = self.compression(f.file_id)?;
+                #[cfg(feature = "decmpfs")]
+                let size = compression.map_or(f.data_fork.logical_size, |h| h.uncompressed_size);
+                #[cfg(not(feature = "decmpfs"))]
+                let size = f.data_fork.logical_size;
                 Ok(FileStat {
                     cnid: f.file_id,
                     // Same mode test as list_directory: a symlink is a file
@@ -683,7 +819,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                     } else {
                         EntryKind::File
                     },
-                    size: compression.map_or(f.data_fork.logical_size, |h| h.uncompressed_size),
+                    size,
                     create_date: f.create_date,
                     modify_date: f.content_mod_date,
                     permissions: HfsPermissions {
@@ -698,6 +834,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                         .filter(|e| e.block_count > 0)
                         .count() as u32,
                     resource_fork_size: f.resource_fork.logical_size,
+                    #[cfg(feature = "decmpfs")]
                     compression,
                 })
             }
@@ -714,6 +851,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                 },
                 data_fork_extents: 0,
                 resource_fork_size: 0,
+                #[cfg(feature = "decmpfs")]
                 compression: None,
             }),
             _ => Err(HfsPlusError::CorruptedData(
@@ -844,14 +982,20 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// A folder's entries by CNID, with sizes resolved as `list_directory`
     /// reports them.
     fn list_folder(&mut self, cnid: u32) -> Result<Vec<DirEntry>> {
-        let mut entries = catalog::list_directory(
+        let entries = catalog::list_directory(
             &mut self.reader,
             &self.header,
             &self.catalog_btree_header,
             cnid,
         )?;
         self.check_unique_paths(cnid, &entries)?;
-        self.resolve_entry_sizes(&mut entries)?;
+        #[cfg(feature = "decmpfs")]
+        {
+            let mut entries = entries;
+            self.resolve_entry_sizes(&mut entries)?;
+            Ok(entries)
+        }
+        #[cfg(not(feature = "decmpfs"))]
         Ok(entries)
     }
 

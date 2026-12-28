@@ -23,6 +23,41 @@ pub const RECORD_TYPE_FILE: u16 = 0x0002;
 pub const RECORD_TYPE_FOLDER_THREAD: u16 = 0x0003;
 pub const RECORD_TYPE_FILE_THREAD: u16 = 0x0004;
 
+/// `kSymLinkFileType` (`'slnk'`, `core/hfs_format.h`).
+pub const SYMLINK_FILE_TYPE: [u8; 4] = *b"slnk";
+/// `kSymLinkCreator` (`'rhap'`, `core/hfs_format.h`).
+pub const SYMLINK_CREATOR: [u8; 4] = *b"rhap";
+
+/// Finder file information (`FndrFileInfo`, 16 bytes big-endian in
+/// `core/hfs_format.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileInfo {
+    /// Four-character file type code (`fdType`).
+    pub file_type: [u8; 4],
+    /// Four-character creator code (`fdCreator`).
+    pub file_creator: [u8; 4],
+    /// Finder flags (`fdFlags`).
+    pub finder_flags: u16,
+    /// Icon location `(v, h)` in the parent folder window (`fdLocation`).
+    pub location: (i16, i16),
+    /// Reserved opaque word (`opaque`).
+    pub reserved: i16,
+}
+
+/// Finder folder information (`FndrDirInfo`, 16 bytes big-endian in
+/// `core/hfs_format.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderInfo {
+    /// Folder window rectangle `(top, left, bottom, right)` (`frRect`).
+    pub window_bounds: (i16, i16, i16, i16),
+    /// Finder flags (`frFlags`).
+    pub finder_flags: u16,
+    /// Icon location `(v, h)` in the parent folder window (`frLocation`).
+    pub location: (u16, u16),
+    /// Reserved opaque word (`opaque`).
+    pub reserved: i16,
+}
+
 /// BSD permissions
 #[derive(Debug, Clone)]
 pub struct HfsPlusBsdInfo {
@@ -44,6 +79,10 @@ pub struct CatalogFile {
     pub access_date: u32,
     pub backup_date: u32,
     pub permissions: HfsPlusBsdInfo,
+    /// Finder metadata (`userInfo` / `FndrFileInfo`).
+    pub user_info: FileInfo,
+    /// Extended Finder metadata (`finderInfo` / `FndrOpaqueInfo`).
+    pub finder_info: [u8; 16],
     pub data_fork: ForkData,
     pub resource_fork: ForkData,
     pub text_encoding: u32,
@@ -59,6 +98,10 @@ pub struct CatalogFolder {
     pub access_date: u32,
     pub backup_date: u32,
     pub permissions: HfsPlusBsdInfo,
+    /// Finder metadata (`userInfo` / `FndrDirInfo`).
+    pub user_info: FolderInfo,
+    /// Extended Finder metadata (`finderInfo` / `FndrOpaqueInfo`).
+    pub finder_info: [u8; 16],
     pub valence: u32,
     pub text_encoding: u32,
 }
@@ -154,6 +197,41 @@ fn parse_catalog_key(data: &[u8]) -> Result<(CatalogKey, usize)> {
     ))
 }
 
+fn parse_file_info(cursor: &mut Cursor<&[u8]>) -> Result<FileInfo> {
+    let mut file_type = [0u8; 4];
+    cursor.read_exact(&mut file_type)?;
+    let mut file_creator = [0u8; 4];
+    cursor.read_exact(&mut file_creator)?;
+    let finder_flags = cursor.read_u16::<BigEndian>()?;
+    let v = cursor.read_i16::<BigEndian>()?;
+    let h = cursor.read_i16::<BigEndian>()?;
+    let reserved = cursor.read_i16::<BigEndian>()?;
+    Ok(FileInfo {
+        file_type,
+        file_creator,
+        finder_flags,
+        location: (v, h),
+        reserved,
+    })
+}
+
+fn parse_folder_info(cursor: &mut Cursor<&[u8]>) -> Result<FolderInfo> {
+    let top = cursor.read_i16::<BigEndian>()?;
+    let left = cursor.read_i16::<BigEndian>()?;
+    let bottom = cursor.read_i16::<BigEndian>()?;
+    let right = cursor.read_i16::<BigEndian>()?;
+    let finder_flags = cursor.read_u16::<BigEndian>()?;
+    let v = cursor.read_u16::<BigEndian>()?;
+    let h = cursor.read_u16::<BigEndian>()?;
+    let reserved = cursor.read_i16::<BigEndian>()?;
+    Ok(FolderInfo {
+        window_bounds: (top, left, bottom, right),
+        finder_flags,
+        location: (v, h),
+        reserved,
+    })
+}
+
 fn parse_bsd_info(cursor: &mut Cursor<&[u8]>) -> Result<HfsPlusBsdInfo> {
     Ok(HfsPlusBsdInfo {
         owner_id: cursor.read_u32::<BigEndian>()?,
@@ -222,9 +300,9 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             let access_date = cursor.read_u32::<BigEndian>()?;
             let backup_date = cursor.read_u32::<BigEndian>()?;
             let permissions = parse_bsd_info(&mut cursor)?;
-            // Skip user info (16 bytes) and finder info (16 bytes)
-            let mut _skip = [0u8; 32];
-            cursor.read_exact(&mut _skip)?;
+            let user_info = parse_folder_info(&mut cursor)?;
+            let mut finder_info = [0u8; 16];
+            cursor.read_exact(&mut finder_info)?;
             let text_encoding = cursor.read_u32::<BigEndian>()?;
 
             Ok(CatalogRecord::Folder(CatalogFolder {
@@ -235,6 +313,8 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
                 access_date,
                 backup_date,
                 permissions,
+                user_info,
+                finder_info,
                 valence,
                 text_encoding,
             }))
@@ -249,9 +329,9 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             let access_date = cursor.read_u32::<BigEndian>()?;
             let backup_date = cursor.read_u32::<BigEndian>()?;
             let permissions = parse_bsd_info(&mut cursor)?;
-            // Skip user info (16 bytes) and finder info (16 bytes)
-            let mut _skip = [0u8; 32];
-            cursor.read_exact(&mut _skip)?;
+            let user_info = parse_file_info(&mut cursor)?;
+            let mut finder_info = [0u8; 16];
+            cursor.read_exact(&mut finder_info)?;
             let text_encoding = cursor.read_u32::<BigEndian>()?;
             let _reserved2 = cursor.read_u32::<BigEndian>()?;
             let data_fork = parse_fork_data(&mut cursor)?;
@@ -265,6 +345,8 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
                 access_date,
                 backup_date,
                 permissions,
+                user_info,
+                finder_info,
                 data_fork,
                 resource_fork,
                 text_encoding,

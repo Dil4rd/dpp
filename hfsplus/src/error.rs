@@ -26,6 +26,7 @@ pub enum HfsPlusError {
     #[error("unsupported version: {0}")]
     UnsupportedVersion(u16),
 
+    #[cfg(feature = "decmpfs")]
     #[error("decmpfs: {0}")]
     Compression(#[from] cmpfs::CmpfsError),
 }

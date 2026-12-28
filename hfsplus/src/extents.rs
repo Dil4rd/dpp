@@ -155,10 +155,14 @@ pub const FORK_TYPE_RESOURCE: u8 = 0xFF;
 /// `fork_type` is [`FORK_TYPE_DATA`] or [`FORK_TYPE_RESOURCE`]: the Extents
 /// Overflow B-tree keys each fork's records separately, so reading one fork
 /// with the other's type would splice in the wrong blocks.
+///
+/// Passing `None` for `extents_btree` reads only the fork's eight inline
+/// extents and stops early if the fork needed overflow extents, leaving
+/// short-read handling to the caller.
 pub fn read_fork_data<R: Read + Seek, W: Write>(
     reader: &mut R,
     vol: &VolumeHeader,
-    extents_btree: &BTreeHeaderRecord,
+    extents_btree: Option<&BTreeHeaderRecord>,
     fork: &ForkData,
     file_id: u32,
     fork_type: u8,
@@ -171,7 +175,10 @@ pub fn read_fork_data<R: Read + Seek, W: Write>(
         file_id,
         None,
         writer,
-        |reader, start| lookup_overflow_extents(reader, extents_btree, file_id, fork_type, start),
+        |reader, start| match extents_btree {
+            Some(btree) => lookup_overflow_extents(reader, btree, file_id, fork_type, start),
+            None => Ok(Vec::new()),
+        },
     )
 }
 

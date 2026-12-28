@@ -3,7 +3,7 @@
 //! Generates minimal valid HFSX filesystem images in memory, allowing tests
 //! to exercise the full parser without external fixture files.
 
-use crate::catalog::{CNID_ROOT_FOLDER, CNID_ROOT_PARENT};
+use crate::catalog::{self, CNID_ROOT_FOLDER, CNID_ROOT_PARENT};
 
 /// Default allocation block size.
 const BLOCK_SIZE: usize = 4096;
@@ -69,6 +69,23 @@ struct FileEntry {
     resource_fork: Vec<u8>,
     /// Extended attributes, written as inline Attributes B-tree records.
     xattrs: Vec<(String, Vec<u8>)>,
+    /// Finder `userInfo` (`FndrFileInfo`).
+    user_info: catalog::FileInfo,
+    /// Extended Finder `finderInfo` (`FndrOpaqueInfo`).
+    finder_info: [u8; 16],
+    /// HFS+ `createDate`.
+    create_date: u32,
+    /// HFS+ `contentModDate`.
+    content_mod_date: u32,
+}
+
+struct FolderEntry {
+    /// UTF-16 code units, as stored: need not be valid UTF-16.
+    name: Vec<u16>,
+    cnid: u32,
+    mode: u16,
+    user_info: catalog::FolderInfo,
+    finder_info: [u8; 16],
 }
 
 /// Builds a minimal valid HFSX filesystem image in memory.
@@ -84,8 +101,10 @@ struct FileEntry {
 pub struct HfsPlusImageBuilder {
     volume_name: Vec<u16>,
     files: Vec<FileEntry>,
+    folders: Vec<FolderEntry>,
     next_cnid: u32,
     block_size: usize,
+    omit_extents_file: bool,
 }
 
 impl Default for HfsPlusImageBuilder {
@@ -100,9 +119,18 @@ impl HfsPlusImageBuilder {
         Self {
             volume_name: "TestVolume".encode_utf16().collect(),
             files: Vec::new(),
+            folders: Vec::new(),
             next_cnid: CNID_FIRST_USER,
             block_size: BLOCK_SIZE,
+            omit_extents_file: false,
         }
+    }
+
+    /// Leave the volume header's `extents_file` fork empty (zero blocks and
+    /// logical size), modelling a volume without an Extents Overflow B-tree.
+    pub fn without_extents_file(&mut self) -> &mut Self {
+        self.omit_extents_file = true;
+        self
     }
 
     /// Use `block_size`-byte allocation blocks instead of 4096. B-tree nodes
@@ -150,7 +178,89 @@ impl HfsPlusImageBuilder {
             declared_size: None,
             resource_fork: Vec::new(),
             xattrs: Vec::new(),
+            user_info: catalog::FileInfo::default(),
+            finder_info: [0u8; 16],
+            create_date: 0,
+            content_mod_date: 0,
         });
+        self
+    }
+
+    /// Add a file with a resource fork and no extended attributes.
+    pub fn add_file_with_resource_fork(
+        &mut self,
+        name: &str,
+        content: &[u8],
+        resource_fork: &[u8],
+        mode: u16,
+    ) -> &mut Self {
+        self.add_file(name, content, mode);
+        self.files
+            .last_mut()
+            .expect("add_file just pushed an entry")
+            .resource_fork = resource_fork.to_vec();
+        self
+    }
+
+    /// Add a file carrying Finder `user_info` and extended `finder_info`.
+    pub fn add_file_with_finder_info(
+        &mut self,
+        name: &str,
+        content: &[u8],
+        mode: u16,
+        user_info: catalog::FileInfo,
+        finder_info: [u8; 16],
+    ) -> &mut Self {
+        self.add_file(name, content, mode);
+        self.set_last_file_finder_info(user_info, finder_info)
+    }
+
+    /// Set Finder `user_info` and extended `finder_info` on the most recently
+    /// added file.
+    pub fn set_last_file_finder_info(
+        &mut self,
+        user_info: catalog::FileInfo,
+        finder_info: [u8; 16],
+    ) -> &mut Self {
+        let entry = self.files.last_mut().expect("no file added yet");
+        entry.user_info = user_info;
+        entry.finder_info = finder_info;
+        self
+    }
+
+    /// Set `create_date` and `content_mod_date` on the most recently added
+    /// file.
+    pub fn set_last_file_dates(&mut self, create_date: u32, content_mod_date: u32) -> &mut Self {
+        let entry = self.files.last_mut().expect("no file added yet");
+        entry.create_date = create_date;
+        entry.content_mod_date = content_mod_date;
+        self
+    }
+
+    /// Add an empty folder directly under the root directory.
+    pub fn add_folder(&mut self, name: &str, mode: u16) -> &mut Self {
+        let cnid = self.next_cnid;
+        self.next_cnid += 1;
+        self.folders.push(FolderEntry {
+            name: name.encode_utf16().collect(),
+            cnid,
+            mode,
+            user_info: catalog::FolderInfo::default(),
+            finder_info: [0u8; 16],
+        });
+        self
+    }
+
+    /// Set Finder `user_info` and extended `finder_info` on the most recently
+    /// added folder.
+    pub fn set_last_folder_finder_info(
+        &mut self,
+        user_info: catalog::FolderInfo,
+        finder_info: [u8; 16],
+    ) -> &mut Self {
+        let entry = self.folders.last_mut().expect("no folder added yet");
+        entry.user_info = user_info;
+        entry.finder_info = finder_info;
         self
     }
 
@@ -232,21 +342,25 @@ impl HfsPlusImageBuilder {
             &layout,
             total_blocks,
             self.files.len() as u32,
+            1 + self.folders.len() as u32,
             self.next_cnid,
+            self.omit_extents_file,
         );
 
         // Extents overflow B-tree header node (empty tree)
-        write_btree_header_node(
-            &mut image,
-            layout.node_offset(layout.extents.0, 0),
-            0,
-            0,
-            10,
-            0,
-        );
+        if !self.omit_extents_file {
+            write_btree_header_node(
+                &mut image,
+                layout.node_offset(layout.extents.0, 0),
+                0,
+                0,
+                10,
+                0,
+            );
+        }
 
         // Catalog B-tree header node, then its leaf node
-        let num_catalog_records = 2 + self.files.len() * 2;
+        let num_catalog_records = 2 + (self.files.len() + self.folders.len()) * 2;
         write_btree_header_node(
             &mut image,
             layout.node_offset(layout.catalog.0, 0),
@@ -316,10 +430,11 @@ impl HfsPlusImageBuilder {
         let mut records: Vec<Vec<u8>> = Vec::new();
 
         // 1. Root folder record: key=(1, volume_name)
+        let root_valence = (self.files.len() + self.folders.len()) as u32;
         records.push(build_catalog_entry_utf16(
             CNID_ROOT_PARENT,
             &self.volume_name,
-            &build_folder_record(CNID_ROOT_FOLDER, self.files.len() as u32, 0o040755),
+            &build_folder_record(CNID_ROOT_FOLDER, root_valence, 0o040755),
         ));
 
         // 2. Root folder thread: key=(2, "")
@@ -333,35 +448,85 @@ impl HfsPlusImageBuilder {
             ),
         ));
 
-        // 3. File records: key=(2, name) sorted by name
-        let mut sorted: Vec<(usize, &FileEntry)> = self.files.iter().enumerate().collect();
-        sorted.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        // 3. Direct children (files and folders): key=(2, name) sorted by raw UTF-16 name
+        enum Child<'a> {
+            File(usize, &'a FileEntry),
+            Folder(&'a FolderEntry),
+        }
+        impl Child<'_> {
+            fn name(&self) -> &[u16] {
+                match self {
+                    Self::File(_, f) => &f.name,
+                    Self::Folder(d) => &d.name,
+                }
+            }
+        }
+        let mut children: Vec<Child<'_>> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Child::File(i, f))
+            .chain(self.folders.iter().map(Child::Folder))
+            .collect();
+        children.sort_by(|a, b| a.name().cmp(b.name()));
 
-        for &(orig_idx, file) in &sorted {
-            let (start_block, block_count) = file_blocks[orig_idx];
-            let (rsrc_start, rsrc_count) = rsrc_blocks[orig_idx];
-            records.push(build_catalog_entry_utf16(
-                CNID_ROOT_FOLDER,
-                &file.name,
-                &build_file_record(
-                    file.cnid,
-                    file.declared_size.unwrap_or(file.content.len() as u64),
-                    start_block,
-                    block_count,
-                    0o100000 | file.mode,
-                    file.resource_fork.len() as u64,
-                    rsrc_start,
-                    rsrc_count,
-                ),
-            ));
+        for child in children {
+            match child {
+                Child::File(orig_idx, file) => {
+                    let (start_block, block_count) = file_blocks[orig_idx];
+                    let (rsrc_start, rsrc_count) = rsrc_blocks[orig_idx];
+                    records.push(build_catalog_entry_utf16(
+                        CNID_ROOT_FOLDER,
+                        &file.name,
+                        &build_file_record_with_meta(
+                            file.cnid,
+                            file.declared_size.unwrap_or(file.content.len() as u64),
+                            start_block,
+                            block_count,
+                            0o100000 | file.mode,
+                            file.resource_fork.len() as u64,
+                            rsrc_start,
+                            rsrc_count,
+                            &file.user_info,
+                            &file.finder_info,
+                            file.create_date,
+                            file.content_mod_date,
+                        ),
+                    ));
+                }
+                Child::Folder(folder) => {
+                    records.push(build_catalog_entry_utf16(
+                        CNID_ROOT_FOLDER,
+                        &folder.name,
+                        &build_folder_record_with_meta(
+                            folder.cnid,
+                            0,
+                            0o040000 | folder.mode,
+                            &folder.user_info,
+                            &folder.finder_info,
+                        ),
+                    ));
+                }
+            }
         }
 
-        // 4. File thread records: key=(cnid, "") in CNID order
-        for file in &self.files {
+        // 4. Thread records: key=(cnid, "") sorted by CNID
+        let mut threads: Vec<(u32, u16, &[u16])> = self
+            .files
+            .iter()
+            .map(|f| (f.cnid, RECORD_TYPE_FILE_THREAD, f.name.as_slice()))
+            .chain(
+                self.folders
+                    .iter()
+                    .map(|d| (d.cnid, RECORD_TYPE_FOLDER_THREAD, d.name.as_slice())),
+            )
+            .collect();
+        threads.sort_by_key(|(cnid, _, _)| *cnid);
+        for (cnid, record_type, name) in threads {
             records.push(build_catalog_entry_utf16(
-                file.cnid,
+                cnid,
                 &[],
-                &build_thread_record_utf16(RECORD_TYPE_FILE_THREAD, CNID_ROOT_FOLDER, &file.name),
+                &build_thread_record_utf16(record_type, CNID_ROOT_FOLDER, name),
             ));
         }
 
@@ -379,7 +544,9 @@ fn write_volume_header(
     layout: &Layout,
     total_blocks: u32,
     file_count: u32,
+    folder_count: u32,
     next_cnid: u32,
+    omit_extents_file: bool,
 ) {
     let system_fork = |buf: &mut Vec<u8>, (start, blocks): (u32, u32)| {
         let bytes = blocks as u64 * layout.block_size as u64;
@@ -396,7 +563,7 @@ fn write_volume_header(
     push_u32(&mut buf, 0); // backup_date
     push_u32(&mut buf, 0); // checked_date
     push_u32(&mut buf, file_count);
-    push_u32(&mut buf, 1); // folder_count (root only)
+    push_u32(&mut buf, folder_count);
     push_u32(&mut buf, layout.block_size as u32);
     push_u32(&mut buf, total_blocks);
     push_u32(&mut buf, 0); // free_blocks
@@ -411,7 +578,11 @@ fn write_volume_header(
     }
     // allocation_file (empty)
     push_fork_data(&mut buf, 0, 0, 0, 0);
-    system_fork(&mut buf, layout.extents);
+    if omit_extents_file {
+        push_fork_data(&mut buf, 0, 0, 0, 0);
+    } else {
+        system_fork(&mut buf, layout.extents);
+    }
     system_fork(&mut buf, layout.catalog);
     system_fork(&mut buf, layout.attributes);
     // startup_file (empty)
@@ -537,6 +708,22 @@ fn build_catalog_entry_utf16(parent_id: u32, name: &[u16], record_data: &[u8]) -
 }
 
 fn build_folder_record(folder_id: u32, valence: u32, mode: u16) -> Vec<u8> {
+    build_folder_record_with_meta(
+        folder_id,
+        valence,
+        mode,
+        &catalog::FolderInfo::default(),
+        &[0u8; 16],
+    )
+}
+
+fn build_folder_record_with_meta(
+    folder_id: u32,
+    valence: u32,
+    mode: u16,
+    user_info: &catalog::FolderInfo,
+    finder_info: &[u8; 16],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u16(&mut buf, RECORD_TYPE_FOLDER);
     push_u16(&mut buf, 0); // flags
@@ -546,13 +733,14 @@ fn build_folder_record(folder_id: u32, valence: u32, mode: u16) -> Vec<u8> {
         push_u32(&mut buf, 0); // dates
     }
     push_bsd_info(&mut buf, mode);
-    buf.extend_from_slice(&[0u8; 32]); // user_info + finder_info
+    push_folder_info(&mut buf, user_info);
+    buf.extend_from_slice(finder_info);
     push_u32(&mut buf, 0); // text_encoding
     buf
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_file_record(
+fn build_file_record_with_meta(
     file_id: u32,
     logical_size: u64,
     start_block: u32,
@@ -561,17 +749,24 @@ fn build_file_record(
     rsrc_size: u64,
     rsrc_start_block: u32,
     rsrc_block_count: u32,
+    user_info: &catalog::FileInfo,
+    finder_info: &[u8; 16],
+    create_date: u32,
+    content_mod_date: u32,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u16(&mut buf, RECORD_TYPE_FILE);
     push_u16(&mut buf, 0); // flags
     push_u32(&mut buf, 0); // reserved
     push_u32(&mut buf, file_id);
-    for _ in 0..5 {
-        push_u32(&mut buf, 0); // dates
+    push_u32(&mut buf, create_date);
+    push_u32(&mut buf, content_mod_date);
+    for _ in 0..3 {
+        push_u32(&mut buf, 0); // attribute_mod, access, backup dates
     }
     push_bsd_info(&mut buf, mode);
-    buf.extend_from_slice(&[0u8; 32]); // user_info + finder_info
+    push_file_info(&mut buf, user_info);
+    buf.extend_from_slice(finder_info);
     push_u32(&mut buf, 0); // text_encoding
     push_u32(&mut buf, 0); // reserved2
     push_fork_data(
@@ -589,6 +784,26 @@ fn build_file_record(
         rsrc_block_count,
     );
     buf
+}
+
+fn push_file_info(buf: &mut Vec<u8>, info: &catalog::FileInfo) {
+    buf.extend_from_slice(&info.file_type);
+    buf.extend_from_slice(&info.file_creator);
+    push_u16(buf, info.finder_flags);
+    push_u16(buf, info.location.0 as u16);
+    push_u16(buf, info.location.1 as u16);
+    push_u16(buf, info.reserved as u16);
+}
+
+fn push_folder_info(buf: &mut Vec<u8>, info: &catalog::FolderInfo) {
+    push_u16(buf, info.window_bounds.0 as u16);
+    push_u16(buf, info.window_bounds.1 as u16);
+    push_u16(buf, info.window_bounds.2 as u16);
+    push_u16(buf, info.window_bounds.3 as u16);
+    push_u16(buf, info.finder_flags);
+    push_u16(buf, info.location.0);
+    push_u16(buf, info.location.1);
+    push_u16(buf, info.reserved as u16);
 }
 
 /// Build a `kHFSPlusAttrInlineData` record: the attribute key followed by

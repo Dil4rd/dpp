@@ -9,7 +9,7 @@ keywords = ["dmg", "apple", "macos", "pkg", "filesystem"]
 categories = ["compression", "encoding", "parsing"]
 
 [dependencies]
-udif = { version = "0.7.1", path = "../udif" }
+udif = { version = "0.7.2-dev", path = "../udif" }
 pbzx = { version = "0.5.4", path = "../pbzx" }
 hfsplus = { version = "0.8.0-dev", path = "../hfsplus" }
 apfs = { version = "0.6.1-dev", path = "../apfs" }

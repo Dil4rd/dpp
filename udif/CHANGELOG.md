@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `DmgReader::decompress_all_to`, `DmgArchive::extract_all_to`, and
+  `DmgArchive::extract_all_to_file` for streaming whole-disk extraction to a
+  seekable writer or file (#34). Bounded by `max_output` instead of
+  `max_in_memory`, stream-copying raw/ignore runs in fixed 64 KiB chunks and
+  using sparse seeks for zero-filled regions and gaps.
+
 ## [0.7.1] - 2026-12-27
 
 ### Added

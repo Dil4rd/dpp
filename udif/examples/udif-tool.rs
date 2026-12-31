@@ -232,11 +232,8 @@ fn cmd_extract_all(args: &[String]) -> Result<()> {
     };
     let mut archive = DmgArchive::open_with_options(dmg_path, options)?;
 
-    println!("Extracting complete disk image...");
-    let data = archive.extract_all()?;
-
-    println!("Writing {} bytes to {}...", data.len(), output_path);
-    fs::write(output_path, &data)?;
+    println!("Extracting complete disk image to {}...", output_path);
+    archive.extract_all_to_file(output_path)?;
 
     println!("Done!");
     Ok(())

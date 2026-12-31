@@ -199,6 +199,27 @@ fn check_block_size(run: &BlockRun, out_size: u64) -> Result<()> {
     }
 }
 
+/// Fixed scratch buffer size used when stream-copying uncompressed runs in
+/// [`DmgReader::decompress_all_to`].
+const RAW_COPY_BUF_BYTES: usize = 64 * 1024;
+
+/// Copy exactly `len` bytes from `reader` to `writer` through `buf`, so large
+/// uncompressed runs never allocate proportionally to their length.
+fn copy_exact<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    mut len: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    while len > 0 {
+        let chunk = len.min(buf.len() as u64) as usize;
+        reader.read_exact(&mut buf[..chunk])?;
+        writer.write_all(&buf[..chunk])?;
+        len -= chunk as u64;
+    }
+    Ok(())
+}
+
 /// Write `n` zero bytes in bounded chunks, so an untrusted gap or block size is
 /// not turned into an `n`-byte allocation up front.
 fn write_zeros<W: Write>(writer: &mut W, mut n: u64) -> Result<()> {
@@ -324,8 +345,8 @@ pub struct DmgReaderOptions {
     /// will assemble in memory. Defaults to [`DEFAULT_MAX_IN_MEMORY`]; `None`
     /// disables the limit. The streaming `*_to` methods ignore it.
     pub max_in_memory: Option<u64>,
-    /// Largest partition the streaming `*_to` methods will write, checked
-    /// against the partition's declared size before anything is written.
+    /// Largest partition or image the streaming `*_to` methods will write,
+    /// checked against its declared size before anything is written.
     /// Defaults to [`DEFAULT_MAX_OUTPUT`]; `None` disables the limit.
     pub max_output: Option<u64>,
     /// Largest XML plist the reader will parse, in bytes. The parsed tree costs
@@ -889,6 +910,174 @@ impl<R: Read + Seek> DmgReader<R> {
         }
 
         Ok(output)
+    }
+
+    /// Decompress all partitions into a single raw disk image streamed to a
+    /// seekable writer.
+    ///
+    /// The image is sized to cover every partition (as in
+    /// [`Self::decompress_all`]) and is subject to `max_output`, not
+    /// `max_in_memory`. An image whose partitions cover no sectors is an error.
+    ///
+    /// Peak memory is bounded by a single compressed block (at most 64 MiB) or
+    /// a 64 KiB copy buffer for uncompressed runs.
+    ///
+    /// `writer` is expected to be empty or zeroed from its current position:
+    /// `ZeroFill` runs, inter-partition gaps, and short `Raw`/`Ignore` tails
+    /// rely on sparse seeking rather than overwriting pre-existing bytes.
+    /// On success, the writer is positioned `total_bytes` past its starting
+    /// offset and `total_bytes` is returned.
+    pub fn decompress_all_to<W: Write + Seek>(&mut self, writer: &mut W) -> Result<u64> {
+        let total_sectors = self.image_sectors()?;
+        if total_sectors == 0 {
+            return Err(DppError::InvalidBlockMap(
+                "no partition covers any sectors".into(),
+            ));
+        }
+        let total_bytes = sector_bytes(total_sectors)?;
+        self.enforce_output_limit(total_bytes)?;
+        let base_pos = writer.stream_position()?;
+        let end_pos = base_pos.checked_add(total_bytes).ok_or_else(|| {
+            DppError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "writer position plus image size overflows u64",
+            ))
+        })?;
+
+        let mut writer_pos = base_pos;
+        let mut max_end = 0u64;
+        let mut decoded_bytes = 0u64;
+        let mut stored_bytes = 0u64;
+        let mut decode_buf: Vec<u8> = Vec::new();
+        let mut copy_buf: Vec<u8> = Vec::new();
+
+        for partition in self.partitions.clone() {
+            let mut partition_produced = 0u64;
+            for block_run in &partition.block_map.block_runs {
+                if matches!(block_run.block_type, BlockType::Comment | BlockType::End) {
+                    continue;
+                }
+                // Match `decompress_all`: a wild sector number/count is treated
+                // as an out-of-bounds block and skipped, without overflowing.
+                let Some(run_offset) = block_run.sector_number.checked_mul(SECTOR_SIZE) else {
+                    continue;
+                };
+                let Some(out_offset) = partition
+                    .block_map
+                    .first_sector
+                    .checked_add(block_run.sector_number)
+                    .and_then(|s| s.checked_mul(SECTOR_SIZE))
+                else {
+                    continue;
+                };
+                let Some(out_size) = block_run.sector_count.checked_mul(SECTOR_SIZE) else {
+                    continue;
+                };
+                check_block_size(block_run, out_size)?;
+                if matches!(block_run.block_type, BlockType::Raw | BlockType::Ignore)
+                    && block_run.compressed_length > out_size
+                {
+                    return Err(DppError::InvalidBlockMap(format!(
+                        "block run stores {} bytes but declares only {out_size}",
+                        block_run.compressed_length
+                    )));
+                }
+                if !out_offset
+                    .checked_add(out_size)
+                    .is_some_and(|end| end <= total_bytes)
+                {
+                    continue;
+                }
+                if run_offset < partition_produced {
+                    return Err(DppError::InvalidBlockMap(format!(
+                        "block run at byte {run_offset} overlaps output already produced up to byte {partition_produced}"
+                    )));
+                }
+                partition_produced = run_offset.checked_add(out_size).ok_or_else(|| {
+                    DppError::InvalidBlockMap("block run overflows partition offset".into())
+                })?;
+                if has_stored_data(block_run) {
+                    stored_bytes = stored_bytes
+                        .checked_add(block_run.compressed_length)
+                        .filter(|&s| s <= self.koly.data_fork_length)
+                        .ok_or_else(|| {
+                            DppError::InvalidBlockMap(format!(
+                                "image block runs store more than the {}-byte data fork",
+                                self.koly.data_fork_length
+                            ))
+                        })?;
+                }
+
+                match block_run.block_type {
+                    BlockType::ZeroFill => {}
+                    BlockType::Raw | BlockType::Ignore => {
+                        let raw_len = block_run.compressed_length;
+                        if raw_len > 0 {
+                            decoded_bytes = decoded_bytes
+                                .checked_add(raw_len)
+                                .filter(|&d| d <= total_bytes)
+                                .ok_or_else(|| {
+                                    DppError::InvalidBlockMap(format!(
+                                        "image decodes more than its {total_bytes}-byte size"
+                                    ))
+                                })?;
+                            // `seek_to_run` checks data-fork bounds without
+                            // loading an uncapped raw/ignore run into memory.
+                            self.seek_to_run(partition.block_map.data_offset, block_run)?;
+                            let target = base_pos + out_offset;
+                            if writer_pos != target {
+                                writer.seek(SeekFrom::Start(target))?;
+                                writer_pos = target;
+                            }
+                            if copy_buf.is_empty() {
+                                copy_buf.resize(RAW_COPY_BUF_BYTES, 0);
+                            }
+                            copy_exact(&mut self.reader, writer, raw_len, &mut copy_buf)?;
+                            writer_pos += raw_len;
+                            max_end = max_end.max(out_offset + raw_len);
+                        }
+                    }
+                    BlockType::Comment | BlockType::End => {}
+                    codec => {
+                        decoded_bytes = decoded_bytes
+                            .checked_add(out_size)
+                            .filter(|&d| d <= total_bytes)
+                            .ok_or_else(|| {
+                                DppError::InvalidBlockMap(format!(
+                                    "image decodes more than its {total_bytes}-byte size"
+                                ))
+                            })?;
+                        let stored =
+                            self.read_stored(partition.block_map.data_offset, block_run)?;
+                        let out_len = block_buf_len(out_size)?;
+                        decode_buf.resize(out_len, 0);
+                        decode_run(codec, &stored, &mut decode_buf[..out_len])?;
+                        if out_len > 0 {
+                            let target = base_pos + out_offset;
+                            if writer_pos != target {
+                                writer.seek(SeekFrom::Start(target))?;
+                                writer_pos = target;
+                            }
+                            writer.write_all(&decode_buf[..out_len])?;
+                            writer_pos += out_size;
+                            max_end = max_end.max(out_offset + out_size);
+                        }
+                    }
+                }
+            }
+        }
+
+        if max_end < total_bytes {
+            let last = base_pos + (total_bytes - 1);
+            if writer_pos != last {
+                writer.seek(SeekFrom::Start(last))?;
+            }
+            writer.write_all(&[0u8; 1])?;
+        } else if writer_pos != end_pos {
+            writer.seek(SeekFrom::Start(end_pos))?;
+        }
+
+        Ok(total_bytes)
     }
 
     /// Decompress a specific partition to raw disk data.
@@ -2623,6 +2812,277 @@ mod tests {
         decode_exact(&mut decoder, &mut output, "zlib").unwrap();
 
         assert_eq!(output, [0xAB; 64]);
+    }
+
+    #[test]
+    fn decompress_all_to_matches_decompress_all_mixed_image() {
+        let zlib_data: Vec<u8> = (0..512u32).map(|i| (i * 3) as u8).collect();
+        let bzip2_data: Vec<u8> = (0..512u32).map(|i| (i * 5 + 1) as u8).collect();
+        let lzfse_data: Vec<u8> = (0..512u32).map(|i| (i * 7 + 2) as u8).collect();
+        let xz_data: Vec<u8> = (0..512u32).map(|i| (i * 11 + 3) as u8).collect();
+        let adc_data = vec![0xA5u8; 512];
+        let raw_full: Vec<u8> = (0..512u32).map(|i| (i * 13 + 4) as u8).collect();
+        let raw_short: Vec<u8> = (0..200u32).map(|i| (i * 17 + 5) as u8).collect();
+        let ignore_short: Vec<u8> = (0..123u32).map(|i| (i * 19 + 6) as u8).collect();
+        let raw_large_len = RAW_COPY_BUF_BYTES * 2 + 123;
+        let raw_large_sectors = (raw_large_len as u64).div_ceil(SECTOR_SIZE);
+        let raw_large: Vec<u8> = (0..raw_large_len)
+            .map(|i| (i.wrapping_mul(29) & 0xFF) as u8)
+            .collect();
+
+        let p0_offset = 17usize;
+        let p1_offset = 33usize;
+        let mut fork = vec![0xEEu8; p0_offset];
+        let mut append = |bytes: &[u8], base: usize| -> (u64, u64) {
+            let rel = (fork.len() - base) as u64;
+            fork.extend_from_slice(bytes);
+            (rel, bytes.len() as u64)
+        };
+
+        let z = append(&zlib_compress(&zlib_data), p0_offset);
+        let b = append(&bzip2_compress(&bzip2_data), p0_offset);
+        let l = append(&lzfse_compress(&lzfse_data), p0_offset);
+        let x = append(&xz_compress(&xz_data), p0_offset);
+        let a = append(&adc_repeat_512(0xA5), p0_offset);
+        let p0_runs = vec![
+            run(BlockType::Zlib, 0, 1, z.0, z.1),
+            run(BlockType::Bzip2, 1, 1, b.0, b.1),
+            run(BlockType::Lzfse, 2, 1, l.0, l.1),
+            run(BlockType::Xz, 3, 1, x.0, x.1),
+            run(BlockType::Adc, 4, 1, a.0, a.1),
+            run(BlockType::ZeroFill, 5, 1, 0, 0),
+            // Out-of-bounds run skipped just as in `decompress_all`.
+            run(BlockType::ZeroFill, 100, 1, 0, 0),
+        ];
+
+        // Put partition 1's stored runs after filler starting past p1_offset.
+        let _ = append(&[0xDD; 19], p1_offset);
+        let rf = append(&raw_full, p1_offset);
+        let rs = append(&raw_short, p1_offset);
+        let ig = append(&ignore_short, p1_offset);
+        let rl = append(&raw_large, p1_offset);
+        let p1_runs = vec![
+            run(BlockType::Raw, 0, 1, rf.0, rf.1),
+            run(BlockType::Raw, 1, 1, rs.0, rs.1),
+            run(BlockType::Ignore, 2, 1, ig.0, ig.1),
+            run(BlockType::Ignore, 3, 1, 0, 0),
+            // Sector 4 is an unmapped gap.
+            run(BlockType::Raw, 5, raw_large_sectors, rl.0, rl.1),
+            // Trailing ZeroFill forces sparse length extension.
+            run(BlockType::ZeroFill, 5 + raw_large_sectors, 2, 0, 0),
+        ];
+
+        let mut dmg = reader_with_data_offset(6, p0_runs, fork, p0_offset as u64);
+        let mut p1 = dmg.partitions[0].clone();
+        p1.id = 1;
+        p1.block_map.first_sector = 8; // Leaves a 2-sector inter-partition gap.
+        p1.block_map.sector_count = 7 + raw_large_sectors;
+        p1.block_map.data_offset = p1_offset as u64;
+        p1.block_map.block_runs = p1_runs;
+        dmg.partitions.push(p1);
+
+        let expected = dmg.decompress_all().unwrap();
+        let expected_len = expected.len() as u64;
+        assert_eq!(&expected[4 * 512..5 * 512], &adc_data[..]);
+
+        // Fresh cursor from position 0.
+        let mut streamed = Cursor::new(Vec::new());
+        let written = dmg.decompress_all_to(&mut streamed).unwrap();
+        assert_eq!(written, expected_len);
+        assert_eq!(streamed.position(), expected_len);
+        assert_eq!(streamed.into_inner(), expected);
+
+        // Non-zero initial writer position preserves prefix bytes.
+        let prefix = b"HEADER_123456789";
+        let mut with_prefix = Cursor::new(prefix.to_vec());
+        with_prefix.seek(SeekFrom::End(0)).unwrap();
+        let written = dmg.decompress_all_to(&mut with_prefix).unwrap();
+        assert_eq!(written, expected_len);
+        assert_eq!(with_prefix.position(), prefix.len() as u64 + expected_len);
+        let buf = with_prefix.into_inner();
+        assert_eq!(&buf[..prefix.len()], prefix);
+        assert_eq!(&buf[prefix.len()..], &expected[..]);
+
+        // Reversed partition order leaves writer_pos < end_pos with max_end == total_bytes.
+        let mut reversed_data = vec![0x11u8; 512];
+        reversed_data.extend_from_slice(&[0x22u8; 512]);
+        let mut rev = reader_with(1, vec![run(BlockType::Raw, 0, 1, 0, 512)], reversed_data);
+        rev.partitions[0].block_map.first_sector = 1;
+        let mut front = rev.partitions[0].clone();
+        front.id = 1;
+        front.block_map.first_sector = 0;
+        front.block_map.block_runs = vec![run(BlockType::Raw, 0, 1, 512, 512)];
+        rev.partitions.push(front);
+
+        let rev_expected = rev.decompress_all().unwrap();
+        let mut rev_out = Cursor::new(Vec::new());
+        assert_eq!(rev.decompress_all_to(&mut rev_out).unwrap(), 1024);
+        assert_eq!(rev_out.position(), 1024);
+        assert_eq!(rev_out.into_inner(), rev_expected);
+    }
+
+    #[test]
+    fn decompress_all_to_bypasses_in_memory_and_enforces_output_limit() {
+        let mut dmg = mixed_partition();
+        dmg.max_in_memory = Some(512);
+        assert!(matches!(
+            dmg.decompress_all().unwrap_err(),
+            DppError::OutputTooLarge { .. }
+        ));
+
+        let mut out = Cursor::new(Vec::new());
+        assert_eq!(dmg.decompress_all_to(&mut out).unwrap(), 2048);
+        assert_mixed_partition(&out.into_inner());
+
+        dmg.max_output = Some(1024);
+        let mut out = Cursor::new(Vec::new());
+        let err = dmg.decompress_all_to(&mut out).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DppError::OutputTooLarge {
+                    size: 2048,
+                    limit: 1024
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(out.into_inner().is_empty());
+    }
+
+    #[test]
+    fn decompress_all_to_validation_parity() {
+        // Empty / zero-sector image.
+        let mut empty = reader_with(0, vec![], vec![]);
+        assert_bad_block_map(
+            empty
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Overlapping runs in a partition.
+        let mut overlap = reader_with(
+            2,
+            vec![
+                run(BlockType::Raw, 0, 1, 0, 512),
+                run(BlockType::Raw, 0, 1, 0, 512),
+            ],
+            vec![0xAB; 512],
+        );
+        assert_bad_block_map(
+            overlap
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Raw run declaring fewer bytes than it stores.
+        let mut oversized_raw =
+            reader_with(1, vec![run(BlockType::Raw, 0, 1, 0, 513)], vec![0xAB; 513]);
+        assert_bad_block_map(
+            oversized_raw
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Raw run past data fork.
+        let mut raw_past_fork = reader_with_data_offset(
+            1,
+            vec![run(BlockType::Raw, 0, 1, 0, 512)],
+            vec![0xAB; 512],
+            1,
+        );
+        assert_bad_block_map(
+            raw_past_fork
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Stored bytes budget exceeded (including zero-sector compressed runs).
+        let stored = zlib_compress(&[0xEF; 512]);
+        let len = stored.len() as u64;
+        let mut stored_budget = reader_with(
+            1,
+            vec![
+                run(BlockType::Zlib, 0, 0, 0, len),
+                run(BlockType::Zlib, 0, 0, 0, len),
+            ],
+            stored,
+        );
+        assert_bad_block_map(
+            stored_budget
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Decoded bytes budget exceeded across overlapping partitions.
+        let first = zlib_compress(&[0xAA; 512]);
+        let second = zlib_compress(&[0xBB; 512]);
+        let first_len = first.len() as u64;
+        let second_len = second.len() as u64;
+        let mut data = first;
+        data.extend_from_slice(&second);
+        let mut decoded_budget =
+            reader_with(1, vec![run(BlockType::Zlib, 0, 1, 0, first_len)], data);
+        let mut p2 = decoded_budget.partitions[0].clone();
+        p2.id = 1;
+        p2.block_map.first_sector = 0;
+        p2.block_map.sector_count = 1;
+        p2.block_map.block_runs = vec![run(BlockType::Zlib, 0, 1, first_len, second_len)];
+        decoded_budget.partitions.push(p2);
+        assert_bad_block_map(
+            decoded_budget
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Compressed block over MAX_BLOCK_BYTES.
+        let sectors = MAX_BLOCK_BYTES / SECTOR_SIZE + 1;
+        let compressed = zlib_compress(b"x");
+        let len = compressed.len() as u64;
+        let mut big_block = reader_with(
+            sectors,
+            vec![run(BlockType::Zlib, 0, sectors, 0, len)],
+            compressed,
+        );
+        assert_bad_block_map(
+            big_block
+                .decompress_all_to(&mut Cursor::new(Vec::new()))
+                .unwrap_err(),
+        );
+
+        // Writer starting near u64::MAX rejects overflow before writing.
+        struct NearEndWriter {
+            pos: u64,
+            wrote: bool,
+        }
+        impl Write for NearEndWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.wrote = true;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for NearEndWriter {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                match pos {
+                    SeekFrom::Current(0) => Ok(self.pos),
+                    _ => Err(std::io::Error::other("unexpected seek")),
+                }
+            }
+        }
+        let mut dmg = mixed_partition();
+        let mut near_end = NearEndWriter {
+            pos: u64::MAX - 10,
+            wrote: false,
+        };
+        let err = dmg.decompress_all_to(&mut near_end).unwrap_err();
+        assert!(
+            matches!(&err, DppError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{err:?}"
+        );
+        assert!(!near_end.wrote);
     }
 
     #[test]

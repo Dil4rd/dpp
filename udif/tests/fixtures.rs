@@ -152,6 +152,27 @@ fn test_extract_all_spans_every_partition() {
     }
 }
 
+/// `decompress_all_to` produces the same bytes as `decompress_all` on real
+/// images.
+///
+/// Requires ../tests/{kdk,googlechrome,upscayl}.dmg.
+#[test]
+#[ignore]
+fn test_extract_all_to_matches_extract_all() {
+    for path in [
+        "../tests/kdk.dmg",
+        "../tests/googlechrome.dmg",
+        "../tests/upscayl.dmg",
+    ] {
+        let mut reader = DmgReader::open(path).unwrap();
+        let expected = reader.decompress_all().unwrap();
+        let mut streamed = std::io::Cursor::new(Vec::new());
+        let written = reader.decompress_all_to(&mut streamed).unwrap();
+        assert_eq!(written, expected.len() as u64, "{path}");
+        assert_eq!(streamed.into_inner(), expected, "{path}");
+    }
+}
+
 /// Every real image: the koly trailer parses at its documented offsets, its
 /// sector count equals the partitions' total, and the master checksum (CRC32
 /// over the partitions' own 4-byte checksums) matches the stored value.

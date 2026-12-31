@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Internal `udif` pin follows `0.7.2-dev` (streaming whole-disk extraction,
+  `#34`).
 - Internal `hfsplus` pin follows its 0.8.0-dev bump (Finder info on catalog
   records, optional extents B-tree, `decmpfs` feature, and
   `read_resource_fork*`).

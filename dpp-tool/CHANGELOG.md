@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Internal `udif` pin follows `0.7.2-dev`.
 - Internal `dpp`, `hfsplus`, and `apfs` pins follow their 0.11.0-dev,
   0.8.0-dev, and 0.6.1-dev bumps.
 

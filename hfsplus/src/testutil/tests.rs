@@ -2090,6 +2090,7 @@ fn ignorable_only_filename_is_found_on_hfs_plus() {
             0,
             0,
             0,
+            0,
         ),
     ));
     records.push(build_catalog_entry(
@@ -2106,6 +2107,7 @@ fn ignorable_only_filename_is_found_on_hfs_plus() {
             0,
             &catalog::FileInfo::default(),
             &[0u8; 16],
+            0,
             0,
             0,
             0,
@@ -2241,4 +2243,186 @@ fn get_xattr_resource_fork_reads_catalog_fork_and_ignores_ghost_attr() {
         vol.get_xattr("/both", RESOURCE_FORK_XATTR_NAME).unwrap(),
         Some(b"REALRSRC".to_vec())
     );
+}
+
+#[test]
+fn catalog_record_flags_round_trip_and_helpers() {
+    use catalog::{
+        CatalogRecord, FLAG_FILE_LOCKED, FLAG_HAS_ATTRIBUTES, FLAG_HAS_CHILD_LINK,
+        FLAG_HAS_DATE_ADDED, FLAG_HAS_FOLDER_COUNT, FLAG_HAS_LINK_CHAIN, FLAG_HAS_SECURITY,
+        FLAG_THREAD_EXISTS,
+    };
+
+    let all_flags = FLAG_FILE_LOCKED
+        | FLAG_THREAD_EXISTS
+        | FLAG_HAS_ATTRIBUTES
+        | FLAG_HAS_SECURITY
+        | FLAG_HAS_FOLDER_COUNT
+        | FLAG_HAS_LINK_CHAIN
+        | FLAG_HAS_CHILD_LINK
+        | FLAG_HAS_DATE_ADDED;
+    let meta_flags = FLAG_HAS_ATTRIBUTES | FLAG_HAS_SECURITY | FLAG_HAS_DATE_ADDED;
+    let locked_dir_flags = FLAG_FILE_LOCKED | meta_flags;
+
+    let image = HfsPlusImageBuilder::new()
+        .add_file("locked.txt", b"locked", 0o644)
+        .set_last_file_flags(FLAG_FILE_LOCKED)
+        .add_file("meta.txt", b"meta", 0o644)
+        .set_last_file_flags(meta_flags)
+        .add_file_with_xattrs(
+            "unflagged.txt",
+            b"body",
+            0o644,
+            &[("user.tag", b"val")],
+            b"",
+        )
+        .add_folder("locked_dir", 0o755)
+        .set_last_folder_flags(locked_dir_flags)
+        .add_folder("all_flags_dir", 0o755)
+        .set_last_folder_flags(all_flags)
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(image)).unwrap();
+
+    // Verify stat and stat_by_id round-trip and helper behavior.
+    let locked_stat = vol.stat("/locked.txt").unwrap();
+    assert_eq!(locked_stat.flags, FLAG_FILE_LOCKED);
+    assert_eq!(
+        vol.stat_by_id(locked_stat.cnid).unwrap().flags,
+        FLAG_FILE_LOCKED
+    );
+    assert!(locked_stat.is_locked());
+    assert!(!locked_stat.has_attributes());
+    assert!(!locked_stat.has_security());
+    assert!(!locked_stat.has_date_added());
+
+    let meta_stat = vol.stat("/meta.txt").unwrap();
+    assert_eq!(meta_stat.flags, meta_flags);
+    assert_eq!(vol.stat_by_id(meta_stat.cnid).unwrap().flags, meta_flags);
+    assert!(!meta_stat.is_locked());
+    assert!(meta_stat.has_attributes());
+    assert!(meta_stat.has_security());
+    assert!(meta_stat.has_date_added());
+
+    // FLAG_HAS_ATTRIBUTES clear must not suppress on-disk xattrs.
+    let unflagged_stat = vol.stat("/unflagged.txt").unwrap();
+    assert_eq!(unflagged_stat.flags, 0);
+    assert!(!unflagged_stat.has_attributes());
+    assert_eq!(
+        vol.get_xattr("/unflagged.txt", "user.tag").unwrap(),
+        Some(b"val".to_vec())
+    );
+    #[cfg(feature = "decmpfs")]
+    assert_eq!(
+        vol.list_xattrs("/unflagged.txt").unwrap(),
+        vec![XattrEntry {
+            name: "user.tag".to_string(),
+            kind: XattrKind::User,
+        }]
+    );
+
+    // Folders preserve raw flags (including FLAG_FILE_LOCKED), while
+    // FileStat::is_locked() returns false to match macOS's folder exemption.
+    let locked_dir_stat = vol.stat("/locked_dir").unwrap();
+    assert_eq!(locked_dir_stat.flags, locked_dir_flags);
+    assert_eq!(
+        vol.stat_by_id(locked_dir_stat.cnid).unwrap().flags,
+        locked_dir_flags
+    );
+    assert!(!locked_dir_stat.is_locked());
+    assert!(locked_dir_stat.has_attributes());
+    assert!(locked_dir_stat.has_security());
+    assert!(locked_dir_stat.has_date_added());
+
+    let all_dir_stat = vol.stat("/all_flags_dir").unwrap();
+    assert_eq!(all_dir_stat.flags, all_flags);
+    assert_eq!(vol.stat_by_id(all_dir_stat.cnid).unwrap().flags, all_flags);
+    assert!(!all_dir_stat.is_locked());
+
+    // Verify catalog::resolve_path round-trip and record helpers.
+    let (locked_rec, _) = catalog::resolve_path(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        "/locked.txt",
+    )
+    .unwrap();
+    let CatalogRecord::File(locked_file) = locked_rec else {
+        panic!("expected file record");
+    };
+    assert_eq!(locked_file.flags, FLAG_FILE_LOCKED);
+    assert_eq!(locked_file.permissions.owner_flags, 0);
+    assert!(locked_file.is_locked());
+    assert!(!locked_file.has_attributes());
+    assert!(!locked_file.has_security());
+    assert!(!locked_file.has_date_added());
+
+    let (meta_rec, _) = catalog::resolve_path(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        "/meta.txt",
+    )
+    .unwrap();
+    let CatalogRecord::File(meta_file) = meta_rec else {
+        panic!("expected file record");
+    };
+    assert_eq!(meta_file.flags, meta_flags);
+    assert!(!meta_file.is_locked());
+    assert!(meta_file.has_attributes());
+    assert!(meta_file.has_security());
+    assert!(meta_file.has_date_added());
+
+    let (unflagged_rec, _) = catalog::resolve_path(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        "/unflagged.txt",
+    )
+    .unwrap();
+    let CatalogRecord::File(unflagged_file) = unflagged_rec else {
+        panic!("expected file record");
+    };
+    assert_eq!(unflagged_file.flags, 0);
+    assert!(!unflagged_file.has_attributes());
+
+    let (dir_rec, _) = catalog::resolve_path(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        "/locked_dir",
+    )
+    .unwrap();
+    let CatalogRecord::Folder(locked_folder) = dir_rec else {
+        panic!("expected folder record");
+    };
+    assert_eq!(locked_folder.flags, locked_dir_flags);
+    assert!(locked_folder.has_attributes());
+    assert!(locked_folder.has_security());
+    assert!(locked_folder.has_date_added());
+
+    // Verify catalog::list_directory_records round-trip.
+    let records = catalog::list_directory_records(
+        &mut vol.reader,
+        &vol.header,
+        &vol.catalog_btree_header,
+        CNID_ROOT_FOLDER,
+    )
+    .unwrap();
+    let flags_for = |target: &str| {
+        records
+            .iter()
+            .find(|r| r.name_str().unwrap() == target)
+            .map(|r| match &r.record {
+                CatalogRecord::File(f) => f.flags,
+                CatalogRecord::Folder(d) => d.flags,
+                _ => panic!("unexpected thread record"),
+            })
+            .unwrap()
+    };
+    assert_eq!(flags_for("locked.txt"), FLAG_FILE_LOCKED);
+    assert_eq!(flags_for("meta.txt"), meta_flags);
+    assert_eq!(flags_for("unflagged.txt"), 0);
+    assert_eq!(flags_for("locked_dir"), locked_dir_flags);
+    assert_eq!(flags_for("all_flags_dir"), all_flags);
 }

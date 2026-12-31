@@ -23,6 +23,29 @@ pub const RECORD_TYPE_FILE: u16 = 0x0002;
 pub const RECORD_TYPE_FOLDER_THREAD: u16 = 0x0003;
 pub const RECORD_TYPE_FILE_THREAD: u16 = 0x0004;
 
+/// Catalog record `flags` bitmasks (`core/hfs_format.h:342-380`).
+///
+/// `kHFSFileLockedMask`: file is locked (immutable). macOS exempts folders
+/// from this bit; callers inspecting raw bits on a folder should read
+/// [`CatalogFolder::flags`] or [`crate::FileStat::flags`] directly.
+pub const FLAG_FILE_LOCKED: u16 = 0x0001;
+/// `kHFSThreadExistsMask`: record has a matching thread record in the catalog.
+pub const FLAG_THREAD_EXISTS: u16 = 0x0002;
+/// `kHFSHasAttributesMask`: record has extended attributes in the Attributes
+/// B-tree.
+pub const FLAG_HAS_ATTRIBUTES: u16 = 0x0004;
+/// `kHFSHasSecurityMask`: record has security metadata (ACLs).
+pub const FLAG_HAS_SECURITY: u16 = 0x0008;
+/// `kHFSHasFolderCountMask`: folder tracks its direct subfolder count.
+pub const FLAG_HAS_FOLDER_COUNT: u16 = 0x0010;
+/// `kHFSHasLinkChainMask`: record participates in a hard-link chain.
+pub const FLAG_HAS_LINK_CHAIN: u16 = 0x0020;
+/// `kHFSHasChildLinkMask`: folder contains a directory hard link.
+pub const FLAG_HAS_CHILD_LINK: u16 = 0x0040;
+/// `kHFSHasDateAddedMask`: record carries a `date_added` timestamp in its
+/// extended Finder metadata.
+pub const FLAG_HAS_DATE_ADDED: u16 = 0x0080;
+
 /// `kSymLinkFileType` (`'slnk'`, `core/hfs_format.h`).
 pub const SYMLINK_FILE_TYPE: [u8; 4] = *b"slnk";
 /// `kSymLinkCreator` (`'rhap'`, `core/hfs_format.h`).
@@ -80,6 +103,8 @@ pub struct HfsPlusBsdInfo {
 #[derive(Debug, Clone)]
 pub struct CatalogFile {
     pub file_id: u32,
+    /// Raw catalog record `flags` (`kHFS*Mask`, `core/hfs_format.h`).
+    pub flags: u16,
     pub create_date: u32,
     pub content_mod_date: u32,
     pub attribute_mod_date: u32,
@@ -101,12 +126,36 @@ impl CatalogFile {
     pub fn has_compressed_flag(&self) -> bool {
         self.permissions.owner_flags & UF_COMPRESSED != 0
     }
+
+    /// Whether [`FLAG_FILE_LOCKED`] is set on this file record.
+    pub fn is_locked(&self) -> bool {
+        self.flags & FLAG_FILE_LOCKED != 0
+    }
+
+    /// Whether [`FLAG_HAS_ATTRIBUTES`] is set on this file record.
+    pub fn has_attributes(&self) -> bool {
+        self.flags & FLAG_HAS_ATTRIBUTES != 0
+    }
+
+    /// Whether [`FLAG_HAS_SECURITY`] is set on this file record.
+    pub fn has_security(&self) -> bool {
+        self.flags & FLAG_HAS_SECURITY != 0
+    }
+
+    /// Whether [`FLAG_HAS_DATE_ADDED`] is set on this file record.
+    pub fn has_date_added(&self) -> bool {
+        self.flags & FLAG_HAS_DATE_ADDED != 0
+    }
 }
 
 /// Catalog folder record
 #[derive(Debug, Clone)]
 pub struct CatalogFolder {
     pub folder_id: u32,
+    /// Raw catalog record `flags` (`kHFS*Mask`, `core/hfs_format.h`).
+    /// macOS exempts folders from [`FLAG_FILE_LOCKED`]; callers wanting raw
+    /// bits read this field directly.
+    pub flags: u16,
     pub create_date: u32,
     pub content_mod_date: u32,
     pub attribute_mod_date: u32,
@@ -119,6 +168,26 @@ pub struct CatalogFolder {
     pub finder_info: [u8; 16],
     pub valence: u32,
     pub text_encoding: u32,
+}
+
+impl CatalogFolder {
+    // macOS exempts folders from `kHFSFileLockedMask` (`FLAG_FILE_LOCKED`);
+    // callers wanting raw bits read `folder.flags` directly.
+
+    /// Whether [`FLAG_HAS_ATTRIBUTES`] is set on this folder record.
+    pub fn has_attributes(&self) -> bool {
+        self.flags & FLAG_HAS_ATTRIBUTES != 0
+    }
+
+    /// Whether [`FLAG_HAS_SECURITY`] is set on this folder record.
+    pub fn has_security(&self) -> bool {
+        self.flags & FLAG_HAS_SECURITY != 0
+    }
+
+    /// Whether [`FLAG_HAS_DATE_ADDED`] is set on this folder record.
+    pub fn has_date_added(&self) -> bool {
+        self.flags & FLAG_HAS_DATE_ADDED != 0
+    }
 }
 
 /// Catalog thread record (points back to the parent)
@@ -315,7 +384,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
 
     match record_type {
         RECORD_TYPE_FOLDER => {
-            let _flags = cursor.read_u16::<BigEndian>()?;
+            let flags = cursor.read_u16::<BigEndian>()?;
             let valence = cursor.read_u32::<BigEndian>()?;
             let folder_id = cursor.read_u32::<BigEndian>()?;
             let create_date = cursor.read_u32::<BigEndian>()?;
@@ -331,6 +400,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
 
             Ok(CatalogRecord::Folder(CatalogFolder {
                 folder_id,
+                flags,
                 create_date,
                 content_mod_date,
                 attribute_mod_date,
@@ -344,7 +414,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             }))
         }
         RECORD_TYPE_FILE => {
-            let _flags = cursor.read_u16::<BigEndian>()?;
+            let flags = cursor.read_u16::<BigEndian>()?;
             let _reserved = cursor.read_u32::<BigEndian>()?;
             let file_id = cursor.read_u32::<BigEndian>()?;
             let create_date = cursor.read_u32::<BigEndian>()?;
@@ -363,6 +433,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
 
             Ok(CatalogRecord::File(CatalogFile {
                 file_id,
+                flags,
                 create_date,
                 content_mod_date,
                 attribute_mod_date,

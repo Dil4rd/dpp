@@ -79,6 +79,8 @@ struct FileEntry {
     content_mod_date: u32,
     /// BSD `owner_flags` (e.g., [`catalog::UF_COMPRESSED`]).
     owner_flags: u8,
+    /// Catalog record `flags` (e.g., [`catalog::FLAG_FILE_LOCKED`]).
+    flags: u16,
 }
 
 struct FolderEntry {
@@ -88,6 +90,8 @@ struct FolderEntry {
     mode: u16,
     user_info: catalog::FolderInfo,
     finder_info: [u8; 16],
+    /// Catalog record `flags` (e.g., [`catalog::FLAG_HAS_ATTRIBUTES`]).
+    flags: u16,
 }
 
 /// Builds a minimal valid HFSX filesystem image in memory.
@@ -185,6 +189,7 @@ impl HfsPlusImageBuilder {
             create_date: 0,
             content_mod_date: 0,
             owner_flags: 0,
+            flags: 0,
         });
         self
     }
@@ -248,6 +253,14 @@ impl HfsPlusImageBuilder {
         self
     }
 
+    /// Set catalog record `flags` (e.g. [`catalog::FLAG_FILE_LOCKED`]) on the
+    /// most recently added file.
+    pub fn set_last_file_flags(&mut self, flags: u16) -> &mut Self {
+        let entry = self.files.last_mut().expect("no file added yet");
+        entry.flags = flags;
+        self
+    }
+
     /// Add an empty folder directly under the root directory.
     pub fn add_folder(&mut self, name: &str, mode: u16) -> &mut Self {
         let cnid = self.next_cnid;
@@ -258,6 +271,7 @@ impl HfsPlusImageBuilder {
             mode,
             user_info: catalog::FolderInfo::default(),
             finder_info: [0u8; 16],
+            flags: 0,
         });
         self
     }
@@ -272,6 +286,14 @@ impl HfsPlusImageBuilder {
         let entry = self.folders.last_mut().expect("no folder added yet");
         entry.user_info = user_info;
         entry.finder_info = finder_info;
+        self
+    }
+
+    /// Set catalog record `flags` (e.g. [`catalog::FLAG_HAS_ATTRIBUTES`]) on
+    /// the most recently added folder.
+    pub fn set_last_folder_flags(&mut self, flags: u16) -> &mut Self {
+        let entry = self.folders.last_mut().expect("no folder added yet");
+        entry.flags = flags;
         self
     }
 
@@ -503,6 +525,7 @@ impl HfsPlusImageBuilder {
                             file.create_date,
                             file.content_mod_date,
                             file.owner_flags,
+                            file.flags,
                         ),
                     ));
                 }
@@ -516,6 +539,7 @@ impl HfsPlusImageBuilder {
                             0o040000 | folder.mode,
                             &folder.user_info,
                             &folder.finder_info,
+                            folder.flags,
                         ),
                     ));
                 }
@@ -726,6 +750,7 @@ fn build_folder_record(folder_id: u32, valence: u32, mode: u16) -> Vec<u8> {
         mode,
         &catalog::FolderInfo::default(),
         &[0u8; 16],
+        0,
     )
 }
 
@@ -735,10 +760,11 @@ fn build_folder_record_with_meta(
     mode: u16,
     user_info: &catalog::FolderInfo,
     finder_info: &[u8; 16],
+    flags: u16,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u16(&mut buf, RECORD_TYPE_FOLDER);
-    push_u16(&mut buf, 0); // flags
+    push_u16(&mut buf, flags);
     push_u32(&mut buf, valence);
     push_u32(&mut buf, folder_id);
     for _ in 0..5 {
@@ -766,10 +792,11 @@ fn build_file_record_with_meta(
     create_date: u32,
     content_mod_date: u32,
     owner_flags: u8,
+    flags: u16,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     push_u16(&mut buf, RECORD_TYPE_FILE);
-    push_u16(&mut buf, 0); // flags
+    push_u16(&mut buf, flags);
     push_u32(&mut buf, 0); // reserved
     push_u32(&mut buf, file_id);
     push_u32(&mut buf, create_date);

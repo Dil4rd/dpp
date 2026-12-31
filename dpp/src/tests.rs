@@ -27,6 +27,7 @@ fn test_fs_file_stat_from_hfs() {
             group_id: 20,
             mode: 0o100644,
         },
+        flags: 0,
         data_fork_extents: 3,
         resource_fork_size: 512,
         compression: None,
@@ -61,6 +62,7 @@ fn test_fs_file_stat_carries_compression() {
             group_id: 0,
             mode: 0o100644,
         },
+        flags: 0,
         data_fork_extents: 0,
         resource_fork_size: 0,
         compression: Some(hfsplus::CompressionHeader {
@@ -88,6 +90,7 @@ fn test_fs_file_stat_from_hfs_no_resource_fork() {
             group_id: 0,
             mode: 0o040755,
         },
+        flags: 0,
         data_fork_extents: 0,
         resource_fork_size: 0,
         compression: None,

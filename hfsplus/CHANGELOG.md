@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `catalog::SYMLINK_FILE_TYPE`, `catalog::SYMLINK_CREATOR`,
   `catalog::UF_COMPRESSED`, and `CatalogFile::has_compressed_flag`; parsed into
   `CatalogFile` and `CatalogFolder` as `user_info` and `finder_info: [u8; 16]`.
+- `catalog::FLAG_FILE_LOCKED` (`0x0001`), `catalog::FLAG_THREAD_EXISTS`
+  (`0x0002`), `catalog::FLAG_HAS_ATTRIBUTES` (`0x0004`),
+  `catalog::FLAG_HAS_SECURITY` (`0x0008`), `catalog::FLAG_HAS_FOLDER_COUNT`
+  (`0x0010`), `catalog::FLAG_HAS_LINK_CHAIN` (`0x0020`),
+  `catalog::FLAG_HAS_CHILD_LINK` (`0x0040`), and `catalog::FLAG_HAS_DATE_ADDED`
+  (`0x0080`), plus helper methods `is_locked` (`CatalogFile` and `FileStat`;
+  returns `false` for directories on `FileStat` to match macOS's folder
+  exemption), `has_attributes`, `has_security`, and `has_date_added` on
+  `CatalogFile`, `CatalogFolder`, and `FileStat`.
 - `HfsVolume::read_resource_fork` and `HfsVolume::read_resource_fork_by_id`
   read a file's raw resource fork with `max_in_memory` and short-read checks.
 - Default-on `decmpfs` Cargo feature gating `cmpfs` (`default-features = false`
@@ -25,14 +34,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HfsVolume::list_xattrs*`).
 - `testutil::HfsPlusImageBuilder`: `add_file_with_resource_fork`,
   `add_file_with_finder_info`, `set_last_file_finder_info`,
-  `set_last_file_dates`, `set_last_file_owner_flags`, `add_folder`,
-  `set_last_folder_finder_info`, and `without_extents_file`.
+  `set_last_file_dates`, `set_last_file_owner_flags`, `set_last_file_flags`,
+  `add_folder`, `set_last_folder_finder_info`, `set_last_folder_flags`, and
+  `without_extents_file`.
 - "Migrating from 0.2" section in `README.md`.
 
 ### Changed
 
 - **Breaking:** `CatalogFile` and `CatalogFolder` gain `user_info` and
   `finder_info` fields.
+- **Breaking:** `CatalogFile`, `CatalogFolder`, and `FileStat` gain
+  `flags: u16` (the raw catalog record `flags` word). Extended attribute
+  APIs (`list_xattrs*`, `get_xattr*`) remain ungated on `FLAG_HAS_ATTRIBUTES`
+  and `FLAG_HAS_SECURITY` for forensic visibility.
 - **Breaking:** `extents::read_fork_data` now accepts
   `Option<&BTreeHeaderRecord>` for `extents_btree`; `None` reads inline extents
   only.

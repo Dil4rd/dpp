@@ -202,6 +202,38 @@ Symbolic links on HFS+ are regular file records whose POSIX `fileMode` sets
 `S_IFLNK` (`0o120000`) and whose `userInfo` carries `kSymLinkFileType`
 (`'slnk'`) and `kSymLinkCreator` (`'rhap'`).
 
+### Catalog record flags
+
+Both `HFSPlusCatalogFile` and `HFSPlusCatalogFolder` begin with `recordType`
+followed by a 16-bit big-endian `flags` word (record offset 2..4). The bitmasks
+from `core/hfs_format.h:342-380` (`apple-oss-distributions/hfs`) are exposed
+as `catalog::FLAG_*`:
+
+| Bitmask | Constant | xnu Name | Meaning |
+|---------|----------|----------|---------|
+| `0x0001` | `FLAG_FILE_LOCKED` | `kHFSFileLockedMask` | File is locked/immutable (exempt for folders on macOS) |
+| `0x0002` | `FLAG_THREAD_EXISTS` | `kHFSThreadExistsMask` | Matching thread record exists in the catalog |
+| `0x0004` | `FLAG_HAS_ATTRIBUTES` | `kHFSHasAttributesMask` | Record has extended attributes in the Attributes B-tree |
+| `0x0008` | `FLAG_HAS_SECURITY` | `kHFSHasSecurityMask` | Record has security metadata (ACLs) |
+| `0x0010` | `FLAG_HAS_FOLDER_COUNT` | `kHFSHasFolderCountMask` | Folder maintains its direct subfolder count |
+| `0x0020` | `FLAG_HAS_LINK_CHAIN` | `kHFSHasLinkChainMask` | Record participates in a hard-link chain |
+| `0x0040` | `FLAG_HAS_CHILD_LINK` | `kHFSHasChildLinkMask` | Folder contains a directory hard link |
+| `0x0080` | `FLAG_HAS_DATE_ADDED` | `kHFSHasDateAddedMask` | Extended Finder metadata carries `date_added` |
+
+On macOS, `kHFSFileLockedMask` enforces immutability on files (while folders
+are exempt), `kHFSHasAttributesMask` gates Attributes B-tree lookups, and
+`kHFSHasSecurityMask` gates ACL/security lookups.
+
+**This crate:** `CatalogFile::flags`, `CatalogFolder::flags`, and
+`FileStat::flags` expose the raw on-disk `u16` without suppressing bits.
+`CatalogFile::is_locked` tests `FLAG_FILE_LOCKED`; `FileStat::is_locked`
+returns `false` for `EntryKind::Directory` to match macOS's folder exemption
+(callers inspecting the raw bit on a folder read `flags` directly).
+`list_xattrs*` and `get_xattr*` are intentionally **not** gated on
+`FLAG_HAS_ATTRIBUTES` or `FLAG_HAS_SECURITY` so forensic callers still observe
+on-disk extended attributes and security metadata even when those flags are
+clear.
+
 ### Names containing `/`
 
 A catalog name may contain `/`; classic Mac OS used `:` as its separator. On

@@ -114,6 +114,8 @@ pub struct FileStat {
     pub create_date: u32,
     pub modify_date: u32,
     pub permissions: HfsPermissions,
+    /// Raw catalog record `flags` (`kHFS*Mask`, `core/hfs_format.h`).
+    pub flags: u16,
     pub data_fork_extents: u32,
     pub resource_fork_size: u64,
     /// Present when the file is transparently compressed. `size` above is then
@@ -124,6 +126,32 @@ pub struct FileStat {
     /// onto an extracted copy.
     #[cfg(feature = "decmpfs")]
     pub compression: Option<CompressionHeader>,
+}
+
+impl FileStat {
+    /// Whether [`catalog::FLAG_FILE_LOCKED`] is set on a non-directory entry.
+    ///
+    /// Returns `false` for [`EntryKind::Directory`] because macOS exempts
+    /// folders from `kHFSFileLockedMask`. Callers wanting the raw bit on a
+    /// folder should read [`Self::flags`] directly.
+    pub fn is_locked(&self) -> bool {
+        self.kind != EntryKind::Directory && self.flags & catalog::FLAG_FILE_LOCKED != 0
+    }
+
+    /// Whether [`catalog::FLAG_HAS_ATTRIBUTES`] is set on the catalog record.
+    pub fn has_attributes(&self) -> bool {
+        self.flags & catalog::FLAG_HAS_ATTRIBUTES != 0
+    }
+
+    /// Whether [`catalog::FLAG_HAS_SECURITY`] is set on the catalog record.
+    pub fn has_security(&self) -> bool {
+        self.flags & catalog::FLAG_HAS_SECURITY != 0
+    }
+
+    /// Whether [`catalog::FLAG_HAS_DATE_ADDED`] is set on the catalog record.
+    pub fn has_date_added(&self) -> bool {
+        self.flags & catalog::FLAG_HAS_DATE_ADDED != 0
+    }
 }
 
 /// An extended attribute name, classified so a caller replicating metadata can
@@ -991,6 +1019,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                         group_id: f.permissions.group_id,
                         mode: f.permissions.file_mode,
                     },
+                    flags: f.flags,
                     data_fork_extents: f
                         .data_fork
                         .extents
@@ -1013,6 +1042,7 @@ impl<R: Read + Seek> HfsVolume<R> {
                     group_id: f.permissions.group_id,
                     mode: f.permissions.file_mode,
                 },
+                flags: f.flags,
                 data_fork_extents: 0,
                 resource_fork_size: 0,
                 #[cfg(feature = "decmpfs")]

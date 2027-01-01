@@ -2426,3 +2426,35 @@ fn catalog_record_flags_round_trip_and_helpers() {
     assert_eq!(flags_for("locked_dir"), locked_dir_flags);
     assert_eq!(flags_for("all_flags_dir"), all_flags);
 }
+
+#[test]
+fn volume_attributes_and_journal_state_through_open() {
+    use crate::{JournalState, VolumeAttributes};
+
+    let dirty_img = HfsPlusImageBuilder::new()
+        .volume_attributes(VolumeAttributes(
+            VolumeAttributes::UNUSED_NODE_FIX | VolumeAttributes::JOURNALED,
+        ))
+        .journal_info_block(2)
+        .add_file("hello.txt", b"pre-replay", 0o644)
+        .build();
+
+    let mut vol = HfsVolume::open(Cursor::new(dirty_img)).unwrap();
+    assert_eq!(vol.journal_state(), JournalState::DirtyReplayPending);
+    assert!(vol.volume_header().attributes.is_journaled());
+    assert!(!vol.volume_header().attributes.is_cleanly_unmounted());
+    assert_eq!(vol.volume_header().journal_info_block, 2);
+    assert_eq!(vol.read_file("/hello.txt").unwrap(), b"pre-replay");
+
+    let clean_img = HfsPlusImageBuilder::new()
+        .volume_attributes(VolumeAttributes(
+            VolumeAttributes::UNUSED_NODE_FIX
+                | VolumeAttributes::JOURNALED
+                | VolumeAttributes::UNMOUNTED,
+        ))
+        .journal_info_block(2)
+        .build();
+    let clean_vol = HfsVolume::open(Cursor::new(clean_img)).unwrap();
+    assert_eq!(clean_vol.journal_state(), JournalState::Clean);
+    assert!(clean_vol.volume_header().attributes.is_cleanly_unmounted());
+}

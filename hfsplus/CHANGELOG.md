@@ -32,15 +32,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Compression*`, `XattrKind`, `XattrEntry`, `MAX_DECMPFS_XATTR_BYTES`,
   `FileStat::compression`, `HfsPlusError::Compression`, and
   `HfsVolume::list_xattrs*`).
+- `VolumeAttributes` bitmask newtype (wrapping the 12 documented
+  `core/hfs_format.h` volume attribute bits with `new`, `bits`, `contains`,
+  `is_journaled`, `is_cleanly_unmounted`, `is_inconsistent`, `From`/`Into<u32>`,
+  and flag-naming `Debug`), `#[non_exhaustive] JournalState` (`None`, `Clean`,
+  `DirtyReplayPending`, `InvalidInfoBlock`), and `VolumeHeader::journal_state` /
+  `HfsVolume::journal_state` (derived strictly from the header with no extra
+  I/O; `HfsVolume::open` stays non-fatal on dirty volumes).
 - `testutil::HfsPlusImageBuilder`: `add_file_with_resource_fork`,
   `add_file_with_finder_info`, `set_last_file_finder_info`,
   `set_last_file_dates`, `set_last_file_owner_flags`, `set_last_file_flags`,
-  `add_folder`, `set_last_folder_finder_info`, `set_last_folder_flags`, and
-  `without_extents_file`.
+  `add_folder`, `set_last_folder_finder_info`, `set_last_folder_flags`,
+  `without_extents_file`, `volume_attributes`, and `journal_info_block`.
 - "Migrating from 0.2" section in `README.md`.
 
 ### Changed
 
+- **Breaking:** `VolumeHeader::attributes` changed from `u32` to
+  `VolumeAttributes`.
 - **Breaking:** `CatalogFile` and `CatalogFolder` gain `user_info` and
   `finder_info` fields.
 - **Breaking:** `CatalogFile`, `CatalogFolder`, and `FileStat` gain

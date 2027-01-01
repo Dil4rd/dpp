@@ -12,7 +12,7 @@ pub mod volume;
 pub mod testutil;
 
 pub use error::{HfsPlusError, Result};
-pub use volume::VolumeHeader;
+pub use volume::{JournalState, VolumeAttributes, VolumeHeader};
 
 /// Failure while decoding a transparently compressed file.
 #[cfg(feature = "decmpfs")]
@@ -329,6 +329,15 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// Access the parsed volume header
     pub fn volume_header(&self) -> &VolumeHeader {
         &self.header
+    }
+
+    /// Journal state derived solely from the volume header (no extra I/O);
+    /// see [`VolumeHeader::journal_state`].
+    ///
+    /// [`Self::open`] intentionally remains non-fatal on dirty journaled
+    /// volumes so forensic callers can inspect pre-replay home blocks.
+    pub fn journal_state(&self) -> JournalState {
+        self.header.journal_state()
     }
 
     /// The volume name, from the root folder's thread record; see

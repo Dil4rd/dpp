@@ -71,6 +71,40 @@ or `(HX, 5)`), matching Apple's `hfs_ValidateHFSPlusVolumeHeader`
 (`core/hfs_vfsutils.c:120-137`). Cross-pairs (`H+/5`, `HX/4`) return
 `UnsupportedVersion`.
 
+### Volume attributes
+
+`VolumeHeader::attributes` wraps the raw 32-bit field in `VolumeAttributes`
+(`core/hfs_format.h:591-622`), preserving unknown and reserved bits:
+
+| Bit | Mask | Constant | Description |
+|----:|------|----------|-------------|
+| 7 | `0x0000_0080` | `HARDWARE_LOCK` | Volume locked by hardware |
+| 8 | `0x0000_0100` | `UNMOUNTED` | Volume was cleanly unmounted |
+| 9 | `0x0000_0200` | `SPARED_BLOCKS` | Bad blocks spared |
+| 10 | `0x0000_0400` | `NO_CACHE_REQUIRED` | Do not cache volume blocks |
+| 11 | `0x0000_0800` | `BOOT_INCONSISTENT` | Boot volume inconsistent (System 7.6+) |
+| 12 | `0x0000_1000` | `CNIDS_REUSED` | Catalog node IDs reused |
+| 13 | `0x0000_2000` | `JOURNALED` | Volume has a journal |
+| 14 | `0x0000_4000` | `INCONSISTENT` | Runtime corruption detected |
+| 15 | `0x0000_8000` | `SOFTWARE_LOCK` | Volume locked by software |
+| 29 | `0x2000_0000` | `EXPANDED_TIMES` | Expanded / non-Mac OS native timestamps |
+| 30 | `0x4000_0000` | `CONTENT_PROTECTION` | Per-file content protection |
+| 31 | `0x8000_0000` | `UNUSED_NODE_FIX` | Unused Catalog B-tree nodes zero-filled |
+
+`VolumeHeader::journal_state()` (forwarded by `HfsVolume::journal_state()`)
+combines `JOURNALED`, `UNMOUNTED`, and `journal_info_block` with zero extra I/O
+into `JournalState` (`#[non_exhaustive]`):
+
+- `None`: `JOURNALED` is clear (any non-zero `journal_info_block` is ignored, matching xnu).
+- `InvalidInfoBlock`: `JOURNALED` is set but `journal_info_block == 0`.
+- `Clean`: `JOURNALED` and `UNMOUNTED` are set and `journal_info_block != 0`.
+- `DirtyReplayPending`: `JOURNALED` is set, `UNMOUNTED` is clear, and `journal_info_block != 0`.
+
+Because it never reads the Journal Info Block or journal header, `JournalState`
+cannot distinguish an external journal or confirm `journal_header.start == end`
+on disk. `INCONSISTENT` is orthogonal and exposed directly on
+`VolumeAttributes::is_inconsistent()`.
+
 ### Dates
 
 HFS+ dates are **seconds since 1904-01-01 00:00:00 UTC**. To convert to Unix time, subtract 2082844800.
@@ -341,7 +375,10 @@ always sorts before valid ignorable-only filenames such as `"\u{200C}"`.
 
 - **No HFS+J journal replay:** this read-only parser reads home blocks
   directly without replaying the journal, so a dirty journaled volume yields
-  the pre-replay view (same as a Linux read-only mount).
+  the pre-replay view (same as a Linux read-only mount). `HfsVolume::open`
+  intentionally remains non-fatal on dirty volumes; callers can check
+  `HfsVolume::journal_state()` and `VolumeHeader::attributes`
+  (`VolumeAttributes`) to detect a header-flagged dirty or missing-JIB journal.
 - **Strict decmpfs type 3 size checks:** macOS silently truncates or zero-pads
   mismatched decmpfs type 3 outputs while rejecting type 1 with `EINVAL`.
   `cmpfs` rejects size mismatches strictly for all types.

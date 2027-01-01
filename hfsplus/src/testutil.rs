@@ -111,6 +111,8 @@ pub struct HfsPlusImageBuilder {
     next_cnid: u32,
     block_size: usize,
     omit_extents_file: bool,
+    volume_attributes: crate::volume::VolumeAttributes,
+    journal_info_block: u32,
 }
 
 impl Default for HfsPlusImageBuilder {
@@ -129,7 +131,21 @@ impl HfsPlusImageBuilder {
             next_cnid: CNID_FIRST_USER,
             block_size: BLOCK_SIZE,
             omit_extents_file: false,
+            volume_attributes: crate::volume::VolumeAttributes::default(),
+            journal_info_block: 0,
         }
+    }
+
+    /// Set the volume header's `attributes` bitmask.
+    pub fn volume_attributes(&mut self, attributes: crate::volume::VolumeAttributes) -> &mut Self {
+        self.volume_attributes = attributes;
+        self
+    }
+
+    /// Set the volume header's `journal_info_block` allocation block number.
+    pub fn journal_info_block(&mut self, block: u32) -> &mut Self {
+        self.journal_info_block = block;
+        self
     }
 
     /// Leave the volume header's `extents_file` fork empty (zero blocks and
@@ -378,6 +394,8 @@ impl HfsPlusImageBuilder {
             1 + self.folders.len() as u32,
             self.next_cnid,
             self.omit_extents_file,
+            self.volume_attributes,
+            self.journal_info_block,
         );
 
         // Extents overflow B-tree header node (empty tree)
@@ -575,6 +593,7 @@ impl HfsPlusImageBuilder {
 // Binary layout helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn write_volume_header(
     image: &mut [u8],
     layout: &Layout,
@@ -583,6 +602,8 @@ fn write_volume_header(
     folder_count: u32,
     next_cnid: u32,
     omit_extents_file: bool,
+    volume_attributes: crate::volume::VolumeAttributes,
+    journal_info_block: u32,
 ) {
     let system_fork = |buf: &mut Vec<u8>, (start, blocks): (u32, u32)| {
         let bytes = blocks as u64 * layout.block_size as u64;
@@ -591,9 +612,9 @@ fn write_volume_header(
     let mut buf = Vec::with_capacity(512);
     push_u16(&mut buf, HFSX_SIGNATURE);
     push_u16(&mut buf, HFSX_VERSION);
-    push_u32(&mut buf, 0); // attributes
+    push_u32(&mut buf, volume_attributes.bits());
     push_u32(&mut buf, 0); // last_mounted_version
-    push_u32(&mut buf, 0); // journal_info_block
+    push_u32(&mut buf, journal_info_block);
     push_u32(&mut buf, 0); // create_date
     push_u32(&mut buf, 0); // modify_date
     push_u32(&mut buf, 0); // backup_date

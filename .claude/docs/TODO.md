@@ -55,7 +55,7 @@ the comparators are the only coverage, and fixture tests pin the healthy
 path.
 
 Dec 27–Jan 1 (`dev`):
-- `hfsplus 0.8.0-dev`: Finder info (`user_info` / `finder_info`,
+- `hfsplus 0.8.0`: Finder info (`user_info` / `finder_info`,
   `SYMLINK_FILE_TYPE`, `SYMLINK_CREATOR`), catalog record `flags` and helpers
   (`FLAG_*`, `is_locked`, `has_attributes`, `has_security`, `has_date_added`),
   `VolumeAttributes` bitmask and header-derived `JournalState` /
@@ -67,11 +67,11 @@ Dec 27–Jan 1 (`dev`):
   system-fork B-tree overflow (CNID 4 & 8) and straddling-node reads (B1+B2),
   `ForkReader::with_overflow_extents` (Tier 1 #8), and multi-node / overflow /
   straddling `testutil` builders.
-- `apfs 0.6.1-dev`: `UF_COMPRESSED` gating for `decmpfs`, corrupt-header
+- `apfs 0.6.1`: `UF_COMPRESSED` gating for `decmpfs`, corrupt-header
   isolation in listings, `MAX_DECMPFS_XATTR_BYTES` (64 KiB) cap on data-stream
   `com.apple.decmpfs` attributes, and removing a duplicate catalog path
   resolution in `open_file`.
-- `udif 0.7.2-dev`: streaming whole-disk extraction (`decompress_all_to`,
+- `udif 0.7.2`: streaming whole-disk extraction (`decompress_all_to`,
   `extract_all_to`, `extract_all_to_file`, #34).
 
 ## Next: the anomaly channel
@@ -127,7 +127,7 @@ recovered count, and a test pins that asymmetry so it is not "fixed" by
 symmetry.
 
 **8. hfsplus `ForkReader` cannot see overflow extents** — **Done (in
-`hfsplus 0.8.0-dev`):** `ForkReader::with_overflow_extents` resolves overflow
+`hfsplus 0.8.0`):** `ForkReader::with_overflow_extents` resolves overflow
 extents lazily via the shared `ExtentMap` (with `O(log E)` segment lookup in
 `Read`), and `HfsVolume::open_file` calls it whenever inline descriptors do
 not cover `logical_size`.
@@ -288,7 +288,7 @@ counting allocator (heaptrack/valgrind were not available):
   dependents below: all three match only on error *strings*, so a new data-enum
   variant breaks them only where they match exhaustively.
 - `hfsplus::testutil` multi-node/overflow/straddling builders — **Done (in
-  `hfsplus 0.8.0-dev`):** `catalog_records_per_leaf`,
+  `hfsplus 0.8.0`):** `catalog_records_per_leaf`,
   `attributes_records_per_leaf`, `fragment_catalog_extents`,
   `fragment_attributes_extents`, `fragment_last_file_extents`, and `block_size`
   down to 512 bytes exercise index-node descent, overflow extents, and
@@ -390,7 +390,7 @@ anything: `tests/kdk.dmg` holds a real Apple-signed package.
 
 From `tools/hfs-edges/findings/25-crate-backlog.md` and `32-consolidation.md`
 (A2, B1, B2, C2, and the multi-node/overflow/straddling `testutil` builders
-landed in `hfsplus 0.8.0-dev`):
+landed in `hfsplus 0.8.0`):
 
 - **A1 / A3 — journal-replay overlay & CNID flagging:** opt-in read-only
   replay overlay (`ReplayMode::Committed` vs default `Home`) for dirty HFS+J
@@ -431,7 +431,7 @@ The 0.3.3 backport (`release/xara-0.3`, refreshed on
 `release/xara-0.3.3-refresh`) will **not** be published: archmeld gets an
 upgrade to the current xara line instead. Shipped: APFS volume enumeration
 (`volumes`, `open_volume` in `apfs 0.5.1`), `hfsplus` `volume_name()` and
-`/`-in-name handling (`hfsplus 0.6.0`). Landed on `dev` (`hfsplus 0.8.0-dev`):
+`/`-in-name handling (`hfsplus 0.6.0`). Landed on `dev` (`hfsplus 0.8.0`):
 Finder info on catalog records, `read_resource_fork*`, lazy extents loading
 with `total_blocks == 0` absent-fork gating, optional `decmpfs` feature, and
 `ForkReader::with_overflow_extents`. Once `0.8.0` ships, offer each project an
@@ -440,14 +440,14 @@ upgrade.
 ## From the dependent upgrade drafts (Dec 2026)
 
 Drafts are in `tools/dependent-prs/`. They were written against the 2026-12-18 release and have not been opened.
-- **Done (`hfsplus 0.8.0-dev`):** Finder info (`user_info`, `finder_info`) on
+- **Done (`hfsplus 0.8.0`):** Finder info (`user_info`, `finder_info`) on
   `CatalogFile` and `CatalogFolder`.
-- **Done (`hfsplus 0.8.0-dev`):** `HfsVolume::read_resource_fork` and
+- **Done (`hfsplus 0.8.0`):** `HfsVolume::read_resource_fork` and
   `read_resource_fork_by_id`.
-- **Done (`hfsplus 0.8.0-dev`):** `HfsVolume::open` loads the extents-overflow
+- **Done (`hfsplus 0.8.0`):** `HfsVolume::open` loads the extents-overflow
   B-tree lazily and treats `extents_file` / `attributes_file` as absent when
   `total_blocks == 0` (matching xnu, `fsck_hfs`, and Linux).
-- **Done (`hfsplus 0.8.0-dev`):** optional default-on `decmpfs` feature
+- **Done (`hfsplus 0.8.0`):** optional default-on `decmpfs` feature
   (`default-features = false` drops `cmpfs` and its codec crates).
 - **Done:** `wasm32-unknown-unknown` build verification completed.
 - **Open:** No crate declares `rust-version`. The effective floors are apfs 1.88 (`sha2` 0.11), xara 1.86, and hfsplus and cmpfs 1.85.

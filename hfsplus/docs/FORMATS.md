@@ -403,6 +403,28 @@ always sorts before valid ignorable-only filenames such as `"\u{200C}"`.
   accuracy; extraction callers such as `dpp` guard host paths.
 - **Catalog header `attributes` / `maxKeyLength`:** not strictly validated,
   matching xnu (Linux rejects non-canonical values).
+- **`treeDepth` and leaf `height`:** `btree::read_btree_header` stores
+  `tree_depth`, but descent validates only strictly decreasing `height`
+  (capped at `MAX_TREE_DEPTH = 16`) and `scan_leaves` checks
+  `kind == NODE_KIND_LEAF` without checking `height`, so trees with
+  inconsistent declared depth remain readable for forensic recovery.
+- **No allocation bitmap / cross-ownership check:** `volume.rs` parses
+  `allocation_file` but nothing reads the bitmap, so cross-linked extents or
+  extents into block 0 are served as data (matching xnu; only `fsck_hfs`
+  detects them in a second pass).
+- **Primary volume header only:** only offset 1024 (`VOLUME_HEADER_OFFSET`) is
+  read; the alternate volume header at `-1024` from the end is not checked
+  (matching xnu).
+- **Duplicate keys (catalog vs attributes):** `HfsVolume::list_directory`
+  rejects duplicate catalog path components via `check_unique_paths` (stricter
+  than xnu), whereas `attributes::list_names` has no uniqueness check and
+  preserves duplicate attribute keys (matching xnu's `listxattr`).
+- **CNID 5 / HFC not modeled:** bad-block extents (CNID 5) and Hot File
+  Clustering (`.hotfiles.btree`) have no special handling.
+- **`com.apple.system.Security` classification:** `cmpfs::classify_xattr`
+  classifies every attribute other than `com.apple.decmpfs` (and
+  `com.apple.ResourceFork` on compressed files) as `XattrKind::User`, so
+  `com.apple.system.Security` is reported as `XattrKind::User`.
 - **Not yet implemented:** file (`hlnk`/`hfs+`) and directory (`fdrp`/`MACS`)
   hard-link resolution (currently exposed as empty files), and Apple's frozen
   Unicode 3.2 NFD decomposition table for path lookups (precomposed lookups

@@ -78,9 +78,11 @@ archive.extract_main_partition_to_file("disk.raw")?;
 `extract_main_partition` builds the whole partition in memory.
 `extract_main_partition_to`, `extract_partition_to`, `extract_all_to` and the
 `*_to_file` methods stream instead: peak memory stays bounded by a block, or
-by a batch of about 64 MiB when the `parallel` feature decodes in parallel
-(whole-image `extract_all_to` / `extract_all_to_file` always stream
-sequentially to a seekable writer), whatever the output size.
+by batches of about 16 MiB (up to three in flight) when the `parallel` feature
+decodes a partition in parallel (whole-image `extract_all_to` /
+`extract_all_to_file` always stream sequentially to a seekable writer, bounded
+by a single compressed block of at most 64 MiB or a 64 KiB copy buffer),
+whatever the output size.
 
 ### Create DMG
 

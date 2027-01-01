@@ -9,9 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Internal `udif` pin follows `0.7.2-dev`.
-- Internal `dpp`, `hfsplus`, and `apfs` pins follow their 0.11.0-dev,
-  0.8.0-dev, and 0.6.1-dev bumps.
+- Internal `udif` pin follows `0.7.2-dev` (streaming whole-disk extraction:
+  `decompress_all_to`, `extract_all_to`, `extract_all_to_file`, `#34`).
+- Internal `dpp`, `hfsplus`, and `apfs` pins follow `0.11.0-dev`,
+  `0.8.0-dev` (Finder info, catalog `flags`, `VolumeAttributes` /
+  `JournalState`, optional `decmpfs`, lazy extents, resource forks,
+  `UF_COMPRESSED` gating, `key_compare_type` / empty-key ordering, header/key
+  checks, `com.apple.ResourceFork` routing, B-tree overflow/straddling nodes,
+  and `ForkReader::with_overflow_extents`), and `0.6.1-dev` (`UF_COMPRESSED`
+  gating, corrupt-header isolation, 64 KiB stream xattr cap, and avoiding
+  duplicate path resolution in `open_file`).
 
 ## [0.9.1] - 2026-12-27
 

@@ -48,8 +48,10 @@ default-on `decmpfs` feature — all pure Rust. Disable with
 |---|---|
 | **List directories** | Browse filesystem tree with names, sizes, timestamps |
 | **Read files** | Extract file contents into memory or stream to a writer |
-| **Streaming I/O** | `ForkReader` provides `Read+Seek` access without buffering |
-| **File metadata** | BSD permissions, Finder info (`user_info` / `finder_info`), creation/modification dates, fork info |
+| **Streaming I/O** | `ForkReader` provides `Read+Seek` access without buffering (including overflow extents via `ForkReader::with_overflow_extents`) |
+| **File metadata** | BSD permissions, catalog record `flags` (`is_locked`, `has_attributes`, `has_security`, `has_date_added`), Finder info (`user_info` / `finder_info`), creation/modification dates, fork info |
+| **Volume state** | `VolumeAttributes` bitmask and header-derived `journal_state()` with zero extra I/O |
+| **Multi-extent B-trees** | Lazy overflow-extent resolution for Catalog (CNID 4) and Attributes (CNID 8) B-trees, including straddling-node reads |
 | **Resource forks** | `read_resource_fork()` / `read_resource_fork_by_id()` on `HfsVolume` |
 | **Extended attributes** | Read one by name or list them all from the Attributes B-tree |
 | **decmpfs** | Transparently compressed files read as their contents (default-on `decmpfs` feature; disable with `default-features = false` to drop `cmpfs` and its codecs) |

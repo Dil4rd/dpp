@@ -54,6 +54,26 @@ negative — a corrupt key cannot exist in a healthy image — so unit tests on
 the comparators are the only coverage, and fixture tests pin the healthy
 path.
 
+Dec 27–Jan 1 (`dev`):
+- `hfsplus 0.8.0-dev`: Finder info (`user_info` / `finder_info`,
+  `SYMLINK_FILE_TYPE`, `SYMLINK_CREATOR`), catalog record `flags` and helpers
+  (`FLAG_*`, `is_locked`, `has_attributes`, `has_security`, `has_date_added`),
+  `VolumeAttributes` bitmask and header-derived `JournalState` /
+  `journal_state()` (A2), optional default-on `decmpfs` feature, lazy extents
+  loading with `total_blocks == 0` absent-fork gating and B-tree size checks,
+  `read_resource_fork` / `read_resource_fork_by_id`, `UF_COMPRESSED` gating
+  with corrupt-header isolation in listings, catalog `key_compare_type` and
+  empty-key ordering, header/key checks and `com.apple.ResourceFork` routing,
+  system-fork B-tree overflow (CNID 4 & 8) and straddling-node reads (B1+B2),
+  `ForkReader::with_overflow_extents` (Tier 1 #8), and multi-node / overflow /
+  straddling `testutil` builders.
+- `apfs 0.6.1-dev`: `UF_COMPRESSED` gating for `decmpfs`, corrupt-header
+  isolation in listings, `MAX_DECMPFS_XATTR_BYTES` (64 KiB) cap on data-stream
+  `com.apple.decmpfs` attributes, and removing a duplicate catalog path
+  resolution in `open_file`.
+- `udif 0.7.2-dev`: streaming whole-disk extraction (`decompress_all_to`,
+  `extract_all_to`, `extract_all_to_file`, #34).
+
 ## Next: the anomaly channel
 
 Design options, prior art and a staged proposal are in
@@ -122,19 +142,25 @@ Needs the type changes from step 2 of the sequencing, and the
   zero-length, epoch-stamped file. **The worst single site in apfs.**
 - `apfs/src/catalog.rs`, `apfs/src/lib.rs` — `_ => EntryKind::File`
   reports FIFOs, sockets and devices as regular files
-- `apfs/src/catalog.rs` — `from_utf8_lossy` plus truncation at the first
-  embedded NUL
+- `apfs/src/catalog.rs` — **partially done (apfs 0.6.0):** `drec_name_bytes`
+  now returns raw `&[u8]` without `from_utf8_lossy` (`lookup_drec` and
+  `NotADirectory` still format errors with `from_utf8_lossy`). Still open:
+  truncation at the first embedded NUL in `drec_name_bytes`.
 - `apfs/src/catalog.rs` — xattr length clamp (`value.len().min(4 + data_len)`) returns a short buffer as
   complete
 - `apfs/src/superblock.rs` — `max_file_systems` above 100 is clamped
   without a report (marked `PROVISIONAL(anomaly-channel)`; the on-disk array
-  has 100 slots, so no volume is hidden); lossy volume name
+  has 100 slots, so no volume is hidden); lossy volume name (`from_utf8_lossy`)
 - `apfs/src/lib.rs` — symlink target strips *all* trailing zeros
-- `apfs/src/lib.rs` `walk_level` — walk joins raw names, so a crafted `/` in an
-  APFS name yields an ambiguous path; dpp extraction then makes a stray
-  directory (the bug hfsplus 0.6 fixed)
-- `hfsplus/src/unicode.rs` — `from_utf16_lossy` on every filename the crate
-  emits; an odd-length name loses its trailing byte
+- `apfs/src/lib.rs` `walk_level` — **Done (apfs 0.6.0 / dpp 0.10.0):**
+  `WalkEntry` stores raw `components: Vec<Vec<u8>>`, `WalkEntry::path_str()`
+  fails loudly on `/` or invalid UTF-8, and `dpp` escapes host path components
+  injectively.
+- `hfsplus/src/unicode.rs` — **partially done (hfsplus 0.7.0):** catalog
+  entries now emit raw `Vec<u16>` (strict `name_str()` / `path_str()`;
+  `parse_catalog_key` checks `name_length * 2` bytes). Still open in the
+  utility helpers: `utf16_to_string` uses `from_utf16_lossy` (unused by volume
+  listing) and `utf16be_to_u16` drops a trailing odd byte via `as_chunks::<2>()`.
 - `udif/src/reader.rs` — partition `ID`/`Name`/`Attributes` default to
   `0`/`""`, and `0` collides with a real partition 0
 - `pbzx/src/cpio.rs` — `check: 0` for odc conflates "format has no
@@ -360,6 +386,36 @@ made public purely to reach them, pinning the internal layout in semver.
 Note the fixture already exists, so this is testable without acquiring
 anything: `tests/kdk.dmg` holds a real Apple-signed package.
 
+## Deferred hfsplus backlog (Dec 2026 audit)
+
+From `tools/hfs-edges/findings/25-crate-backlog.md` and `32-consolidation.md`
+(A2, B1, B2, C2, and the multi-node/overflow/straddling `testutil` builders
+landed in `hfsplus 0.8.0-dev`):
+
+- **A1 / A3 — journal-replay overlay & CNID flagging:** opt-in read-only
+  replay overlay (`ReplayMode::Committed` vs default `Home`) for dirty HFS+J
+  volumes, plus flagging `.journal` and `.journal_info_block` as system-hidden
+  by CNID (still listed, not suppressed).
+- **B4 — Unicode-3.2 `resolve_path`:** apply Apple's measured Unicode-3.2
+  decomposition (BMP only, excluding U+2000–U+2FFF and U+F900–U+FAFF; 3.2
+  combining-class reorder) with verbatim fallback. Stock NFD differs on 1,092
+  code points. Case folding already matches Apple on all 65,536 units.
+- **B3 — extent-past-EOF typed error policy:** decide explicitly and replace
+  the incidental `UnexpectedEof` when an extent lies past the backing end
+  (xnu silently truncates to 0; `fsck_hfs` flags `E_ExtEnt`).
+- **C1 — `treeDepth` / leaf-`height` warning:** waiting on the anomaly channel;
+  keep descent non-fatal so corrupt-header trees remain recoverable.
+- **C4 — alternate volume header check:** optional signal comparing primary vs
+  alternate VH at `-1024` from the end (primary remains authoritative, matching
+  xnu).
+- **C5 — special-file `EntryKind`, `rdev`, and date decoding:** batch with
+  Tier 2 / `#[non_exhaustive]` (keep raw fields alongside decoded values).
+- **C8 — HFS wrapper offset detection:** detect classic `'BD'` MDB and compute
+  `drAlBlSt * 512 + drEmbedExtent.startBlock * drAlBlkSiz`; requires an
+  explicit xnu (`H+`-only) vs Linux (`H+`/`HX`) decision.
+- **C9 — unrecognized attribute `recordType` parity:** `list_xattrs` lists the
+  name while `get_xattr` returns `CorruptedData` (xnu returns `ENOATTR`).
+
 ## External dependents
 
 Checked Dec 2026 against the crates.io reverse-dependency API. All three pin a
@@ -373,20 +429,28 @@ line that predates the input-hardening releases.
 
 The 0.3.3 backport (`release/xara-0.3`, refreshed on
 `release/xara-0.3.3-refresh`) will **not** be published: archmeld gets an
-upgrade to the current xara line instead. Landed on dev, unreleased: apfs volume
-enumeration (`volumes`, `open_volume`), hfsplus `volume_name()` and `/`-in-name
-handling. Deferred to hfsplus 0.6 (breaking for
-struct literals): Finder info on catalog records. Once those ship, offer each
-project an upgrade.
+upgrade to the current xara line instead. Shipped: APFS volume enumeration
+(`volumes`, `open_volume` in `apfs 0.5.1`), `hfsplus` `volume_name()` and
+`/`-in-name handling (`hfsplus 0.6.0`). Landed on `dev` (`hfsplus 0.8.0-dev`):
+Finder info on catalog records, `read_resource_fork*`, lazy extents loading
+with `total_blocks == 0` absent-fork gating, optional `decmpfs` feature, and
+`ForkReader::with_overflow_extents`. Once `0.8.0` ships, offer each project an
+upgrade.
 
 ## From the dependent upgrade drafts (Dec 2026)
 
 Drafts are in `tools/dependent-prs/`. They were written against the 2026-12-18 release and have not been opened.
-- hfsplus does not expose Finder info (type, creator, flags), so systemless keeps its raw catalog parse. Adding it is breaking for struct literals, so it goes in a minor release.
-- `HfsVolume` has no resource-fork reader.
-- `HfsVolume::open` always reads the extents-overflow header. It may fail when the extents file has zero blocks, as on small classic images. Unverified; check with a synthetic image.
-- wasm32: it is unknown whether `cmpfs` and `lzfse_rust` build there. systemless targets the browser. Check with `cargo check --target wasm32-unknown-unknown -p cmpfs`.
-- No crate declares `rust-version`. The effective floors are apfs 1.88 (`sha2` 0.11), xara 1.86, and hfsplus and cmpfs 1.85.
+- **Done (`hfsplus 0.8.0-dev`):** Finder info (`user_info`, `finder_info`) on
+  `CatalogFile` and `CatalogFolder`.
+- **Done (`hfsplus 0.8.0-dev`):** `HfsVolume::read_resource_fork` and
+  `read_resource_fork_by_id`.
+- **Done (`hfsplus 0.8.0-dev`):** `HfsVolume::open` loads the extents-overflow
+  B-tree lazily and treats `extents_file` / `attributes_file` as absent when
+  `total_blocks == 0` (matching xnu, `fsck_hfs`, and Linux).
+- **Done (`hfsplus 0.8.0-dev`):** optional default-on `decmpfs` feature
+  (`default-features = false` drops `cmpfs` and its codec crates).
+- **Done:** `wasm32-unknown-unknown` build verification completed.
+- **Open:** No crate declares `rust-version`. The effective floors are apfs 1.88 (`sha2` 0.11), xara 1.86, and hfsplus and cmpfs 1.85.
 
 ## Parked: raw images in dpp-tool
 

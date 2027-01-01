@@ -1,4 +1,5 @@
 use byteorder::{BigEndian, ReadBytesExt};
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::error::{HfsPlusError, Result};
@@ -32,12 +33,150 @@ pub struct ForkData {
     pub extents: [ExtentDescriptor; 8],
 }
 
+/// HFS+ volume header `attributes` bitmask (`core/hfs_format.h:591-622`).
+///
+/// Wraps the raw on-disk `u32` so callers can inspect every flag directly
+/// (including unknown or reserved bits via [`Self::bits`]) without losing
+/// information.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct VolumeAttributes(pub u32);
+
+impl VolumeAttributes {
+    /// `kHFSVolumeHardwareLockMask` (bit 7): volume locked by hardware.
+    pub const HARDWARE_LOCK: u32 = 1 << 7;
+    /// `kHFSVolumeUnmountedMask` (bit 8): volume was cleanly unmounted.
+    pub const UNMOUNTED: u32 = 1 << 8;
+    /// `kHFSVolumeSparedBlocksMask` (bit 9): volume has bad blocks spared.
+    pub const SPARED_BLOCKS: u32 = 1 << 9;
+    /// `kHFSVolumeNoCacheRequiredMask` (bit 10): do not cache volume blocks.
+    pub const NO_CACHE_REQUIRED: u32 = 1 << 10;
+    /// `kHFSBootVolumeInconsistentMask` (bit 11): boot volume inconsistent (System 7.6+).
+    pub const BOOT_INCONSISTENT: u32 = 1 << 11;
+    /// `kHFSCatalogNodeIDsReusedMask` (bit 12): catalog node IDs have wrapped/reused.
+    pub const CNIDS_REUSED: u32 = 1 << 12;
+    /// `kHFSVolumeJournaledMask` (bit 13): volume has a journal.
+    pub const JOURNALED: u32 = 1 << 13;
+    /// `kHFSVolumeInconsistentMask` (bit 14): serious inconsistencies detected at runtime.
+    pub const INCONSISTENT: u32 = 1 << 14;
+    /// `kHFSVolumeSoftwareLockMask` (bit 15): volume locked by software.
+    pub const SOFTWARE_LOCK: u32 = 1 << 15;
+    /// `kHFSExpandedTimesMask` (bit 29): expanded / non-Mac OS native timestamps.
+    pub const EXPANDED_TIMES: u32 = 1 << 29;
+    /// `kHFSContentProtectionMask` (bit 30): per-file content protection.
+    pub const CONTENT_PROTECTION: u32 = 1 << 30;
+    /// `kHFSUnusedNodeFixMask` (bit 31): unused Catalog B-tree nodes zero-filled.
+    pub const UNUSED_NODE_FIX: u32 = 1 << 31;
+
+    /// Construct from the raw on-disk `u32` word.
+    pub const fn new(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Return the raw on-disk `u32` word.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every bit in `mask` is set.
+    pub const fn contains(self, mask: u32) -> bool {
+        self.0 & mask == mask
+    }
+
+    /// Whether [`Self::JOURNALED`] (`kHFSVolumeJournaledMask`) is set.
+    pub const fn is_journaled(self) -> bool {
+        self.contains(Self::JOURNALED)
+    }
+
+    /// Whether [`Self::UNMOUNTED`] (`kHFSVolumeUnmountedMask`) is set.
+    pub const fn is_cleanly_unmounted(self) -> bool {
+        self.contains(Self::UNMOUNTED)
+    }
+
+    /// Whether [`Self::INCONSISTENT`] (`kHFSVolumeInconsistentMask`) is set.
+    pub const fn is_inconsistent(self) -> bool {
+        self.contains(Self::INCONSISTENT)
+    }
+}
+
+impl From<u32> for VolumeAttributes {
+    fn from(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl From<VolumeAttributes> for u32 {
+    fn from(attrs: VolumeAttributes) -> Self {
+        attrs.0
+    }
+}
+
+impl fmt::Debug for VolumeAttributes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const NAMED: &[(u32, &str)] = &[
+            (VolumeAttributes::HARDWARE_LOCK, "HARDWARE_LOCK"),
+            (VolumeAttributes::UNMOUNTED, "UNMOUNTED"),
+            (VolumeAttributes::SPARED_BLOCKS, "SPARED_BLOCKS"),
+            (VolumeAttributes::NO_CACHE_REQUIRED, "NO_CACHE_REQUIRED"),
+            (VolumeAttributes::BOOT_INCONSISTENT, "BOOT_INCONSISTENT"),
+            (VolumeAttributes::CNIDS_REUSED, "CNIDS_REUSED"),
+            (VolumeAttributes::JOURNALED, "JOURNALED"),
+            (VolumeAttributes::INCONSISTENT, "INCONSISTENT"),
+            (VolumeAttributes::SOFTWARE_LOCK, "SOFTWARE_LOCK"),
+            (VolumeAttributes::EXPANDED_TIMES, "EXPANDED_TIMES"),
+            (VolumeAttributes::CONTENT_PROTECTION, "CONTENT_PROTECTION"),
+            (VolumeAttributes::UNUSED_NODE_FIX, "UNUSED_NODE_FIX"),
+        ];
+        write!(f, "VolumeAttributes(0x{:08x}", self.0)?;
+        let mut first = true;
+        for &(mask, name) in NAMED {
+            if self.contains(mask) {
+                if first {
+                    write!(f, " [")?;
+                    first = false;
+                } else {
+                    write!(f, " | ")?;
+                }
+                write!(f, "{name}")?;
+            }
+        }
+        if !first {
+            write!(f, "]")?;
+        }
+        write!(f, ")")
+    }
+}
+
+/// Journal state derived solely from the [`VolumeHeader`] (zero extra I/O).
+///
+/// Reflects `attributes` ([`VolumeAttributes::JOURNALED`] and
+/// [`VolumeAttributes::UNMOUNTED`]) and `journal_info_block` only — it does
+/// not read the Journal Info Block or journal header, so it cannot detect an
+/// external journal or verify whether `journal_header.start == end` on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JournalState {
+    /// [`VolumeAttributes::JOURNALED`] is clear (any non-zero
+    /// `journal_info_block` is ignored, matching xnu).
+    None,
+    /// Journaled, `journal_info_block != 0`, and [`VolumeAttributes::UNMOUNTED`]
+    /// is set.
+    Clean,
+    /// Journaled, `journal_info_block != 0`, and [`VolumeAttributes::UNMOUNTED`]
+    /// is clear; on-disk home blocks may lag committed journal transactions.
+    DirtyReplayPending,
+    /// Journaled, but `journal_info_block == 0`. With
+    /// `last_mounted_version == 'HFSJ'` xnu fails early journal init (reads
+    /// block 0); with other values xnu searches the catalog for
+    /// `.journal_info_block` in `hfs_late_journal_init`.
+    InvalidInfoBlock,
+}
+
 /// The HFS+ Volume Header (512 bytes at offset 1024)
 #[derive(Debug, Clone)]
 pub struct VolumeHeader {
     pub signature: u16,
     pub version: u16,
-    pub attributes: u32,
+    pub attributes: VolumeAttributes,
     pub last_mounted_version: u32,
     pub journal_info_block: u32,
     pub create_date: u32,
@@ -61,7 +200,9 @@ pub struct VolumeHeader {
     pub catalog_file: ForkData,
     pub attributes_file: ForkData,
     pub startup_file: ForkData,
-    /// true if this is HFSX (case-sensitive)
+    /// `true` when the volume signature is `'HX'` (HFSX). Case sensitivity
+    /// also requires `key_compare_type == btree::KEY_COMPARE_BINARY` (`0xBC`)
+    /// in the catalog B-tree header; see [`crate::catalog::is_case_sensitive`].
     pub is_hfsx: bool,
 }
 
@@ -94,19 +235,17 @@ impl VolumeHeader {
         reader.seek(SeekFrom::Start(VOLUME_HEADER_OFFSET))?;
 
         let signature = reader.read_u16::<BigEndian>()?;
-        let is_hfsx = match signature {
-            HFS_PLUS_SIGNATURE => false,
-            HFSX_SIGNATURE => true,
-            _ => return Err(HfsPlusError::InvalidSignature(signature)),
+        let version = reader.read_u16::<BigEndian>()?;
+        let is_hfsx = match (signature, version) {
+            (HFS_PLUS_SIGNATURE, HFS_PLUS_VERSION) => false,
+            (HFSX_SIGNATURE, HFSX_VERSION) => true,
+            (HFS_PLUS_SIGNATURE | HFSX_SIGNATURE, v) => {
+                return Err(HfsPlusError::UnsupportedVersion(v));
+            }
+            (s, _) => return Err(HfsPlusError::InvalidSignature(s)),
         };
 
-        let version = reader.read_u16::<BigEndian>()?;
-        match version {
-            HFS_PLUS_VERSION | HFSX_VERSION => {}
-            _ => return Err(HfsPlusError::UnsupportedVersion(version)),
-        }
-
-        let attributes = reader.read_u32::<BigEndian>()?;
+        let attributes = VolumeAttributes(reader.read_u32::<BigEndian>()?);
         let last_mounted_version = reader.read_u32::<BigEndian>()?;
         let journal_info_block = reader.read_u32::<BigEndian>()?;
         let create_date = reader.read_u32::<BigEndian>()?;
@@ -177,6 +316,23 @@ impl VolumeHeader {
             is_hfsx,
         })
     }
+
+    /// Journal state derived solely from this volume header (no extra I/O).
+    ///
+    /// Does not read the Journal Info Block or journal header, so it cannot
+    /// distinguish an external journal or confirm `journal_header.start == end`
+    /// on disk.
+    pub fn journal_state(&self) -> JournalState {
+        if !self.attributes.is_journaled() {
+            JournalState::None
+        } else if self.journal_info_block == 0 {
+            JournalState::InvalidInfoBlock
+        } else if self.attributes.is_cleanly_unmounted() {
+            JournalState::Clean
+        } else {
+            JournalState::DirtyReplayPending
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,5 +375,176 @@ mod tests {
                 .expect("a power-of-two block size of at least 512 is valid");
             assert_eq!(header.block_size, block_size);
         }
+    }
+
+    #[test]
+    fn parse_rejects_mismatched_signature_and_version_pairs() {
+        let with_sig_ver = |sig: u16, ver: u16| {
+            let mut img = image_with_block_size(4096);
+            let vh = VOLUME_HEADER_OFFSET as usize;
+            img[vh..vh + 2].copy_from_slice(&sig.to_be_bytes());
+            img[vh + 2..vh + 4].copy_from_slice(&ver.to_be_bytes());
+            img
+        };
+
+        let hplus = VolumeHeader::parse(&mut Cursor::new(with_sig_ver(
+            HFS_PLUS_SIGNATURE,
+            HFS_PLUS_VERSION,
+        )))
+        .unwrap();
+        assert!(!hplus.is_hfsx);
+
+        let hfsx =
+            VolumeHeader::parse(&mut Cursor::new(with_sig_ver(HFSX_SIGNATURE, HFSX_VERSION)))
+                .unwrap();
+        assert!(hfsx.is_hfsx);
+
+        assert!(matches!(
+            VolumeHeader::parse(&mut Cursor::new(with_sig_ver(
+                HFS_PLUS_SIGNATURE,
+                HFSX_VERSION
+            ))),
+            Err(HfsPlusError::UnsupportedVersion(HFSX_VERSION))
+        ));
+        assert!(matches!(
+            VolumeHeader::parse(&mut Cursor::new(with_sig_ver(
+                HFSX_SIGNATURE,
+                HFS_PLUS_VERSION
+            ))),
+            Err(HfsPlusError::UnsupportedVersion(HFS_PLUS_VERSION))
+        ));
+    }
+
+    #[test]
+    fn volume_attributes_constants_helpers_and_debug() {
+        let expected = [
+            (VolumeAttributes::HARDWARE_LOCK, 1 << 7, "HARDWARE_LOCK"),
+            (VolumeAttributes::UNMOUNTED, 1 << 8, "UNMOUNTED"),
+            (VolumeAttributes::SPARED_BLOCKS, 1 << 9, "SPARED_BLOCKS"),
+            (
+                VolumeAttributes::NO_CACHE_REQUIRED,
+                1 << 10,
+                "NO_CACHE_REQUIRED",
+            ),
+            (
+                VolumeAttributes::BOOT_INCONSISTENT,
+                1 << 11,
+                "BOOT_INCONSISTENT",
+            ),
+            (VolumeAttributes::CNIDS_REUSED, 1 << 12, "CNIDS_REUSED"),
+            (VolumeAttributes::JOURNALED, 1 << 13, "JOURNALED"),
+            (VolumeAttributes::INCONSISTENT, 1 << 14, "INCONSISTENT"),
+            (VolumeAttributes::SOFTWARE_LOCK, 1 << 15, "SOFTWARE_LOCK"),
+            (VolumeAttributes::EXPANDED_TIMES, 1 << 29, "EXPANDED_TIMES"),
+            (
+                VolumeAttributes::CONTENT_PROTECTION,
+                1 << 30,
+                "CONTENT_PROTECTION",
+            ),
+            (
+                VolumeAttributes::UNUSED_NODE_FIX,
+                1 << 31,
+                "UNUSED_NODE_FIX",
+            ),
+        ];
+        for (mask, bit, name) in expected {
+            assert_eq!(mask, bit, "{name}");
+            let attrs = VolumeAttributes::new(mask);
+            assert_eq!(attrs.bits(), mask);
+            assert!(attrs.contains(mask));
+            assert_eq!(VolumeAttributes::from(mask), attrs);
+            assert_eq!(u32::from(attrs), mask);
+            assert_eq!(
+                format!("{attrs:?}"),
+                format!("VolumeAttributes(0x{mask:08x} [{name}])")
+            );
+        }
+
+        assert_eq!(
+            format!("{:?}", VolumeAttributes::default()),
+            "VolumeAttributes(0x00000000)"
+        );
+        let jcrash = VolumeAttributes(0x8000_2000);
+        assert!(jcrash.is_journaled());
+        assert!(!jcrash.is_cleanly_unmounted());
+        assert!(!jcrash.is_inconsistent());
+        assert!(jcrash.contains(VolumeAttributes::JOURNALED | VolumeAttributes::UNUSED_NODE_FIX));
+        assert!(!jcrash.contains(VolumeAttributes::JOURNALED | VolumeAttributes::UNMOUNTED));
+        assert_eq!(
+            format!("{jcrash:?}"),
+            "VolumeAttributes(0x80002000 [JOURNALED | UNUSED_NODE_FIX])"
+        );
+
+        let with_unknown = VolumeAttributes(VolumeAttributes::INCONSISTENT | 0x0000_0001);
+        assert!(with_unknown.is_inconsistent());
+        assert_eq!(with_unknown.bits(), 0x0000_4001);
+        assert_eq!(
+            format!("{with_unknown:?}"),
+            "VolumeAttributes(0x00004001 [INCONSISTENT])"
+        );
+    }
+
+    #[test]
+    fn volume_header_journal_state_truth_table() {
+        let parse_with = |attrs: u32, jib: u32| {
+            let mut img = image_with_block_size(4096);
+            let vh = VOLUME_HEADER_OFFSET as usize;
+            img[vh + 4..vh + 8].copy_from_slice(&attrs.to_be_bytes());
+            img[vh + 12..vh + 16].copy_from_slice(&jib.to_be_bytes());
+            VolumeHeader::parse(&mut Cursor::new(img)).unwrap()
+        };
+
+        // Clean non-journaled.
+        let h = parse_with(VolumeAttributes::UNMOUNTED, 0);
+        assert_eq!(h.journal_state(), JournalState::None);
+        assert!(h.attributes.is_cleanly_unmounted());
+        assert!(!h.attributes.is_journaled());
+
+        // Non-journaled with stale journal_info_block pointer.
+        let h = parse_with(VolumeAttributes::UNMOUNTED, 2);
+        assert_eq!(h.journal_state(), JournalState::None);
+
+        // Unclean non-journaled.
+        let h = parse_with(0, 0);
+        assert_eq!(h.journal_state(), JournalState::None);
+        assert!(!h.attributes.is_cleanly_unmounted());
+
+        // Clean journaled.
+        let h = parse_with(
+            VolumeAttributes::UNUSED_NODE_FIX
+                | VolumeAttributes::JOURNALED
+                | VolumeAttributes::UNMOUNTED,
+            2,
+        );
+        assert_eq!(h.journal_state(), JournalState::Clean);
+
+        // Dirty journaled (matches 01-jcrash.img: 0x8000_2000, jib = 2).
+        let h = parse_with(0x8000_2000, 2);
+        assert_eq!(h.journal_state(), JournalState::DirtyReplayPending);
+        assert!(h.attributes.is_journaled());
+        assert!(!h.attributes.is_cleanly_unmounted());
+
+        // Journaled with missing journal_info_block pointer (both unmounted states).
+        for attrs in [
+            VolumeAttributes::JOURNALED,
+            VolumeAttributes::JOURNALED | VolumeAttributes::UNMOUNTED,
+        ] {
+            let h = parse_with(attrs, 0);
+            assert_eq!(h.journal_state(), JournalState::InvalidInfoBlock);
+        }
+
+        // INCONSISTENT is orthogonal to JournalState.
+        let h = parse_with(
+            VolumeAttributes::JOURNALED
+                | VolumeAttributes::UNMOUNTED
+                | VolumeAttributes::INCONSISTENT,
+            2,
+        );
+        assert_eq!(h.journal_state(), JournalState::Clean);
+        assert!(h.attributes.is_inconsistent());
+
+        let h = parse_with(VolumeAttributes::INCONSISTENT, 0);
+        assert_eq!(h.journal_state(), JournalState::None);
+        assert!(h.attributes.is_inconsistent());
     }
 }

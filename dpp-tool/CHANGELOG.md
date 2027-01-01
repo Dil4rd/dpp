@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.9.2] - 2027-01-01
+
+### Changed
+
+- Internal `udif` pin follows `0.7.2` (streaming whole-disk extraction:
+  `decompress_all_to`, `extract_all_to`, `extract_all_to_file`, `#34`).
+- Internal `dpp`, `hfsplus`, and `apfs` pins follow `0.11.0`,
+  `0.8.0` (Finder info, catalog `flags`, `VolumeAttributes` /
+  `JournalState`, optional `decmpfs`, lazy extents, resource forks,
+  `UF_COMPRESSED` gating, `key_compare_type` / empty-key ordering, header/key
+  checks, `com.apple.ResourceFork` routing, B-tree overflow/straddling nodes,
+  and `ForkReader::with_overflow_extents`), and `0.6.1` (`UF_COMPRESSED`
+  gating, corrupt-header isolation, 64 KiB stream xattr cap, and avoiding
+  duplicate path resolution in `open_file`).
+
 ## [0.9.1] - 2026-12-27
 
 ### Changed

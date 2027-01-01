@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2027-01-01
+
+### Added
+
+- `catalog::UF_COMPRESSED` and `InodeVal::has_compressed_flag`.
+- `MAX_DECMPFS_XATTR_BYTES` (64 KiB): caps data-stream `com.apple.decmpfs`
+  attributes before buffering, matching `hfsplus`.
+
+### Fixed
+
+- Gate transparent decompression, `FileStat::compression`, listed sizes, and
+  `list_xattrs` / `list_xattrs_by_oid` classification on regular files carrying
+  `UF_COMPRESSED`, matching macOS (`bsd/kern/decmpfs.c`). Unflagged files,
+  directories, and special files ignore `com.apple.decmpfs` and treat it (and
+  `com.apple.ResourceFork`) as `XattrKind::User`.
+- Isolate corrupt `com.apple.decmpfs` headers during `list_directory` and
+  `walk` (degrading to `inode.size()` so siblings stay listable) while
+  keeping `stat`, `read_file*`, `open_file`, and structural/limit errors
+  strict.
+- Read only the 16-byte header of a data-stream `com.apple.decmpfs` attribute
+  during listings, `stat`, and `open_file`, and reject streams exceeding
+  `MAX_DECMPFS_XATTR_BYTES` with `CorruptedData`.
+- Avoid a duplicate catalog path resolution in `open_file`.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

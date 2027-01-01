@@ -35,8 +35,9 @@ Parse HFS+ / HFSX volumes from raw disk images on any platform — no kernel dri
 | Generic `Read+Seek` | ✓ | ❌ | ❌ |
 | Minimal dependencies\* | ✓ | ❌ | ❌ |
 
-\* `byteorder`, `thiserror`, and [`cmpfs`](../cmpfs) for decmpfs — all pure
-Rust. No FFI, no system libs.
+\* `byteorder` and `thiserror`, plus optional [`cmpfs`](../cmpfs) for the
+default-on `decmpfs` feature — all pure Rust. Disable with
+`default-features = false` if you only read raw forks. No FFI, no system libs.
 
 > **Example:** macOS Kernel Debug Kit DMGs contain HFSX (case-sensitive HFS+) partitions.
 > Most Rust HFS libraries can't read case-sensitive volumes — hfsplus handles both.
@@ -47,10 +48,13 @@ Rust. No FFI, no system libs.
 |---|---|
 | **List directories** | Browse filesystem tree with names, sizes, timestamps |
 | **Read files** | Extract file contents into memory or stream to a writer |
-| **Streaming I/O** | `ForkReader` provides `Read+Seek` access without buffering |
-| **File metadata** | BSD permissions, creation/modification dates, fork info |
+| **Streaming I/O** | `ForkReader` provides `Read+Seek` access without buffering (including overflow extents via `ForkReader::with_overflow_extents`) |
+| **File metadata** | BSD permissions, catalog record `flags` (`is_locked`, `has_attributes`, `has_security`, `has_date_added`), Finder info (`user_info` / `finder_info`), creation/modification dates, fork info |
+| **Volume state** | `VolumeAttributes` bitmask and header-derived `journal_state()` with zero extra I/O |
+| **Multi-extent B-trees** | Lazy overflow-extent resolution for Catalog (CNID 4) and Attributes (CNID 8) B-trees, including straddling-node reads |
+| **Resource forks** | `read_resource_fork()` / `read_resource_fork_by_id()` on `HfsVolume` |
 | **Extended attributes** | Read one by name or list them all from the Attributes B-tree |
-| **decmpfs** | Transparently compressed files read as their contents, not as nothing |
+| **decmpfs** | Transparently compressed files read as their contents (default-on `decmpfs` feature; disable with `default-features = false` to drop `cmpfs` and its codecs) |
 | **Recursive walk** | Walk entire filesystem tree with full paths |
 | **Path resolution** | Navigate by Unix-style paths (`/Library/Extensions/foo.kext`); a `/` in a name is `:` in a path, as on macOS |
 | **Volume name** | `volume_name()` reads it from the root folder thread record |
@@ -134,6 +138,35 @@ println!("Owner: {}", stat.permissions.owner_id);
 println!("Mode: {:o}", stat.permissions.mode);
 println!("Resource fork: {} bytes", stat.resource_fork_size);
 ```
+
+## Migrating from 0.2
+
+- **Raw UTF-16 entry names (0.7+):** `DirEntry::name`, `catalog::DirRecord::name`,
+  and `CatalogThread::node_name` are `Vec<u16>` instead of `String`, and
+  `WalkEntry::components` is `Vec<Vec<u16>>` instead of `path: String`. Use
+  `name_str()` / `path_str()` for strict decoding or `String::from_utf16_lossy`
+  if you want replacement characters. Use `catalog::lookup_catalog_utf16` for
+  raw UTF-16 lookups, or `catalog::list_directory_records` to get full catalog
+  records in one scan without per-file lookups.
+- **Resource-fork overflow fix (0.5+):** `extents::read_fork_data` now takes
+  `fork_type` (`FORK_TYPE_DATA` or `FORK_TYPE_RESOURCE`); 0.2.4 gave resource
+  forks the data fork's overflow extents.
+- **Optional extents B-tree & overflow support (0.8+):**
+  `extents::read_fork_data` takes `Option<&BTreeHeaderRecord>` and
+  `HfsVolume::open` loads the extents overflow B-tree lazily on first overflow
+  lookup (including for catalog/attributes B-trees and `HfsVolume::open_file`),
+  treating `extents_file` (and `attributes_file`) as absent when
+  `total_blocks == 0` (matching xnu and Linux). Pass `None` when a volume has
+  no Extents Overflow file. `BTreeHeaderRecord` stores resolved extent state
+  privately (use `btree::read_btree_header` or
+  `btree::read_btree_header_with_extents` instead of struct literals), and
+  `extents::ForkReader::with_overflow_extents` streams fragmented forks.
+- **Finder info & resource forks (0.8+):** `CatalogFile` and `CatalogFolder`
+  expose `user_info` (`FileInfo` / `FolderInfo`) and `finder_info: [u8; 16]`,
+  and `HfsVolume` provides `read_resource_fork` / `read_resource_fork_by_id`.
+- **Zero-codec builds (0.8+):** disable default features
+  (`default-features = false`) to drop the `cmpfs` dependency tree when reading
+  raw forks only.
 
 ## Documentation
 

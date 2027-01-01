@@ -219,6 +219,28 @@ impl DmgArchive {
         self.reader.decompress_all()
     }
 
+    /// Stream all partitions as a raw disk image to a seekable writer.
+    ///
+    /// Peak memory is bounded by a single compressed block (at most 64 MiB) or
+    /// a 64 KiB copy buffer for uncompressed runs. The output is bounded by
+    /// `max_output`, not `max_in_memory`.
+    ///
+    /// `writer` is expected to be empty or zeroed from its current position;
+    /// see [`DmgReader::decompress_all_to`] for details.
+    pub fn extract_all_to<W: std::io::Write + std::io::Seek>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<u64> {
+        self.reader.decompress_all_to(writer)
+    }
+
+    /// Extract all partitions as a raw disk image to a file, streaming it as
+    /// [`Self::extract_all_to`] does. A partly written file is removed on
+    /// error.
+    pub fn extract_all_to_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        stream_to_file(path.as_ref(), |out| self.reader.decompress_all_to(out))
+    }
+
     /// Stream a partition to a writer.
     ///
     /// The partition is never assembled in memory: peak memory is bounded by a

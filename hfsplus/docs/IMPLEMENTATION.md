@@ -28,7 +28,11 @@ Node layout:
 
 ## Extent overflow
 
-Files with more than 8 extents store additional extent records in the extents overflow B-tree. The key is (fork type, file ID, start block). When reading a file, you must check if the inline extents cover the full logical size — if not, look up overflow records.
+Files with more than 8 extents store additional extent records in the extents overflow B-tree. The key is `(fork type, file ID, start block)`. When reading a file, you must check if the inline extents cover the full logical size — if not, look up overflow records.
+
+- **System-fork B-tree overflow:** The Extents Overflow B-tree (CNID 3) is always read strictly from its 8 inline extent descriptors (matching xnu and `fsck_hfs`). Catalog (CNID 4) and Attributes (CNID 8) B-trees resolve overflow extents lazily from CNID 3 via the shared `ExtentMap` (`extent_map.rs`) on the first node read past inline coverage, capped at `extents::MAX_FORK_EXTENTS` (65,536 descriptors). Callers that build headers directly can use `btree::read_btree_header_with_extents` or `BTreeHeaderRecord::resolve_overflow_extents`.
+- **Straddling B-tree nodes:** `btree::read_node` reads through `ExtentMap::read_exact_at`, taking a single `seek` + `read_exact` fast path when a node fits inside one contiguous extent and reading piece-by-piece across boundaries when a node straddles non-adjacent extents.
+- **`ForkReader::with_overflow_extents`:** `ForkReader::new` maps only the 8 inline extents. `ForkReader::with_overflow_extents` resolves overflow extents into the same `ExtentMap` when inline coverage is smaller than `fork.logical_size`, giving `O(log E)` segment lookup (`partition_point`) during `Read`. `HfsVolume::open_file` uses it automatically whenever inline descriptors do not cover the fork.
 
 ## Unicode key comparison
 

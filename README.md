@@ -18,7 +18,7 @@ DMG (UDIF) → HFS+ or APFS filesystem → PKG installer (XAR) → Payload (PBZX
 
 - **Full pipeline** — single API call goes from `.dmg` file to extracted files
 - **Cross-platform** — works on Linux, macOS, and Windows
-- **All Apple compression formats** — LZFSE, LZVN, LZBITMAP, XZ, Zlib, Bzip2
+- **All Apple compression formats** — LZFSE, LZVN, LZBITMAP, XZ, Zlib, Bzip2, ADC (`UDCO`, read-only)
 - **Transparent compression** — `decmpfs` files on HFS+ and APFS read as their contents, not as nothing
 - **Bounded memory** — the default temp-file mode keeps the partition on disk and peaked at 57–89 MB RSS on the images measured (0.7–0.8 GB with `--in-memory`); header-only commands stay near 5 MB. See [Memory and Time](#memory-and-time)
 - **Sealed APFS** — macOS System volumes and cryptexes are read and verified against their seal (`--no-verify-seal` to skip); the `apfs` crate lists and opens every volume in a container
@@ -89,14 +89,14 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-dpp = "0.10"
+dpp = "0.11"
 ```
 
 For faster PBZX payload extraction with multi-threaded decompression:
 
 ```toml
 [dependencies]
-dpp = { version = "0.10", features = ["parallel"] }
+dpp = { version = "0.11", features = ["parallel"] }
 ```
 
 Open a DMG and list the root directory (auto-detects HFS+ or APFS):
@@ -265,11 +265,11 @@ Each crate is published independently and can be used on its own:
 
 | Crate | Description |
 |-------|-------------|
-| [`udif`](udif/) | Apple DMG (UDIF) disk images — read & write with LZFSE/XZ/Zlib/Bzip2 |
+| [`udif`](udif/) | Apple DMG (UDIF) disk images — read & write with LZFSE/XZ/Zlib/Bzip2, plus read-only ADC (`UDCO`) |
 | [`hfsplus`](hfsplus/) | HFS+ and HFSX filesystem — B-tree traversal, extent overflow, Unicode, xattrs |
 | [`xara`](xara/) | XAR archives and macOS PKG installers — TOC parsing, payload extraction |
 | [`pbzx`](pbzx/) | PBZX streaming archives — every `pbz?` codec (LZMA, LZFSE, LZBITMAP, zlib, LZ4), CPIO read/write |
-| [`apple-aar`](apple-aar/) | Apple Archive (`.aar`, `AA01`/`YAA1`) streaming entry reader, on `pbzx`; not yet wired into `dpp` |
+| [`apple-aar`](apple-aar/) | Apple Archive (`.aar`, `AA01`/`YAA1`) streaming entry reader, on `pbzx` (wired into `dpp` and `dpp-tool payload`) |
 | [`apfs`](apfs/) | APFS containers and volumes — checksums, object maps, catalog B-trees, xattrs |
 | [`cmpfs`](cmpfs/) | decmpfs transparent compression — zlib, LZVN, LZFSE, stored blocks |
 | [`apple-lzbitmap`](apple-lzbitmap/) | Apple LZBITMAP decoder — strict, `no_std`, zero dependencies |

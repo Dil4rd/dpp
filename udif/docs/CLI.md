@@ -90,7 +90,7 @@ Done!
 
 ### extract-all
 
-Extract the complete disk image (all partitions).
+Extract the complete disk image (all partitions), streaming directly to `<output-file>` via `extract_all_to_file` without buffering the whole image in memory.
 
 ```bash
 udif-tool extract-all <dmg-file> <output-file>

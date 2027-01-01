@@ -202,3 +202,60 @@ fn test_volume_name_matches_root_folder_record() {
     let mut hfs = HfsVolume::open(std::io::BufReader::new(file)).unwrap();
     assert_eq!(hfs.volume_name().unwrap(), name);
 }
+
+/// Requires ../tests/hfsp.raw fixture. Run with `cargo test -- --ignored`.
+///
+/// Verifies Finder metadata parsing against a real macOS-written HFS+ volume:
+/// symlinks carry `kSymLinkFileType` (`'slnk'`) and `kSymLinkCreator`
+/// (`'rhap'`) in `CatalogFile::user_info` (`core/hfs_format.h`).
+#[test]
+#[ignore]
+fn test_real_volume_finder_info() {
+    let (mut reader, vol, catalog_header) = open_hfsp();
+
+    let mut stack = vec![CNID_ROOT_FOLDER];
+    let mut symlinks = 0usize;
+    while let Some(parent) = stack.pop() {
+        let records = list_directory_records(&mut reader, &vol, &catalog_header, parent).unwrap();
+        for dir_rec in records {
+            match dir_rec.record {
+                CatalogRecord::Folder(ref folder) => stack.push(folder.folder_id),
+                CatalogRecord::File(ref file)
+                    if file.permissions.file_mode & 0o170000 == 0o120000 =>
+                {
+                    assert_eq!(
+                        file.user_info.file_type,
+                        SYMLINK_FILE_TYPE,
+                        "symlink CNID {} ({:?}) should carry 'slnk' file_type",
+                        file.file_id,
+                        dir_rec.name_str()
+                    );
+                    assert_eq!(
+                        file.user_info.file_creator,
+                        SYMLINK_CREATOR,
+                        "symlink CNID {} ({:?}) should carry 'rhap' file_creator",
+                        file.file_id,
+                        dir_rec.name_str()
+                    );
+                    symlinks += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(symlinks > 0, "hfsp.raw should contain symlinks");
+
+    let Some(CatalogRecord::File(icon)) = lookup_catalog(
+        &mut reader,
+        &vol,
+        &catalog_header,
+        CNID_ROOT_FOLDER,
+        ".VolumeIcon.icns",
+    )
+    .unwrap() else {
+        panic!(".VolumeIcon.icns should exist on hfsp.raw");
+    };
+    assert_eq!(icon.data_fork.logical_size, 72_059);
+    // Just verify the parsed metadata is readable without asserting speculative flags.
+    let _ = (icon.user_info, icon.finder_info);
+}

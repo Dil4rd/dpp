@@ -5,6 +5,124 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2027-01-01
+
+### Added
+
+- `RESOURCE_FORK_XATTR_NAME` (`"com.apple.ResourceFork"`).
+- `btree::KEY_COMPARE_CASE_FOLDING` (`0xCF`), `btree::KEY_COMPARE_BINARY`
+  (`0xBC`), and `catalog::is_case_sensitive`.
+- `catalog::FileInfo` (`FndrFileInfo`), `catalog::FolderInfo` (`FndrDirInfo`),
+  `catalog::SYMLINK_FILE_TYPE`, `catalog::SYMLINK_CREATOR`,
+  `catalog::UF_COMPRESSED`, and `CatalogFile::has_compressed_flag`; parsed into
+  `CatalogFile` and `CatalogFolder` as `user_info` and `finder_info: [u8; 16]`.
+- `catalog::FLAG_FILE_LOCKED` (`0x0001`), `catalog::FLAG_THREAD_EXISTS`
+  (`0x0002`), `catalog::FLAG_HAS_ATTRIBUTES` (`0x0004`),
+  `catalog::FLAG_HAS_SECURITY` (`0x0008`), `catalog::FLAG_HAS_FOLDER_COUNT`
+  (`0x0010`), `catalog::FLAG_HAS_LINK_CHAIN` (`0x0020`),
+  `catalog::FLAG_HAS_CHILD_LINK` (`0x0040`), and `catalog::FLAG_HAS_DATE_ADDED`
+  (`0x0080`), plus helper methods `is_locked` (`CatalogFile` and `FileStat`;
+  returns `false` for directories on `FileStat` to match macOS's folder
+  exemption), `has_attributes`, `has_security`, and `has_date_added` on
+  `CatalogFile`, `CatalogFolder`, and `FileStat`.
+- `HfsVolume::read_resource_fork` and `HfsVolume::read_resource_fork_by_id`
+  read a file's raw resource fork with `max_in_memory` and short-read checks.
+- Default-on `decmpfs` Cargo feature gating `cmpfs` (`default-features = false`
+  drops `cmpfs` and its codec crates for raw-fork readers, gating
+  `Compression*`, `XattrKind`, `XattrEntry`, `MAX_DECMPFS_XATTR_BYTES`,
+  `FileStat::compression`, `HfsPlusError::Compression`, and
+  `HfsVolume::list_xattrs*`).
+- `VolumeAttributes` bitmask newtype (wrapping the 12 documented
+  `core/hfs_format.h` volume attribute bits with `new`, `bits`, `contains`,
+  `is_journaled`, `is_cleanly_unmounted`, `is_inconsistent`, `From`/`Into<u32>`,
+  and flag-naming `Debug`), `#[non_exhaustive] JournalState` (`None`, `Clean`,
+  `DirtyReplayPending`, `InvalidInfoBlock`), and `VolumeHeader::journal_state` /
+  `HfsVolume::journal_state` (derived strictly from the header with no extra
+  I/O; `HfsVolume::open` stays non-fatal on dirty volumes).
+- `btree::read_btree_header_with_extents`,
+  `BTreeHeaderRecord::resolve_overflow_extents`,
+  `extents::ForkReader::with_overflow_extents`, and
+  `extents::MAX_FORK_EXTENTS` (65,536).
+- `testutil::HfsPlusImageBuilder`: `add_file_with_resource_fork`,
+  `add_file_with_finder_info`, `set_last_file_finder_info`,
+  `set_last_file_dates`, `set_last_file_owner_flags`, `set_last_file_flags`,
+  `add_folder`, `set_last_folder_finder_info`, `set_last_folder_flags`,
+  `without_extents_file`, `volume_attributes`, `journal_info_block`,
+  `catalog_records_per_leaf`, `attributes_records_per_leaf`,
+  `fragment_catalog_extents`, `fragment_attributes_extents`, and
+  `fragment_last_file_extents` (plus `block_size` down to 512 bytes for
+  multi-block and straddling nodes).
+- "Migrating from 0.2" section in `README.md`.
+
+### Changed
+
+- **Breaking:** `BTreeHeaderRecord` stores resolved extent state privately
+  (struct-literal construction is no longer supported; construct via
+  `btree::read_btree_header` or `btree::read_btree_header_with_extents`).
+- **Breaking:** `VolumeHeader::attributes` changed from `u32` to
+  `VolumeAttributes`.
+- **Breaking:** `CatalogFile` and `CatalogFolder` gain `user_info` and
+  `finder_info` fields.
+- **Breaking:** `CatalogFile`, `CatalogFolder`, and `FileStat` gain
+  `flags: u16` (the raw catalog record `flags` word). Extended attribute
+  APIs (`list_xattrs*`, `get_xattr*`) remain ungated on `FLAG_HAS_ATTRIBUTES`
+  and `FLAG_HAS_SECURITY` for forensic visibility.
+- **Breaking:** `extents::read_fork_data` now accepts
+  `Option<&BTreeHeaderRecord>` for `extents_btree`; `None` reads inline extents
+  only.
+- `HfsVolume::open` loads the extents overflow B-tree lazily on first overflow
+  lookup and treats `extents_file` and `attributes_file` as absent when
+  `total_blocks == 0` (matching xnu, `fsck_hfs`, and Linux) instead of reading
+  it eagerly in `open`.
+- `btree::read_btree_header` rejects B-tree forks with `total_blocks == 0` (for
+  mandatory/direct reads), `logical_size < 512`, or
+  `logical_size > total_blocks * block_size` (matching xnu and Linux) with
+  `InvalidBTree`.
+- `HfsVolume::open` rejects `catalog_btree_header.root_node == 0` with
+  `InvalidBTree`.
+- `VolumeHeader::parse` requires exact `(H+, 4)` or `(HX, 5)` signature/version
+  pairs (matching xnu and `fsck_hfs`).
+- `parse_catalog_key` rejects `key_length < 6 + 2 * name_length` so truncated
+  key lengths cannot overlap the record payload with the UTF-16 name.
+- `HfsVolume::get_xattr` and `get_xattr_by_id` route
+  `RESOURCE_FORK_XATTR_NAME` (`"com.apple.ResourceFork"`) to the catalog
+  resource fork (ignoring any ghost Attributes B-tree record, matching macOS
+  `hfs_vnop_getxattr`); `attributes::lookup` remains raw.
+
+### Fixed
+
+- System-fork B-tree overflow extents: catalog (CNID 4) and attributes
+  (CNID 8) B-trees now resolve overflow extents lazily from the Extents
+  Overflow B-tree (CNID 3) on first out-of-inline-range node read instead of
+  failing past eight inline extents. `HfsVolume::attributes_btree` now borrows
+  instead of cloning `BTreeHeaderRecord`.
+- B-tree nodes straddling non-adjacent extents are now read piece-by-piece
+  across extent boundaries (keeping a single `seek` + `read_exact` fast path
+  when the node fits inside one extent).
+- `HfsVolume::open_file` now resolves overflow extents lazily via
+  `ForkReader::with_overflow_extents` (with binary-search segment lookup in
+  `ForkReader::read`), and `extents::read_fork_with` stops counting inline
+  blocks at the first zero descriptor.
+- Transparent compression (`decmpfs`) is now gated on `catalog::UF_COMPRESSED`
+  (`owner_flags & 0x20`, matching xnu `core/hfs_vnops.c` and
+  `bsd/kern/decmpfs.c`); unflagged files with a `com.apple.decmpfs` xattr read
+  their data fork and classify the xattr as `XattrKind::User`. Directory
+  listings and `walk()` also avoid probing the attributes B-tree for unflagged
+  files and degrade a malformed `decmpfs` header (`HfsPlusError::Compression`)
+  to the raw fork size so healthy siblings still list (`stat`, `read_file`,
+  `read_file_to`, and `open_file` remain strict).
+
+- `catalog::is_case_sensitive` now requires both `is_hfsx` (`'HX'`) and
+  `catalog_btree_header.key_compare_type == btree::KEY_COMPARE_BINARY` (`0xBC`),
+  matching xnu (`core/hfs_vfsutils.c`) and Linux (`fs/hfsplus/btree.c`), instead
+  of checking `vol.is_hfsx` alone; `testutil::HfsPlusImageBuilder` now writes
+  `0xBC` for the catalog `key_compare_type`.
+- On case-insensitive volumes, catalog key comparison orders empty names
+  (thread keys) by length before `FastUnicodeCompare`, matching Apple's
+  `CompareExtendedCatalogKeys` (`core/hfs_catalog.c`), so valid ignorable-only
+  filenames such as `"\u{200C}"` resolve instead of colliding with the parent
+  folder's thread record.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

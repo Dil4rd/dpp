@@ -23,6 +23,71 @@ pub const RECORD_TYPE_FILE: u16 = 0x0002;
 pub const RECORD_TYPE_FOLDER_THREAD: u16 = 0x0003;
 pub const RECORD_TYPE_FILE_THREAD: u16 = 0x0004;
 
+/// Catalog record `flags` bitmasks (`core/hfs_format.h:342-380`).
+///
+/// `kHFSFileLockedMask`: file is locked (immutable). macOS exempts folders
+/// from this bit; callers inspecting raw bits on a folder should read
+/// [`CatalogFolder::flags`] or [`crate::FileStat::flags`] directly.
+pub const FLAG_FILE_LOCKED: u16 = 0x0001;
+/// `kHFSThreadExistsMask`: record has a matching thread record in the catalog.
+pub const FLAG_THREAD_EXISTS: u16 = 0x0002;
+/// `kHFSHasAttributesMask`: record has extended attributes in the Attributes
+/// B-tree.
+pub const FLAG_HAS_ATTRIBUTES: u16 = 0x0004;
+/// `kHFSHasSecurityMask`: record has security metadata (ACLs).
+pub const FLAG_HAS_SECURITY: u16 = 0x0008;
+/// `kHFSHasFolderCountMask`: folder tracks its direct subfolder count.
+pub const FLAG_HAS_FOLDER_COUNT: u16 = 0x0010;
+/// `kHFSHasLinkChainMask`: record participates in a hard-link chain.
+pub const FLAG_HAS_LINK_CHAIN: u16 = 0x0020;
+/// `kHFSHasChildLinkMask`: folder contains a directory hard link.
+pub const FLAG_HAS_CHILD_LINK: u16 = 0x0040;
+/// `kHFSHasDateAddedMask`: record carries a `date_added` timestamp in its
+/// extended Finder metadata.
+pub const FLAG_HAS_DATE_ADDED: u16 = 0x0080;
+
+/// `kSymLinkFileType` (`'slnk'`, `core/hfs_format.h`).
+pub const SYMLINK_FILE_TYPE: [u8; 4] = *b"slnk";
+/// `kSymLinkCreator` (`'rhap'`, `core/hfs_format.h`).
+pub const SYMLINK_CREATOR: [u8; 4] = *b"rhap";
+
+/// Finder file information (`FndrFileInfo`, 16 bytes big-endian in
+/// `core/hfs_format.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileInfo {
+    /// Four-character file type code (`fdType`).
+    pub file_type: [u8; 4],
+    /// Four-character creator code (`fdCreator`).
+    pub file_creator: [u8; 4],
+    /// Finder flags (`fdFlags`).
+    pub finder_flags: u16,
+    /// Icon location `(v, h)` in the parent folder window (`fdLocation`).
+    pub location: (i16, i16),
+    /// Reserved opaque word (`opaque`).
+    pub reserved: i16,
+}
+
+/// Finder folder information (`FndrDirInfo`, 16 bytes big-endian in
+/// `core/hfs_format.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderInfo {
+    /// Folder window rectangle `(top, left, bottom, right)` (`frRect`).
+    pub window_bounds: (i16, i16, i16, i16),
+    /// Finder flags (`frFlags`).
+    pub finder_flags: u16,
+    /// Icon location `(v, h)` in the parent folder window (`frLocation`).
+    pub location: (u16, u16),
+    /// Reserved opaque word (`opaque`).
+    pub reserved: i16,
+}
+
+/// BSD user flag indicating transparent compression (`UF_COMPRESSED`,
+/// stored in [`HfsPlusBsdInfo::owner_flags`]). Without this flag set,
+/// macOS ignores any `com.apple.decmpfs` extended attribute and reads the
+/// file's data fork as usual (`core/hfs_vnops.c:343`,
+/// `bsd/kern/decmpfs.c:838`).
+pub const UF_COMPRESSED: u8 = 0x20;
+
 /// BSD permissions
 #[derive(Debug, Clone)]
 pub struct HfsPlusBsdInfo {
@@ -38,29 +103,91 @@ pub struct HfsPlusBsdInfo {
 #[derive(Debug, Clone)]
 pub struct CatalogFile {
     pub file_id: u32,
+    /// Raw catalog record `flags` (`kHFS*Mask`, `core/hfs_format.h`).
+    pub flags: u16,
     pub create_date: u32,
     pub content_mod_date: u32,
     pub attribute_mod_date: u32,
     pub access_date: u32,
     pub backup_date: u32,
     pub permissions: HfsPlusBsdInfo,
+    /// Finder metadata (`userInfo` / `FndrFileInfo`).
+    pub user_info: FileInfo,
+    /// Extended Finder metadata (`finderInfo` / `FndrOpaqueInfo`).
+    pub finder_info: [u8; 16],
     pub data_fork: ForkData,
     pub resource_fork: ForkData,
     pub text_encoding: u32,
+}
+
+impl CatalogFile {
+    /// Whether the catalog record's BSD `owner_flags` carry
+    /// [`UF_COMPRESSED`].
+    pub fn has_compressed_flag(&self) -> bool {
+        self.permissions.owner_flags & UF_COMPRESSED != 0
+    }
+
+    /// Whether [`FLAG_FILE_LOCKED`] is set on this file record.
+    pub fn is_locked(&self) -> bool {
+        self.flags & FLAG_FILE_LOCKED != 0
+    }
+
+    /// Whether [`FLAG_HAS_ATTRIBUTES`] is set on this file record.
+    pub fn has_attributes(&self) -> bool {
+        self.flags & FLAG_HAS_ATTRIBUTES != 0
+    }
+
+    /// Whether [`FLAG_HAS_SECURITY`] is set on this file record.
+    pub fn has_security(&self) -> bool {
+        self.flags & FLAG_HAS_SECURITY != 0
+    }
+
+    /// Whether [`FLAG_HAS_DATE_ADDED`] is set on this file record.
+    pub fn has_date_added(&self) -> bool {
+        self.flags & FLAG_HAS_DATE_ADDED != 0
+    }
 }
 
 /// Catalog folder record
 #[derive(Debug, Clone)]
 pub struct CatalogFolder {
     pub folder_id: u32,
+    /// Raw catalog record `flags` (`kHFS*Mask`, `core/hfs_format.h`).
+    /// macOS exempts folders from [`FLAG_FILE_LOCKED`]; callers wanting raw
+    /// bits read this field directly.
+    pub flags: u16,
     pub create_date: u32,
     pub content_mod_date: u32,
     pub attribute_mod_date: u32,
     pub access_date: u32,
     pub backup_date: u32,
     pub permissions: HfsPlusBsdInfo,
+    /// Finder metadata (`userInfo` / `FndrDirInfo`).
+    pub user_info: FolderInfo,
+    /// Extended Finder metadata (`finderInfo` / `FndrOpaqueInfo`).
+    pub finder_info: [u8; 16],
     pub valence: u32,
     pub text_encoding: u32,
+}
+
+impl CatalogFolder {
+    // macOS exempts folders from `kHFSFileLockedMask` (`FLAG_FILE_LOCKED`);
+    // callers wanting raw bits read `folder.flags` directly.
+
+    /// Whether [`FLAG_HAS_ATTRIBUTES`] is set on this folder record.
+    pub fn has_attributes(&self) -> bool {
+        self.flags & FLAG_HAS_ATTRIBUTES != 0
+    }
+
+    /// Whether [`FLAG_HAS_SECURITY`] is set on this folder record.
+    pub fn has_security(&self) -> bool {
+        self.flags & FLAG_HAS_SECURITY != 0
+    }
+
+    /// Whether [`FLAG_HAS_DATE_ADDED`] is set on this folder record.
+    pub fn has_date_added(&self) -> bool {
+        self.flags & FLAG_HAS_DATE_ADDED != 0
+    }
 }
 
 /// Catalog thread record (points back to the parent)
@@ -123,6 +250,15 @@ fn parse_catalog_key(data: &[u8]) -> Result<(CatalogKey, usize)> {
         .checked_mul(2)
         .and_then(|n| name_start.checked_add(n))
         .ok_or_else(|| HfsPlusError::InvalidBTree("catalog key name length overflow".into()))?;
+    let min_key_length = name_length
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(6))
+        .ok_or_else(|| HfsPlusError::InvalidBTree("catalog key name length overflow".into()))?;
+    if key_length < min_key_length {
+        return Err(HfsPlusError::InvalidBTree(format!(
+            "catalog key length {key_length} is shorter than minimum {min_key_length} for {name_length}-unit name"
+        )));
+    }
 
     let name_data = data.get(name_start..name_end).ok_or_else(|| {
         HfsPlusError::InvalidBTree(format!(
@@ -152,6 +288,41 @@ fn parse_catalog_key(data: &[u8]) -> Result<(CatalogKey, usize)> {
         },
         record_offset,
     ))
+}
+
+fn parse_file_info(cursor: &mut Cursor<&[u8]>) -> Result<FileInfo> {
+    let mut file_type = [0u8; 4];
+    cursor.read_exact(&mut file_type)?;
+    let mut file_creator = [0u8; 4];
+    cursor.read_exact(&mut file_creator)?;
+    let finder_flags = cursor.read_u16::<BigEndian>()?;
+    let v = cursor.read_i16::<BigEndian>()?;
+    let h = cursor.read_i16::<BigEndian>()?;
+    let reserved = cursor.read_i16::<BigEndian>()?;
+    Ok(FileInfo {
+        file_type,
+        file_creator,
+        finder_flags,
+        location: (v, h),
+        reserved,
+    })
+}
+
+fn parse_folder_info(cursor: &mut Cursor<&[u8]>) -> Result<FolderInfo> {
+    let top = cursor.read_i16::<BigEndian>()?;
+    let left = cursor.read_i16::<BigEndian>()?;
+    let bottom = cursor.read_i16::<BigEndian>()?;
+    let right = cursor.read_i16::<BigEndian>()?;
+    let finder_flags = cursor.read_u16::<BigEndian>()?;
+    let v = cursor.read_u16::<BigEndian>()?;
+    let h = cursor.read_u16::<BigEndian>()?;
+    let reserved = cursor.read_i16::<BigEndian>()?;
+    Ok(FolderInfo {
+        window_bounds: (top, left, bottom, right),
+        finder_flags,
+        location: (v, h),
+        reserved,
+    })
 }
 
 fn parse_bsd_info(cursor: &mut Cursor<&[u8]>) -> Result<HfsPlusBsdInfo> {
@@ -213,7 +384,7 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
 
     match record_type {
         RECORD_TYPE_FOLDER => {
-            let _flags = cursor.read_u16::<BigEndian>()?;
+            let flags = cursor.read_u16::<BigEndian>()?;
             let valence = cursor.read_u32::<BigEndian>()?;
             let folder_id = cursor.read_u32::<BigEndian>()?;
             let create_date = cursor.read_u32::<BigEndian>()?;
@@ -222,25 +393,28 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             let access_date = cursor.read_u32::<BigEndian>()?;
             let backup_date = cursor.read_u32::<BigEndian>()?;
             let permissions = parse_bsd_info(&mut cursor)?;
-            // Skip user info (16 bytes) and finder info (16 bytes)
-            let mut _skip = [0u8; 32];
-            cursor.read_exact(&mut _skip)?;
+            let user_info = parse_folder_info(&mut cursor)?;
+            let mut finder_info = [0u8; 16];
+            cursor.read_exact(&mut finder_info)?;
             let text_encoding = cursor.read_u32::<BigEndian>()?;
 
             Ok(CatalogRecord::Folder(CatalogFolder {
                 folder_id,
+                flags,
                 create_date,
                 content_mod_date,
                 attribute_mod_date,
                 access_date,
                 backup_date,
                 permissions,
+                user_info,
+                finder_info,
                 valence,
                 text_encoding,
             }))
         }
         RECORD_TYPE_FILE => {
-            let _flags = cursor.read_u16::<BigEndian>()?;
+            let flags = cursor.read_u16::<BigEndian>()?;
             let _reserved = cursor.read_u32::<BigEndian>()?;
             let file_id = cursor.read_u32::<BigEndian>()?;
             let create_date = cursor.read_u32::<BigEndian>()?;
@@ -249,9 +423,9 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
             let access_date = cursor.read_u32::<BigEndian>()?;
             let backup_date = cursor.read_u32::<BigEndian>()?;
             let permissions = parse_bsd_info(&mut cursor)?;
-            // Skip user info (16 bytes) and finder info (16 bytes)
-            let mut _skip = [0u8; 32];
-            cursor.read_exact(&mut _skip)?;
+            let user_info = parse_file_info(&mut cursor)?;
+            let mut finder_info = [0u8; 16];
+            cursor.read_exact(&mut finder_info)?;
             let text_encoding = cursor.read_u32::<BigEndian>()?;
             let _reserved2 = cursor.read_u32::<BigEndian>()?;
             let data_fork = parse_fork_data(&mut cursor)?;
@@ -259,12 +433,15 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
 
             Ok(CatalogRecord::File(CatalogFile {
                 file_id,
+                flags,
                 create_date,
                 content_mod_date,
                 attribute_mod_date,
                 access_date,
                 backup_date,
                 permissions,
+                user_info,
+                finder_info,
                 data_fork,
                 resource_fork,
                 text_encoding,
@@ -291,18 +468,48 @@ fn parse_catalog_record(data: &[u8]) -> Result<CatalogRecord> {
     }
 }
 
-fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::cmp::Ordering {
-    a.parent_id.cmp(&b.parent_id).then_with(|| {
-        if is_hfsx {
-            unicode::compare_binary(&a.node_name, &b.node_name)
-        } else {
-            unicode::compare_case_insensitive(&a.node_name, &b.node_name)
-        }
-    })
+/// Whether catalog names use binary (case-sensitive) comparison.
+///
+/// Matches Apple's `hfs_MountHFSPlusVolume` (`core/hfs_vfsutils.c:450-457`)
+/// and Linux (`fs/hfsplus/btree.c`): binary comparison is used only when
+/// the volume is HFSX (`'HX'`) **and** the catalog B-tree header sets
+/// `key_compare_type` to [`btree::KEY_COMPARE_BINARY`] (`0xBC`).
+pub fn is_case_sensitive(vol: &VolumeHeader, btree_header: &BTreeHeaderRecord) -> bool {
+    vol.is_hfsx && btree_header.key_compare_type == btree::KEY_COMPARE_BINARY
+}
+
+/// Compare two catalog UTF-16 names.
+///
+/// On case-insensitive volumes, empty names (thread keys) compare by length
+/// before `FastUnicodeCompare` — matching Apple's
+/// `CompareExtendedCatalogKeys` (`core/hfs_catalog.c:3499-3505`):
+/// `if (searchKey->nodeName.length == 0 || trialKey->nodeName.length == 0)`
+/// `result = searchKey->nodeName.length - trialKey->nodeName.length;`.
+/// That keeps a folder's thread record `(folderID, "")` strictly ordered
+/// before a valid ignorable-only filename such as `"\u{200C}"`.
+fn compare_catalog_names(a: &[u16], b: &[u16], case_sensitive: bool) -> std::cmp::Ordering {
+    if case_sensitive {
+        unicode::compare_binary(a, b)
+    } else if a.is_empty() || b.is_empty() {
+        a.len().cmp(&b.len())
+    } else {
+        unicode::compare_case_insensitive(a, b)
+    }
+}
+
+fn compare_catalog_keys(
+    a: &CatalogKey,
+    b: &CatalogKey,
+    case_sensitive: bool,
+) -> std::cmp::Ordering {
+    a.parent_id
+        .cmp(&b.parent_id)
+        .then_with(|| compare_catalog_names(&a.node_name, &b.node_name, case_sensitive))
 }
 
 /// Compare a catalog key in a B-tree record against a target (parent_id, name).
-/// For HFSX: binary name comparison. For HFS+: case-insensitive.
+/// Uses binary name comparison when `case_sensitive` is true (`HFSX` with
+/// `kHFSBinaryCompare`), and case-insensitive comparison otherwise.
 ///
 /// An undecodable key fails the whole operation. Any ordering guessed for it
 /// would steer the descent past the damage and report a record that exists as
@@ -311,7 +518,7 @@ fn compare_catalog_keys(a: &CatalogKey, b: &CatalogKey, is_hfsx: bool) -> std::c
 fn make_catalog_comparator(
     target_parent_id: u32,
     target_name: &[u16],
-    is_hfsx: bool,
+    case_sensitive: bool,
 ) -> impl Fn(&[u8]) -> Result<std::cmp::Ordering> + '_ {
     move |record_data: &[u8]| {
         let (key, _) = parse_catalog_key(record_data)?;
@@ -321,11 +528,11 @@ fn make_catalog_comparator(
             ord => return Ok(ord),
         }
 
-        Ok(if is_hfsx {
-            unicode::compare_binary(&key.node_name, target_name)
-        } else {
-            unicode::compare_case_insensitive(&key.node_name, target_name)
-        })
+        Ok(compare_catalog_names(
+            &key.node_name,
+            target_name,
+            case_sensitive,
+        ))
     }
 }
 
@@ -361,7 +568,8 @@ pub fn lookup_catalog_utf16<R: Read + Seek>(
     parent_id: u32,
     name_u16: &[u16],
 ) -> Result<Option<CatalogRecord>> {
-    let comparator = make_catalog_comparator(parent_id, name_u16, vol.is_hfsx);
+    let case_sensitive = is_case_sensitive(vol, btree_header);
+    let comparator = make_catalog_comparator(parent_id, name_u16, case_sensitive);
 
     match btree::search_btree(reader, btree_header, &comparator)? {
         Some((node, record_idx)) => {
@@ -373,8 +581,9 @@ pub fn lookup_catalog_utf16<R: Read + Seek>(
                 ));
             }
             let record = parse_catalog_record(&record_data[record_offset..])?;
-            // On HFS+ a name of only ignorable characters compares equal to
-            // the empty name of the parent's thread record.
+            // Defense in depth in case a corrupt tree stores a thread record
+            // under a non-empty key; valid empty thread keys already sort
+            // before non-empty names in `compare_catalog_names`.
             if !name_u16.is_empty()
                 && matches!(
                     record,
@@ -397,7 +606,8 @@ fn read_thread<R: Read + Seek>(
     btree_header: &BTreeHeaderRecord,
     cnid: u32,
 ) -> Result<Option<(u16, u32, Vec<u16>)>> {
-    let comparator = make_catalog_comparator(cnid, &[], vol.is_hfsx);
+    let case_sensitive = is_case_sensitive(vol, btree_header);
+    let comparator = make_catalog_comparator(cnid, &[], case_sensitive);
     let Some((node, record_idx)) = btree::search_btree(reader, btree_header, &comparator)? else {
         return Ok(None);
     };
@@ -509,11 +719,12 @@ pub fn list_directory_records<R: Read + Seek>(
     // Strategy: search for (parent_cnid, "") which will land at the first record
     // for this parent, then scan forward collecting all records with this parent.
     let empty_name: Vec<u16> = vec![];
-    let comparator = make_catalog_comparator(parent_cnid, &empty_name, vol.is_hfsx);
+    let case_sensitive = is_case_sensitive(vol, btree_header);
+    let comparator = make_catalog_comparator(parent_cnid, &empty_name, case_sensitive);
 
     // Find starting position: search for the parent_cnid with empty name
     // This should land us at or before the first record for this parent
-    let start_node = find_leaf_for_parent(reader, btree_header, vol.is_hfsx, &comparator)?;
+    let start_node = find_leaf_for_parent(reader, btree_header, case_sensitive, &comparator)?;
 
     if start_node == 0 {
         return Ok(Vec::new());
@@ -586,7 +797,7 @@ pub fn list_directory_records<R: Read + Seek>(
 fn find_leaf_for_parent<R: Read + Seek>(
     reader: &mut R,
     btree_header: &BTreeHeaderRecord,
-    is_hfsx: bool,
+    case_sensitive: bool,
     comparator: &dyn Fn(&[u8]) -> Result<std::cmp::Ordering>,
 ) -> Result<u32> {
     if btree_header.root_node == 0 {
@@ -613,7 +824,8 @@ fn find_leaf_for_parent<R: Read + Seek>(
                     let record_data = node.record_data(i)?;
                     let (key, _) = parse_catalog_key(record_data)?;
                     if let Some(prev) = &prev_key
-                        && compare_catalog_keys(prev, &key, is_hfsx) == std::cmp::Ordering::Greater
+                        && compare_catalog_keys(prev, &key, case_sensitive)
+                            == std::cmp::Ordering::Greater
                     {
                         return Err(HfsPlusError::InvalidBTree(format!(
                             "catalog index node {current_node_num} keys are out of order at record {i}"
@@ -866,5 +1078,21 @@ mod tests {
         let name = unicode::string_to_utf16("file");
         let comparator = make_catalog_comparator(2, &name, false);
         assert!(comparator(&[0u8; 3]).is_err());
+    }
+
+    #[test]
+    fn truncated_key_length_overlapping_name_is_rejected() {
+        // key_length = 6, parent_id = 2, name_length = 3, "abc" (6 bytes).
+        let mut key = Vec::new();
+        key.extend_from_slice(&6u16.to_be_bytes());
+        key.extend_from_slice(&2u32.to_be_bytes());
+        key.extend_from_slice(&3u16.to_be_bytes());
+        for ch in "abc".encode_utf16() {
+            key.extend_from_slice(&ch.to_be_bytes());
+        }
+        assert!(matches!(
+            parse_catalog_key(&key),
+            Err(HfsPlusError::InvalidBTree(_))
+        ));
     }
 }

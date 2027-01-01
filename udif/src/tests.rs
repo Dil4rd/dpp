@@ -813,3 +813,114 @@ fn test_master_checksum_mismatch_is_an_error() {
     };
     assert!(DmgReader::with_options(Cursor::new(&dmg), options).is_ok());
 }
+
+#[test]
+fn test_extract_all_to_and_to_file() {
+    let p0: Vec<u8> = (0..1024u32).map(|i| (i * 3) as u8).collect();
+    let p1: Vec<u8> = (0..1536u32).map(|i| (i * 7 + 1) as u8).collect();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dmg_path = temp_dir.path().join("multi.dmg");
+    let out_path = temp_dir.path().join("disk.raw");
+
+    DmgBuilder::new()
+        .compression(CompressionMethod::Zlib)
+        .add_partition("first", p0)
+        .add_partition("second", p1)
+        .build(&dmg_path)
+        .unwrap();
+
+    let mut archive = DmgArchive::open(&dmg_path).unwrap();
+    let expected = archive.extract_all().unwrap();
+
+    let mut streamed = Cursor::new(Vec::new());
+    let written = archive.extract_all_to(&mut streamed).unwrap();
+    assert_eq!(written, expected.len() as u64);
+    assert_eq!(streamed.into_inner(), expected);
+
+    archive.extract_all_to_file(&out_path).unwrap();
+    let file_bytes = std::fs::read(&out_path).unwrap();
+    assert_eq!(file_bytes, expected);
+}
+
+#[test]
+fn test_extract_all_to_file_removes_partial_file_on_error() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dmg_path = temp_dir.path().join("test.dmg");
+    let limit_out = temp_dir.path().join("limit.raw");
+    let corrupt_out = temp_dir.path().join("corrupt.raw");
+
+    // Case 1: rejected upfront by `max_output`.
+    DmgBuilder::new()
+        .compression(CompressionMethod::Raw)
+        .add_partition("first", vec![0xAA; 1024])
+        .build(&dmg_path)
+        .unwrap();
+
+    let options = DmgReaderOptions {
+        max_output: Some(512),
+        ..Default::default()
+    };
+    let mut archive = DmgArchive::open_with_options(&dmg_path, options).unwrap();
+    let err = archive.extract_all_to_file(&limit_out).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DppError::OutputTooLarge {
+                size: 1024,
+                limit: 512
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!limit_out.exists());
+
+    // Case 2: partition 0 writes bytes, then partition 1 fails decompression.
+    let p0 = vec![0xBB; 1024];
+    let p1 = vec![0xCC; 1024];
+    let corrupt_dmg_path = temp_dir.path().join("corrupt.dmg");
+    DmgBuilder::new()
+        .compression(CompressionMethod::Zlib)
+        .skip_checksums(true)
+        .add_partition("first", p0)
+        .add_partition("second", p1)
+        .build(&corrupt_dmg_path)
+        .unwrap();
+
+    let mut dmg_bytes = std::fs::read(&corrupt_dmg_path).unwrap();
+    let p1_offset = {
+        let reader = DmgReader::open_with_options(
+            &corrupt_dmg_path,
+            DmgReaderOptions {
+                verify_checksums: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p = &reader.partitions()[1];
+        let run = p
+            .block_map
+            .block_runs
+            .iter()
+            .find(|r| r.block_type == BlockType::Zlib)
+            .expect("zlib run in second partition");
+        (reader.koly().data_fork_offset + p.block_map.data_offset + run.compressed_offset) as usize
+    };
+    dmg_bytes[p1_offset] ^= 0xFF;
+    std::fs::write(&corrupt_dmg_path, &dmg_bytes).unwrap();
+
+    let mut archive = DmgArchive::open_with_options(
+        &corrupt_dmg_path,
+        DmgReaderOptions {
+            verify_checksums: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = archive.extract_all_to_file(&corrupt_out).unwrap_err();
+    assert!(
+        matches!(err, DppError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "{err:?}"
+    );
+    assert!(!corrupt_out.exists());
+}

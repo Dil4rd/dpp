@@ -106,16 +106,11 @@ again. Do it once, with the channel. `read_file_to` still returns the
 recovered count, and a test pins that asymmetry so it is not "fixed" by
 symmetry.
 
-**8. hfsplus `ForkReader` cannot see overflow extents** `[verified]` — med.
-`ForkReader::new` (`hfsplus/src/extents.rs`) takes only `reader, fork,
-block_size` — no B-tree — so it maps just the eight inline descriptors in
-`fork.extents`. Its `Read` impl still uses the full `logical_size`, so reading
-past the eighth extent fails `logical_to_physical` and returns
-`UnexpectedEof("logical offset beyond extent map")`.
-
-Correction to the earlier audit note: this is a loud error, not a silent short
-read. `open_file` is affected; `read_file` is not, because `read_fork_data` does consult the overflow tree. Fixing it means threading
-the extents B-tree into the constructor — closer to feature work than a fix.
+**8. hfsplus `ForkReader` cannot see overflow extents** — **Done (in
+`hfsplus 0.8.0-dev`):** `ForkReader::with_overflow_extents` resolves overflow
+extents lazily via the shared `ExtentMap` (with `O(log E)` segment lookup in
+`Read`), and `HfsVolume::open_file` calls it whenever inline descriptors do
+not cover `logical_size`.
 
 ## Tier 2: silent data modification
 
@@ -266,9 +261,12 @@ counting allocator (heaptrack/valgrind were not available):
 - Decide `#[non_exhaustive]` for data enums. Blocks Tier 2. See External
   dependents below: all three match only on error *strings*, so a new data-enum
   variant breaks them only where they match exhaustively.
-- `hfsplus::testutil` writes a single-leaf Attributes B-tree, so nothing
-  exercises index-node descent through it. Cheaper to extend the builder than
-  to obtain a real volume: `hfsp.raw` has no attributes file at all.
+- `hfsplus::testutil` multi-node/overflow/straddling builders — **Done (in
+  `hfsplus 0.8.0-dev`):** `catalog_records_per_leaf`,
+  `attributes_records_per_leaf`, `fragment_catalog_extents`,
+  `fragment_attributes_extents`, `fragment_last_file_extents`, and `block_size`
+  down to 512 bytes exercise index-node descent, overflow extents, and
+  straddling nodes without external fixtures.
 - `apfs` has no `docs/FORMATS.md`, unlike the other format crates.
 
 ## Capability gaps

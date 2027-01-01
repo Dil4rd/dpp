@@ -149,11 +149,16 @@ println!("Resource fork: {} bytes", stat.resource_fork_size);
 - **Resource-fork overflow fix (0.5+):** `extents::read_fork_data` now takes
   `fork_type` (`FORK_TYPE_DATA` or `FORK_TYPE_RESOURCE`); 0.2.4 gave resource
   forks the data fork's overflow extents.
-- **Optional extents B-tree (0.8+):** `extents::read_fork_data` takes
-  `Option<&BTreeHeaderRecord>` and `HfsVolume::open` loads the extents overflow
-  B-tree lazily on first overflow lookup, treating `extents_file` (and
-  `attributes_file`) as absent when `total_blocks == 0` (matching xnu and
-  Linux). Pass `None` when a volume has no Extents Overflow file.
+- **Optional extents B-tree & overflow support (0.8+):**
+  `extents::read_fork_data` takes `Option<&BTreeHeaderRecord>` and
+  `HfsVolume::open` loads the extents overflow B-tree lazily on first overflow
+  lookup (including for catalog/attributes B-trees and `HfsVolume::open_file`),
+  treating `extents_file` (and `attributes_file`) as absent when
+  `total_blocks == 0` (matching xnu and Linux). Pass `None` when a volume has
+  no Extents Overflow file. `BTreeHeaderRecord` stores resolved extent state
+  privately (use `btree::read_btree_header` or
+  `btree::read_btree_header_with_extents` instead of struct literals), and
+  `extents::ForkReader::with_overflow_extents` streams fragmented forks.
 - **Finder info & resource forks (0.8+):** `CatalogFile` and `CatalogFolder`
   expose `user_info` (`FileInfo` / `FolderInfo`) and `finder_info: [u8; 16]`,
   and `HfsVolume` provides `read_resource_fork` / `read_resource_fork_by_id`.

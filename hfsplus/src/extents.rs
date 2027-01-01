@@ -3,6 +3,8 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 use crate::btree::{self, BTreeHeaderRecord};
 use crate::error::{HfsPlusError, Result};
+pub use crate::extent_map::MAX_FORK_EXTENTS;
+use crate::extent_map::{ExtentMap, extent_bytes};
 use crate::volume::{ExtentDescriptor, ForkData, VolumeHeader};
 
 /// A reader that presents a file's data fork as a contiguous `Read + Seek` stream.
@@ -10,51 +12,57 @@ use crate::volume::{ExtentDescriptor, ForkData, VolumeHeader};
 pub struct ForkReader<'a, R: Read + Seek> {
     reader: &'a mut R,
     logical_size: u64,
-    /// Flattened list of (logical_start_byte, physical_start_byte, length_bytes)
-    extent_map: Vec<(u64, u64, u64)>,
+    extent_map: ExtentMap,
     position: u64,
 }
 
 impl<'a, R: Read + Seek> ForkReader<'a, R> {
-    /// Create a ForkReader from a fork's inline extents.
-    /// For files with overflow extents, call `with_overflow_extents` instead.
+    /// Create a `ForkReader` from a fork's eight inline extents.
+    /// For files with overflow extents, call [`Self::with_overflow_extents`]
+    /// instead.
     pub fn new(reader: &'a mut R, fork: &ForkData, block_size: u32) -> Self {
-        let block_size = block_size as u64;
-        let mut extent_map = Vec::new();
-        let mut logical_offset = 0u64;
-
-        for extent in &fork.extents {
-            if extent.block_count == 0 {
-                break;
-            }
-            // An extent whose bytes do not fit in u64 ends the map; reads past
-            // the last mapped byte then fail as "beyond extent map".
-            let Some((physical_start, length)) = extent_bytes(extent, block_size) else {
-                break;
-            };
-            let Some(end) = logical_offset.checked_add(length) else {
-                break;
-            };
-            extent_map.push((logical_offset, physical_start, length));
-            logical_offset = end;
-        }
-
         ForkReader {
             reader,
             logical_size: fork.logical_size,
-            extent_map,
+            extent_map: ExtentMap::from_inline(fork, block_size),
             position: 0,
         }
     }
 
-    /// Translate a logical offset to a physical offset
-    fn logical_to_physical(&self, logical_offset: u64) -> Option<u64> {
-        for &(log_start, phys_start, length) in &self.extent_map {
-            if logical_offset >= log_start && logical_offset < log_start + length {
-                return Some(phys_start + (logical_offset - log_start));
-            }
+    /// Create a `ForkReader` that also resolves overflow extents from
+    /// `extents_btree` when the fork's eight inline descriptors do not cover
+    /// `fork.logical_size`.
+    ///
+    /// Passing `None` for `extents_btree` maps only inline extents (matching
+    /// [`Self::new`]). If the overflow chain ends early, construction still
+    /// succeeds and reads past the mapped bytes return `UnexpectedEof`.
+    pub fn with_overflow_extents(
+        reader: &'a mut R,
+        fork: &ForkData,
+        block_size: u32,
+        extents_btree: Option<&BTreeHeaderRecord>,
+        file_id: u32,
+        fork_type: u8,
+    ) -> Result<Self> {
+        let mut extent_map = ExtentMap::from_inline(fork, block_size);
+        if extent_map.covered_bytes() < fork.logical_size
+            && let Some(ext_btree) = extents_btree
+        {
+            extent_map.resolve_overflow(
+                reader,
+                fork,
+                block_size,
+                file_id,
+                MAX_FORK_EXTENTS,
+                |r, start| lookup_overflow_extents(r, ext_btree, file_id, fork_type, start),
+            )?;
         }
-        None
+        Ok(ForkReader {
+            reader,
+            logical_size: fork.logical_size,
+            extent_map,
+            position: 0,
+        })
     }
 }
 
@@ -64,8 +72,7 @@ impl<R: Read + Seek> Read for ForkReader<'_, R> {
             return Ok(0);
         }
 
-        let remaining = (self.logical_size - self.position) as usize;
-        let to_read = buf.len().min(remaining);
+        let to_read = (self.logical_size - self.position).min(buf.len() as u64) as usize;
         if to_read == 0 {
             return Ok(0);
         }
@@ -73,23 +80,13 @@ impl<R: Read + Seek> Read for ForkReader<'_, R> {
         let mut total_read = 0;
         while total_read < to_read {
             let logical_pos = self.position + total_read as u64;
-
-            // Find which extent this position falls in
-            let physical_pos = self.logical_to_physical(logical_pos).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "logical offset beyond extent map",
-                )
-            })?;
-
-            // Calculate how many contiguous bytes we can read from this extent
-            let mut extent_remaining = 0u64;
-            for &(log_start, _, length) in &self.extent_map {
-                if logical_pos >= log_start && logical_pos < log_start + length {
-                    extent_remaining = (log_start + length) - logical_pos;
-                    break;
-                }
-            }
+            let (physical_pos, extent_remaining) =
+                self.extent_map.locate(logical_pos).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "logical offset beyond extent map",
+                    )
+                })?;
 
             let chunk_size = ((to_read - total_read) as u64).min(extent_remaining) as usize;
 
@@ -123,15 +120,6 @@ impl<R: Read + Seek> Seek for ForkReader<'_, R> {
         self.position = new_pos;
         Ok(self.position)
     }
-}
-
-/// Byte offset and byte length of an extent, or `None` when either, or the
-/// end of the extent, overflows u64 — possible with 2 GiB blocks.
-fn extent_bytes(extent: &ExtentDescriptor, block_size: u64) -> Option<(u64, u64)> {
-    let start = u64::from(extent.start_block).checked_mul(block_size)?;
-    let len = u64::from(extent.block_count).checked_mul(block_size)?;
-    start.checked_add(len)?;
-    Some((start, len))
 }
 
 /// Largest buffer a fork read uses. A block can be up to 2 GiB
@@ -254,6 +242,7 @@ where
     let mut start_block = fork
         .extents
         .iter()
+        .take_while(|e| e.block_count != 0)
         .try_fold(0u32, |sum, e| sum.checked_add(e.block_count))
         .ok_or_else(|| block_count_overflow(file_id))?;
 

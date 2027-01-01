@@ -182,6 +182,19 @@ HFS+ uses B-trees for the catalog, extents, and attributes files. Each B-tree ha
   Linux `hfsplus_system_read_fork`), and missing extents with `InvalidBTree`.
   `HfsVolume::open` also rejects `catalog_btree_header.root_node == 0`.
 
+### System B-tree overflow extents and straddling nodes
+
+- The Extents Overflow B-tree (CNID 3) is always read strictly from its eight
+  inline extent descriptors (matching xnu and `fsck_hfs`, which forbid CNID 3
+  from overflowing).
+- Catalog (CNID 4) and Attributes (CNID 8) B-trees resolve overflow extents
+  from CNID 3 lazily on the first node read outside the eight inline extents
+  (capped at `extents::MAX_FORK_EXTENTS`, 65,536 descriptors), keeping
+  `HfsVolume::open` lazy.
+- `btree::read_node` reads nodes piece-by-piece whenever a node straddles two
+  or more non-adjacent extents, using a single `seek` + `read_exact` fast path
+  when the node fits within one extent.
+
 ## Catalog Records
 
 The catalog B-tree maps (parent CNID, name) → record.

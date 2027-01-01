@@ -39,15 +39,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `DirtyReplayPending`, `InvalidInfoBlock`), and `VolumeHeader::journal_state` /
   `HfsVolume::journal_state` (derived strictly from the header with no extra
   I/O; `HfsVolume::open` stays non-fatal on dirty volumes).
+- `btree::read_btree_header_with_extents`,
+  `BTreeHeaderRecord::resolve_overflow_extents`,
+  `extents::ForkReader::with_overflow_extents`, and
+  `extents::MAX_FORK_EXTENTS` (65,536).
 - `testutil::HfsPlusImageBuilder`: `add_file_with_resource_fork`,
   `add_file_with_finder_info`, `set_last_file_finder_info`,
   `set_last_file_dates`, `set_last_file_owner_flags`, `set_last_file_flags`,
   `add_folder`, `set_last_folder_finder_info`, `set_last_folder_flags`,
-  `without_extents_file`, `volume_attributes`, and `journal_info_block`.
+  `without_extents_file`, `volume_attributes`, `journal_info_block`,
+  `catalog_records_per_leaf`, `attributes_records_per_leaf`,
+  `fragment_catalog_extents`, `fragment_attributes_extents`, and
+  `fragment_last_file_extents` (plus `block_size` down to 512 bytes for
+  multi-block and straddling nodes).
 - "Migrating from 0.2" section in `README.md`.
 
 ### Changed
 
+- **Breaking:** `BTreeHeaderRecord` stores resolved extent state privately
+  (struct-literal construction is no longer supported; construct via
+  `btree::read_btree_header` or `btree::read_btree_header_with_extents`).
 - **Breaking:** `VolumeHeader::attributes` changed from `u32` to
   `VolumeAttributes`.
 - **Breaking:** `CatalogFile` and `CatalogFolder` gain `user_info` and
@@ -80,6 +91,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- System-fork B-tree overflow extents: catalog (CNID 4) and attributes
+  (CNID 8) B-trees now resolve overflow extents lazily from the Extents
+  Overflow B-tree (CNID 3) on first out-of-inline-range node read instead of
+  failing past eight inline extents. `HfsVolume::attributes_btree` now borrows
+  instead of cloning `BTreeHeaderRecord`.
+- B-tree nodes straddling non-adjacent extents are now read piece-by-piece
+  across extent boundaries (keeping a single `seek` + `read_exact` fast path
+  when the node fits inside one extent).
+- `HfsVolume::open_file` now resolves overflow extents lazily via
+  `ForkReader::with_overflow_extents` (with binary-search segment lookup in
+  `ForkReader::read`), and `extents::read_fork_with` stops counting inline
+  blocks at the first zero descriptor.
 - Transparent compression (`decmpfs`) is now gated on `catalog::UF_COMPRESSED`
   (`owner_flags & 0x20`, matching xnu `core/hfs_vnops.c` and
   `bsd/kern/decmpfs.c`); unflagged files with a `com.apple.decmpfs` xattr read

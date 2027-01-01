@@ -4,6 +4,7 @@ pub mod attributes;
 pub mod btree;
 pub mod catalog;
 pub mod error;
+mod extent_map;
 pub mod extents;
 pub mod unicode;
 pub mod volume;
@@ -340,6 +341,33 @@ impl<R: Read + Seek> HfsVolume<R> {
         self.header.journal_state()
     }
 
+    fn resolve_catalog_overflow(&mut self) -> Result<()> {
+        let extents_btree = load_extents_btree(
+            &mut self.reader,
+            &self.header.extents_file,
+            self.header.block_size,
+            &mut self.extents_btree_header,
+        )?;
+        self.catalog_btree_header.resolve_overflow_extents(
+            &mut self.reader,
+            extents_btree,
+            catalog::CNID_CATALOG_FILE,
+        )
+    }
+
+    fn with_catalog_btree<T>(
+        &mut self,
+        mut f: impl FnMut(&mut R, &VolumeHeader, &btree::BTreeHeaderRecord) -> Result<T>,
+    ) -> Result<T> {
+        match f(&mut self.reader, &self.header, &self.catalog_btree_header) {
+            Err(err) if self.catalog_btree_header.can_resolve_overflow(&err) => {
+                self.resolve_catalog_overflow()?;
+                f(&mut self.reader, &self.header, &self.catalog_btree_header)
+            }
+            other => other,
+        }
+    }
+
     /// The volume name, from the root folder's thread record; see
     /// [`catalog::volume_name`].
     ///
@@ -347,7 +375,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// [`HfsPlusError::CorruptedData`] when the name is not valid UTF-16 or the
     /// root folder's thread and folder records disagree.
     pub fn volume_name(&mut self) -> Result<String> {
-        catalog::volume_name(&mut self.reader, &self.header, &self.catalog_btree_header)
+        self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::volume_name(reader, header, catalog_btree)
+        })
     }
 
     /// List entries in a directory by path.
@@ -368,12 +398,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// folder, whatever its name.
     pub fn list_directory_by_id(&mut self, cnid: u32) -> Result<Vec<DirEntry>> {
         if cnid != catalog::CNID_ROOT_FOLDER {
-            let record = catalog::lookup_by_id(
-                &mut self.reader,
-                &self.header,
-                &self.catalog_btree_header,
-                cnid,
-            )?;
+            let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+                catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+            })?;
             if !matches!(record, catalog::CatalogRecord::Folder(_)) {
                 return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
             }
@@ -408,9 +435,9 @@ impl<R: Read + Seek> HfsVolume<R> {
         Ok(())
     }
 
-    /// The Attributes B-tree header, or `None` on a volume with no attributes
-    /// file. Read once and cached.
-    fn attributes_btree(&mut self) -> Result<Option<btree::BTreeHeaderRecord>> {
+    /// Ensure the Attributes B-tree header is loaded once; returns `true` when
+    /// the volume has an attributes file.
+    fn ensure_attributes_btree_loaded(&mut self) -> Result<bool> {
         if self.attributes_btree_header.is_none() {
             let header = if is_empty_btree_fork(&self.header.attributes_file) {
                 None
@@ -423,7 +450,51 @@ impl<R: Read + Seek> HfsVolume<R> {
             };
             self.attributes_btree_header = Some(header);
         }
-        Ok(self.attributes_btree_header.clone().flatten())
+        Ok(matches!(self.attributes_btree_header, Some(Some(_))))
+    }
+
+    fn resolve_attributes_overflow(&mut self) -> Result<()> {
+        let Some(Some(attrs)) = self.attributes_btree_header.as_mut() else {
+            return Ok(());
+        };
+        let extents_btree = load_extents_btree(
+            &mut self.reader,
+            &self.header.extents_file,
+            self.header.block_size,
+            &mut self.extents_btree_header,
+        )?;
+        attrs.resolve_overflow_extents(
+            &mut self.reader,
+            extents_btree,
+            catalog::CNID_ATTRIBUTES_FILE,
+        )
+    }
+
+    fn with_attributes_btree<T>(
+        &mut self,
+        default: T,
+        mut f: impl FnMut(&mut R, &btree::BTreeHeaderRecord) -> Result<T>,
+    ) -> Result<T> {
+        if !self.ensure_attributes_btree_loaded()? {
+            return Ok(default);
+        }
+        let attrs = self
+            .attributes_btree_header
+            .as_ref()
+            .and_then(Option::as_ref)
+            .expect("ensure_attributes_btree_loaded returned true");
+        match f(&mut self.reader, attrs) {
+            Err(err) if attrs.can_resolve_overflow(&err) => {
+                self.resolve_attributes_overflow()?;
+                let attrs = self
+                    .attributes_btree_header
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .expect("attributes_btree_header remains Some");
+                f(&mut self.reader, attrs)
+            }
+            other => other,
+        }
     }
 
     /// Read an extended attribute, or `None` when the entry has no attribute
@@ -462,12 +533,9 @@ impl<R: Read + Seek> HfsVolume<R> {
             if cnid == catalog::CNID_ROOT_FOLDER {
                 return Ok(None);
             }
-            let record = catalog::lookup_by_id(
-                &mut self.reader,
-                &self.header,
-                &self.catalog_btree_header,
-                cnid,
-            )?;
+            let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+                catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+            })?;
             return self.get_resource_fork_xattr(&record, &format!("CNID {cnid}"));
         }
         self.read_raw_xattr_by_id(cnid, name)
@@ -490,28 +558,27 @@ impl<R: Read + Seek> HfsVolume<R> {
     }
 
     fn read_raw_xattr_by_id(&mut self, cnid: u32, name: &str) -> Result<Option<Vec<u8>>> {
-        let Some(attributes) = self.attributes_btree()? else {
-            return Ok(None);
-        };
-        match attributes::lookup(&mut self.reader, &attributes, cnid, name)? {
-            None => Ok(None),
-            Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
-            Some(attributes::AttrValue::Fork(fork)) => {
-                let mut data = Vec::new();
-                extents::read_fork_with(
-                    &mut self.reader,
-                    self.header.block_size,
-                    &fork,
-                    cnid,
-                    self.max_in_memory,
-                    &mut data,
-                    |reader, start| {
-                        attributes::lookup_extents(reader, &attributes, cnid, name, start)
-                    },
-                )?;
-                Ok(Some(data))
+        let block_size = self.header.block_size;
+        let max_in_memory = self.max_in_memory;
+        self.with_attributes_btree(None, |reader, attributes| {
+            match attributes::lookup(reader, attributes, cnid, name)? {
+                None => Ok(None),
+                Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
+                Some(attributes::AttrValue::Fork(fork)) => {
+                    let mut data = Vec::new();
+                    extents::read_fork_with(
+                        reader,
+                        block_size,
+                        &fork,
+                        cnid,
+                        max_in_memory,
+                        &mut data,
+                        |r, start| attributes::lookup_extents(r, attributes, cnid, name, start),
+                    )?;
+                    Ok(Some(data))
+                }
             }
-        }
+        })
     }
 
     /// Every extended attribute on a file or directory, classified.
@@ -554,12 +621,9 @@ impl<R: Read + Seek> HfsVolume<R> {
         let has_compressed_flag = if cnid == catalog::CNID_ROOT_FOLDER {
             false
         } else {
-            let record = catalog::lookup_by_id(
-                &mut self.reader,
-                &self.header,
-                &self.catalog_btree_header,
-                cnid,
-            )?;
+            let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+                catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+            })?;
             match record {
                 catalog::CatalogRecord::Folder(_) => false,
                 catalog::CatalogRecord::File(f) => {
@@ -581,10 +645,9 @@ impl<R: Read + Seek> HfsVolume<R> {
         cnid: u32,
         has_compressed_flag: bool,
     ) -> Result<Vec<XattrEntry>> {
-        let Some(attributes) = self.attributes_btree()? else {
-            return Ok(Vec::new());
-        };
-        let names = attributes::list_names(&mut self.reader, &attributes, cnid)?;
+        let names = self.with_attributes_btree(Vec::new(), |reader, attributes| {
+            attributes::list_names(reader, attributes, cnid)
+        })?;
         Ok(classify(names, has_compressed_flag))
     }
 
@@ -594,52 +657,53 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// reading the full payload.
     #[cfg(feature = "decmpfs")]
     fn read_decmpfs_xattr(&mut self, file_id: u32, header_only: bool) -> Result<Option<Vec<u8>>> {
-        let Some(attributes) = self.attributes_btree()? else {
-            return Ok(None);
-        };
-        match attributes::lookup(&mut self.reader, &attributes, file_id, cmpfs::XATTR_NAME)? {
-            None => Ok(None),
-            Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
-            Some(attributes::AttrValue::Fork(mut fork)) => {
-                if fork.logical_size > MAX_DECMPFS_XATTR_BYTES {
-                    return Err(HfsPlusError::CorruptedData(format!(
-                        "file {file_id}: com.apple.decmpfs attribute declares {} bytes, \
-                         exceeding the {MAX_DECMPFS_XATTR_BYTES}-byte limit",
-                        fork.logical_size
-                    )));
+        let block_size = self.header.block_size;
+        let max_in_memory = self.max_in_memory;
+        self.with_attributes_btree(None, |reader, attributes| {
+            match attributes::lookup(reader, attributes, file_id, cmpfs::XATTR_NAME)? {
+                None => Ok(None),
+                Some(attributes::AttrValue::Inline(data)) => Ok(Some(data)),
+                Some(attributes::AttrValue::Fork(mut fork)) => {
+                    if fork.logical_size > MAX_DECMPFS_XATTR_BYTES {
+                        return Err(HfsPlusError::CorruptedData(format!(
+                            "file {file_id}: com.apple.decmpfs attribute declares {} bytes, \
+                             exceeding the {MAX_DECMPFS_XATTR_BYTES}-byte limit",
+                            fork.logical_size
+                        )));
+                    }
+                    if let Some(limit) = max_in_memory
+                        && fork.logical_size > limit
+                    {
+                        return Err(HfsPlusError::OutputTooLarge {
+                            size: fork.logical_size,
+                            limit,
+                        });
+                    }
+                    if header_only {
+                        fork.logical_size = fork.logical_size.min(DECMPFS_HEADER_BYTES);
+                    }
+                    let mut data = Vec::new();
+                    extents::read_fork_with(
+                        reader,
+                        block_size,
+                        &fork,
+                        file_id,
+                        max_in_memory,
+                        &mut data,
+                        |r, start| {
+                            attributes::lookup_extents(
+                                r,
+                                attributes,
+                                file_id,
+                                cmpfs::XATTR_NAME,
+                                start,
+                            )
+                        },
+                    )?;
+                    Ok(Some(data))
                 }
-                if let Some(limit) = self.max_in_memory
-                    && fork.logical_size > limit
-                {
-                    return Err(HfsPlusError::OutputTooLarge {
-                        size: fork.logical_size,
-                        limit,
-                    });
-                }
-                if header_only {
-                    fork.logical_size = fork.logical_size.min(DECMPFS_HEADER_BYTES);
-                }
-                let mut data = Vec::new();
-                extents::read_fork_with(
-                    &mut self.reader,
-                    self.header.block_size,
-                    &fork,
-                    file_id,
-                    self.max_in_memory,
-                    &mut data,
-                    |reader, start| {
-                        attributes::lookup_extents(
-                            reader,
-                            &attributes,
-                            file_id,
-                            cmpfs::XATTR_NAME,
-                            start,
-                        )
-                    },
-                )?;
-                Ok(Some(data))
             }
-        }
+        })
     }
 
     /// The `com.apple.decmpfs` header of a transparently compressed file, or
@@ -780,12 +844,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// [`DirEntry::cnid`] reports it. No path is involved, so this reads any
     /// listed file, whatever its name.
     pub fn read_file_by_id(&mut self, cnid: u32) -> Result<Vec<u8>> {
-        let record = catalog::lookup_by_id(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            cnid,
-        )?;
+        let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+        })?;
         let catalog::CatalogRecord::File(file_record) = record else {
             return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
         };
@@ -806,12 +867,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// [`Self::read_resource_fork`] for the file with catalog node ID `cnid`,
     /// as [`DirEntry::cnid`] reports it.
     pub fn read_resource_fork_by_id(&mut self, cnid: u32) -> Result<Vec<u8>> {
-        let record = catalog::lookup_by_id(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            cnid,
-        )?;
+        let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+        })?;
         let catalog::CatalogRecord::File(file_record) = record else {
             return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
         };
@@ -893,7 +951,10 @@ impl<R: Read + Seek> HfsVolume<R> {
     }
 
     /// Open a file for streaming Read+Seek access without loading it into memory.
-    /// Returns a ForkReader that translates logical file offsets to physical disk offsets.
+    /// Returns a [`extents::ForkReader`] that translates logical file offsets
+    /// to physical disk offsets, resolving overflow extents lazily from the
+    /// Extents Overflow B-tree only when the eight inline descriptors do not
+    /// cover the fork's `logical_size`.
     ///
     /// When the `decmpfs` feature is enabled, fails on a transparently
     /// compressed file: its data fork is empty, so a reader over the extents
@@ -909,11 +970,30 @@ impl<R: Read + Seek> HfsVolume<R> {
                 header.compression_type
             )));
         }
-        Ok(extents::ForkReader::new(
+        let block_size = self.header.block_size;
+        let inline_covered =
+            extent_map::ExtentMap::from_inline(&file_record.data_fork, block_size).covered_bytes();
+        if inline_covered >= file_record.data_fork.logical_size {
+            return Ok(extents::ForkReader::new(
+                &mut self.reader,
+                &file_record.data_fork,
+                block_size,
+            ));
+        }
+        let extents_btree = load_extents_btree(
+            &mut self.reader,
+            &self.header.extents_file,
+            block_size,
+            &mut self.extents_btree_header,
+        )?;
+        extents::ForkReader::with_overflow_extents(
             &mut self.reader,
             &file_record.data_fork,
-            self.header.block_size,
-        ))
+            block_size,
+            extents_btree,
+            file_record.file_id,
+            extents::FORK_TYPE_DATA,
+        )
     }
 
     /// Stream a file to a writer
@@ -930,12 +1010,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// [`DirEntry::cnid`] reports it. No path is involved, so this reads any
     /// listed file, whatever its name.
     pub fn read_file_to_by_id<W: Write>(&mut self, cnid: u32, writer: W) -> Result<u64> {
-        let record = catalog::lookup_by_id(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            cnid,
-        )?;
+        let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+        })?;
         let catalog::CatalogRecord::File(file_record) = record else {
             return Err(HfsPlusError::NotADirectory(format!("CNID {cnid}")));
         };
@@ -991,12 +1068,9 @@ impl<R: Read + Seek> HfsVolume<R> {
     /// [`Self::stat`] for the entry with catalog node ID `cnid`, as
     /// [`DirEntry::cnid`] reports it.
     pub fn stat_by_id(&mut self, cnid: u32) -> Result<FileStat> {
-        let record = catalog::lookup_by_id(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            cnid,
-        )?;
+        let record = self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::lookup_by_id(reader, header, catalog_btree, cnid)
+        })?;
         self.stat_record(record)
     }
 
@@ -1174,23 +1248,17 @@ impl<R: Read + Seek> HfsVolume<R> {
     }
 
     fn resolve_path_to_record(&mut self, path: &str) -> Result<(catalog::CatalogRecord, String)> {
-        catalog::resolve_path(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            path,
-        )
+        self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::resolve_path(reader, header, catalog_btree, path)
+        })
     }
 
     /// A folder's entries by CNID, with sizes resolved as `list_directory`
     /// reports them.
     fn list_folder(&mut self, cnid: u32) -> Result<Vec<DirEntry>> {
-        let records = catalog::list_directory_records(
-            &mut self.reader,
-            &self.header,
-            &self.catalog_btree_header,
-            cnid,
-        )?;
+        let records = self.with_catalog_btree(|reader, header, catalog_btree| {
+            catalog::list_directory_records(reader, header, catalog_btree, cnid)
+        })?;
         let mut entries = Vec::with_capacity(records.len());
         #[cfg(feature = "decmpfs")]
         let mut owner_flags = Vec::with_capacity(records.len());

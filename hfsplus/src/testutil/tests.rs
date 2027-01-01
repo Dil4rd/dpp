@@ -2458,3 +2458,322 @@ fn volume_attributes_and_journal_state_through_open() {
     assert_eq!(clean_vol.journal_state(), JournalState::Clean);
     assert!(clean_vol.volume_header().attributes.is_cleanly_unmounted());
 }
+
+#[test]
+fn multi_node_catalog_and_attributes_index_descent() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .catalog_records_per_leaf(2)
+        .attributes_records_per_leaf(2);
+    for i in 0..8 {
+        let name = format!("file_{i:02}.txt");
+        let content = format!("payload-{i:02}");
+        let k_a = format!("user.a_{i:02}");
+        let v_a = format!("val-a-{i:02}");
+        let k_b = format!("user.b_{i:02}");
+        let v_b = format!("val-b-{i:02}");
+        let xattrs = [
+            (k_a.as_str(), v_a.as_bytes()),
+            (k_b.as_str(), v_b.as_bytes()),
+        ];
+        builder.add_file_with_xattrs(&name, content.as_bytes(), 0o644, &xattrs, &[]);
+    }
+    let img = builder.build();
+    let mut vol = HfsVolume::open(Cursor::new(&img)).unwrap();
+
+    assert!(vol.catalog_btree_header.tree_depth >= 2);
+    assert_eq!(vol.walk().unwrap().len(), 8);
+    assert_eq!(vol.list_directory("/").unwrap().len(), 8);
+
+    for i in 0..8 {
+        let path = format!("/file_{i:02}.txt");
+        let st = vol.stat(&path).unwrap();
+        assert_eq!(vol.stat_by_id(st.cnid).unwrap().cnid, st.cnid);
+        assert_eq!(
+            vol.read_file(&path).unwrap(),
+            format!("payload-{i:02}").as_bytes()
+        );
+        #[cfg(feature = "decmpfs")]
+        {
+            let xattrs = vol.list_xattrs(&path).unwrap();
+            assert_eq!(xattrs.len(), 2, "{path}");
+        }
+        assert_eq!(
+            vol.get_xattr(&path, &format!("user.a_{i:02}"))
+                .unwrap()
+                .as_deref(),
+            Some(format!("val-a-{i:02}").as_bytes())
+        );
+        assert_eq!(
+            vol.get_xattr(&path, &format!("user.b_{i:02}"))
+                .unwrap()
+                .as_deref(),
+            Some(format!("val-b-{i:02}").as_bytes())
+        );
+    }
+
+    // Verify attributes header also has index depth >= 2.
+    let attrs_hdr = crate::btree::read_btree_header(
+        &mut Cursor::new(&img),
+        &vol.volume_header().attributes_file,
+        vol.volume_header().block_size,
+    )
+    .unwrap();
+    assert!(attrs_hdr.tree_depth >= 2);
+}
+
+#[test]
+fn b1_catalog_overflow_extents_resolve_lazily() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .catalog_records_per_leaf(1)
+        .fragment_catalog_extents(1);
+    for i in 0..6 {
+        let name = format!("cat_{i:02}.txt");
+        let data = format!("data-{i:02}");
+        builder.add_file(&name, data.as_bytes(), 0o644);
+    }
+    let img = builder.build();
+
+    let mut vol = HfsVolume::open(Cursor::new(&img)).unwrap();
+    // Open stays lazy and never resolves catalog overflow eagerly.
+    assert!(vol.catalog_btree_header.needs_overflow());
+    assert!(vol.extents_btree_header.is_none());
+
+    let walked = vol.walk().unwrap();
+    assert_eq!(walked.len(), 6);
+    assert!(vol.catalog_btree_header.overflow_resolved);
+
+    for i in 0..6 {
+        let path = format!("/cat_{i:02}.txt");
+        let st = vol.stat(&path).unwrap();
+        assert_eq!(
+            vol.read_file(&path).unwrap(),
+            format!("data-{i:02}").as_bytes()
+        );
+        assert_eq!(vol.stat_by_id(st.cnid).unwrap().size, st.size);
+    }
+
+    // Without an extents overflow file, opening still succeeds, and hitting an
+    // overflow node fails cleanly with InvalidBTree instead of looping.
+    let mut no_ext_builder = HfsPlusImageBuilder::new();
+    no_ext_builder
+        .without_extents_file()
+        .catalog_records_per_leaf(1)
+        .fragment_catalog_extents(1);
+    for i in 0..6 {
+        no_ext_builder.add_file(&format!("cat_{i:02}.txt"), b"x", 0o644);
+    }
+    let no_ext_img = no_ext_builder.build();
+    let mut no_ext_vol = HfsVolume::open(Cursor::new(no_ext_img)).unwrap();
+    let err = no_ext_vol.walk().unwrap_err();
+    assert!(
+        matches!(err, crate::HfsPlusError::InvalidBTree(_)),
+        "{err:?}"
+    );
+    assert!(no_ext_vol.catalog_btree_header.overflow_resolved);
+
+    // Corrupting the extents overflow header does not break open() itself.
+    let mut bad_ext = img.clone();
+    let vh = vol.volume_header();
+    let ext_off = vh.extents_file.extents[0].start_block as usize * vh.block_size as usize;
+    bad_ext[ext_off + 8] = 0x77; // invalid node descriptor kind
+    let mut bad_vol = HfsVolume::open(Cursor::new(bad_ext)).unwrap();
+    let err = bad_vol.walk().unwrap_err();
+    assert!(
+        matches!(err, crate::HfsPlusError::InvalidBTree(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn b1_attributes_overflow_extents_resolve_lazily() {
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .attributes_records_per_leaf(1)
+        .fragment_attributes_extents(1);
+    let xattrs: Vec<(String, Vec<u8>)> = (0..10)
+        .map(|i| {
+            (
+                format!("user.attr_{i:02}"),
+                format!("value-{i:02}").into_bytes(),
+            )
+        })
+        .collect();
+    let xattr_refs: Vec<(&str, &[u8])> = xattrs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    builder.add_file_with_xattrs("target.txt", b"ok", 0o644, &xattr_refs, &[]);
+    let img = builder.build();
+
+    let mut vol = HfsVolume::open(Cursor::new(img)).unwrap();
+    // Open never touches the attributes or extents trees.
+    assert!(vol.attributes_btree_header.is_none());
+    assert!(vol.extents_btree_header.is_none());
+
+    #[cfg(feature = "decmpfs")]
+    {
+        let listed = vol.list_xattrs("/target.txt").unwrap();
+        assert_eq!(listed.len(), 10);
+    }
+    for (name, val) in &xattrs {
+        assert_eq!(
+            vol.get_xattr("/target.txt", name).unwrap().as_deref(),
+            Some(val.as_slice()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn b2_straddling_btree_nodes_across_inline_and_overflow_extents() {
+    // 512-byte blocks with 4096-byte nodes (8 blocks/node), fragmented into
+    // 3-block extents separated by 0xEE-poisoned gap blocks. Every node past
+    // the first straddles extent boundaries — including across extent 7 -> 8
+    // (inline to overflow!).
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .block_size(512)
+        .catalog_records_per_leaf(2)
+        .attributes_records_per_leaf(2)
+        .fragment_catalog_extents(3)
+        .fragment_attributes_extents(3);
+    for i in 0..8 {
+        let k = format!("user.straddle_{i:02}");
+        let v = format!("sv-{i:02}");
+        let xattrs = [(k.as_str(), v.as_bytes())];
+        builder.add_file_with_xattrs(
+            &format!("s_{i:02}.bin"),
+            format!("content-{i:02}").as_bytes(),
+            0o644,
+            &xattrs,
+            &[],
+        );
+    }
+    let img = builder.build();
+    let mut vol = HfsVolume::open(Cursor::new(img)).unwrap();
+    assert_eq!(vol.volume_header().block_size, 512);
+    // Sanity check that the catalog fork genuinely overflows 8 inline extents.
+    assert!(
+        vol.volume_header().catalog_file.total_blocks
+            > vol
+                .volume_header()
+                .catalog_file
+                .extents
+                .iter()
+                .map(|e| e.block_count)
+                .sum::<u32>()
+    );
+
+    let walked = vol.walk().unwrap();
+    assert_eq!(walked.len(), 8);
+    for i in 0..8 {
+        let path = format!("/s_{i:02}.bin");
+        assert_eq!(
+            vol.read_file(&path).unwrap(),
+            format!("content-{i:02}").as_bytes()
+        );
+        assert_eq!(
+            vol.get_xattr(&path, &format!("user.straddle_{i:02}"))
+                .unwrap()
+                .as_deref(),
+            Some(format!("sv-{i:02}").as_bytes())
+        );
+    }
+}
+
+#[test]
+fn fork_reader_reads_and_seeks_across_overflow_extents() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let payload: Vec<u8> = (0..(14 * 4096 + 333))
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let mut builder = HfsPlusImageBuilder::new();
+    builder
+        .add_file("inline.bin", b"small", 0o644)
+        .add_file("frag.bin", &payload, 0o644)
+        .fragment_last_file_extents(1);
+    let img = builder.build();
+
+    let mut vol = HfsVolume::open(Cursor::new(&img)).unwrap();
+
+    // Full sequential read via HfsVolume::open_file.
+    let mut streamed = Vec::new();
+    vol.open_file("/frag.bin")
+        .unwrap()
+        .read_to_end(&mut streamed)
+        .unwrap();
+    assert_eq!(streamed, payload);
+
+    // Random SeekFrom::{Start, Current, End} across inline & overflow boundaries.
+    let mut r = vol.open_file("/frag.bin").unwrap();
+    let mut buf = [0u8; 500];
+    let pos_overflow = 9 * 4096 - 200;
+    assert_eq!(
+        r.seek(SeekFrom::Start(pos_overflow as u64)).unwrap(),
+        pos_overflow as u64
+    );
+    r.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[pos_overflow..pos_overflow + 500]);
+
+    assert_eq!(
+        r.seek(SeekFrom::Current(-1000)).unwrap(),
+        (pos_overflow + 500 - 1000) as u64
+    );
+    let cur = pos_overflow + 500 - 1000;
+    r.read_exact(&mut buf[..64]).unwrap();
+    assert_eq!(&buf[..64], &payload[cur..cur + 64]);
+
+    let tail_pos = payload.len() - 100;
+    assert_eq!(r.seek(SeekFrom::End(-100)).unwrap(), tail_pos as u64);
+    let mut tail = Vec::new();
+    r.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, &payload[tail_pos..]);
+
+    // Direct ForkReader::with_overflow_extents also matches.
+    let mut raw = Cursor::new(&img);
+    let vh = crate::VolumeHeader::parse(&mut raw).unwrap();
+    let ext_hdr =
+        crate::btree::read_btree_header(&mut raw, &vh.extents_file, vh.block_size).unwrap();
+    let cat_hdr = crate::btree::read_btree_header_with_extents(
+        &mut raw,
+        &vh.catalog_file,
+        vh.block_size,
+        Some(&ext_hdr),
+        crate::catalog::CNID_CATALOG_FILE,
+    )
+    .unwrap();
+    let (rec, _) = catalog::resolve_path(&mut raw, &vh, &cat_hdr, "/frag.bin").unwrap();
+    let crate::catalog::CatalogRecord::File(file_rec) = rec else {
+        panic!("expected file record");
+    };
+    let mut direct = Vec::new();
+    crate::extents::ForkReader::with_overflow_extents(
+        &mut raw,
+        &file_rec.data_fork,
+        vh.block_size,
+        Some(&ext_hdr),
+        file_rec.file_id,
+        crate::extents::FORK_TYPE_DATA,
+    )
+    .unwrap()
+    .read_to_end(&mut direct)
+    .unwrap();
+    assert_eq!(direct, payload);
+
+    // Inline-only open_file stays lazy even if extents_file is corrupt.
+    let mut bad_ext = img.clone();
+    let ext_off = vh.extents_file.extents[0].start_block as usize * vh.block_size as usize;
+    bad_ext[ext_off + 8] = 0x77;
+    let mut lazy_vol = HfsVolume::open(Cursor::new(bad_ext)).unwrap();
+    let mut small = Vec::new();
+    lazy_vol
+        .open_file("/inline.bin")
+        .unwrap()
+        .read_to_end(&mut small)
+        .unwrap();
+    assert_eq!(small, b"small");
+    assert!(lazy_vol.extents_btree_header.is_none());
+}

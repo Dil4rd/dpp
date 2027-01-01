@@ -1,8 +1,10 @@
 use byteorder::{BigEndian, ReadBytesExt};
 use std::collections::HashSet;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek};
 
 use crate::error::{HfsPlusError, Result};
+use crate::extent_map::{EXCEEDS_EXTENT_CAPACITY_MSG, ExtentMap};
+use crate::extents;
 use crate::volume::ForkData;
 
 /// Deepest B-tree a descent will follow: Apple's `kMaxTreeDepth`
@@ -89,6 +91,62 @@ pub struct BTreeHeaderRecord {
     pub fork: ForkData,
     /// Block size of the volume
     pub block_size: u32,
+    /// Resolved logical-to-physical extent map (inline extents, extended with
+    /// overflow extents via [`Self::resolve_overflow_extents`] or
+    /// [`read_btree_header_with_extents`]).
+    pub(crate) extent_map: ExtentMap,
+    /// Whether overflow extent lookup has already run (or is unnecessary
+    /// because the inline extents already cover `fork.logical_size`).
+    pub(crate) overflow_resolved: bool,
+}
+
+impl BTreeHeaderRecord {
+    /// Resolve overflow extents for this B-tree fork from `extents_btree`.
+    ///
+    /// A no-op once already resolved or when the eight inline extents already
+    /// cover `self.fork.logical_size`. Passing `None` marks overflow as
+    /// resolved without reading any overflow records.
+    pub fn resolve_overflow_extents<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        extents_btree: Option<&BTreeHeaderRecord>,
+        file_id: u32,
+    ) -> Result<()> {
+        if self.overflow_resolved {
+            return Ok(());
+        }
+        if let Some(ext_btree) = extents_btree {
+            let fork = &self.fork;
+            let block_size = self.block_size;
+            self.extent_map.resolve_overflow(
+                reader,
+                fork,
+                block_size,
+                file_id,
+                extents::MAX_FORK_EXTENTS,
+                |r, start| {
+                    extents::lookup_overflow_extents(
+                        r,
+                        ext_btree,
+                        file_id,
+                        extents::FORK_TYPE_DATA,
+                        start,
+                    )
+                },
+            )?;
+        }
+        self.overflow_resolved = true;
+        Ok(())
+    }
+
+    pub(crate) fn needs_overflow(&self) -> bool {
+        !self.overflow_resolved && self.extent_map.covered_bytes() < self.fork.logical_size
+    }
+
+    pub(crate) fn can_resolve_overflow(&self, err: &HfsPlusError) -> bool {
+        self.needs_overflow()
+            && matches!(err, HfsPlusError::InvalidBTree(msg) if msg.contains(EXCEEDS_EXTENT_CAPACITY_MSG))
+    }
 }
 
 /// A B-tree node descriptor (14 bytes at the start of each node)
@@ -145,8 +203,11 @@ pub fn read_btree_header<R: Read + Seek>(
         )));
     }
 
-    // The header node is always node 0
-    let node_data = read_raw_node(reader, fork, block_size, 0, 512)?;
+    // The header node is always node 0 (first 512 bytes fit in extent 0 since
+    // VolumeHeader::parse enforces block_size >= 512).
+    let extent_map = ExtentMap::from_inline(fork, block_size);
+    let mut node_data = [0u8; MIN_NODE_SIZE as usize];
+    extent_map.read_exact_at(reader, 0, &mut node_data)?;
 
     // First, we need to figure out the real node size from the header record.
     // The node descriptor is 14 bytes, then record 0 is the header record.
@@ -178,6 +239,8 @@ pub fn read_btree_header<R: Read + Seek>(
     let _attributes = cursor.read_u32::<BigEndian>()?;
     // Skip reserved bytes (16 * 4 = 64 bytes)
 
+    let overflow_resolved = extent_map.covered_bytes() >= fork.logical_size;
+
     Ok(BTreeHeaderRecord {
         tree_depth,
         root_node,
@@ -191,44 +254,38 @@ pub fn read_btree_header<R: Read + Seek>(
         key_compare_type,
         fork: fork.clone(),
         block_size,
+        extent_map,
+        overflow_resolved,
     })
 }
 
-/// Read raw bytes for a node. We read `read_size` bytes at the node's offset.
-/// If `read_size` is less than the actual node size, we read what we can
-/// (used for initial header read where we don't know node_size yet).
-fn read_raw_node<R: Read + Seek>(
+/// Read a B-tree header and immediately resolve any overflow extents for its
+/// fork using `extents_btree`.
+pub fn read_btree_header_with_extents<R: Read + Seek>(
     reader: &mut R,
     fork: &ForkData,
     block_size: u32,
-    node_number: u32,
-    read_size: u16,
-) -> Result<Vec<u8>> {
-    let byte_offset = compute_fork_offset(fork, block_size, node_number as u64 * read_size as u64)?;
-    reader.seek(SeekFrom::Start(byte_offset))?;
-
-    let mut buf = vec![0u8; read_size as usize];
-    reader.read_exact(&mut buf)?;
-    Ok(buf)
+    extents_btree: Option<&BTreeHeaderRecord>,
+    file_id: u32,
+) -> Result<BTreeHeaderRecord> {
+    let mut header = read_btree_header(reader, fork, block_size)?;
+    header.resolve_overflow_extents(reader, extents_btree, file_id)?;
+    Ok(header)
 }
 
-/// Read and parse a B-tree node
+/// Read and parse a B-tree node, splicing pieces across extent boundaries when
+/// a node straddles non-adjacent extents.
 pub fn read_node<R: Read + Seek>(
     reader: &mut R,
     btree_header: &BTreeHeaderRecord,
     node_number: u32,
 ) -> Result<BTreeNode> {
     let node_size = btree_header.node_size;
-    let byte_offset_in_fork = node_number as u64 * node_size as u64;
-    let byte_offset = compute_fork_offset(
-        &btree_header.fork,
-        btree_header.block_size,
-        byte_offset_in_fork,
-    )?;
-
-    reader.seek(SeekFrom::Start(byte_offset))?;
+    let byte_offset_in_fork = u64::from(node_number) * u64::from(node_size);
     let mut data = vec![0u8; node_size as usize];
-    reader.read_exact(&mut data)?;
+    btree_header
+        .extent_map
+        .read_exact_at(reader, byte_offset_in_fork, &mut data)?;
 
     // Parse the node descriptor
     let mut cursor = Cursor::new(&data);
@@ -309,8 +366,12 @@ fn parse_node_descriptor<R: Read>(reader: &mut R) -> Result<NodeDescriptor> {
     })
 }
 
-/// Compute the absolute byte offset in the volume for a given byte offset within a fork.
-/// Walks through the fork's extent descriptors to find the right allocation block.
+/// Compute the absolute byte offset in the volume for a given byte offset
+/// within a fork's eight inline extent descriptors.
+///
+/// This helper inspects only `fork.extents` (inline descriptors). Full
+/// multi-extent B-tree reads (including overflow extents and nodes straddling
+/// non-adjacent extents) go through [`read_node`] and [`BTreeHeaderRecord`].
 pub fn compute_fork_offset(fork: &ForkData, block_size: u32, offset_in_fork: u64) -> Result<u64> {
     let block_size = block_size as u64;
     let mut remaining = offset_in_fork;
